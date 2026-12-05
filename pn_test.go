@@ -239,3 +239,18 @@ func TestAckFrameInvalidRangeGap(t *testing.T) {
 		t.Fatal("expected 0 for overlapping ACK ranges")
 	}
 }
+
+func TestQpackConsumePrefixIntOverflow(t *testing.T) {
+	// Craft input with many continuation bytes to trigger shift overflow
+	data := make([]byte, 20)
+	data[0] = 0x1f // prefix 5: all bits set (value = 31, triggers multi-byte)
+	for i := 1; i < 19; i++ {
+		data[i] = 0xff // continuation: 0x80 set
+	}
+	data[19] = 0x01 // final byte
+	val, n := zqic.QpackConsumePrefixInt(data, 5)
+	// Should return 0,0 due to overflow protection (shift > 56)
+	if n != 0 {
+		t.Fatalf("expected overflow protection, got val=%d n=%d", val, n)
+	}
+}

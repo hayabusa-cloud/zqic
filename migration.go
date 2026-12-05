@@ -5,6 +5,7 @@
 package zqic
 
 import (
+	"math"
 	"math/bits"
 	"time"
 )
@@ -43,6 +44,16 @@ func (a *AmplificationLimiter) RecordReceived(n uint64) {
 // Overflow-safe: avoids uint64 wrap in both 3*received and sent+n.
 func (a *AmplificationLimiter) CanSend(n uint64) bool {
 	return a.validated || int64(a.high) >= 0 && (a.high > 0 || n <= a.low)
+}
+
+func (a *AmplificationLimiter) available() uint64 {
+	if a.validated || int64(a.high) > 0 {
+		return math.MaxUint64
+	}
+	if a.high != 0 {
+		return 0
+	}
+	return a.low
 }
 
 // RecordSent adds to the sent byte count toward this address.

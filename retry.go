@@ -86,7 +86,7 @@ func (r *RetryIntegrity) Verify(packet []byte, originalDCID, clientSCID ConnID) 
 	tagOffset := len(packet) - r.aead.Overhead()
 	body := packet[:tagOffset:tagOffset]
 	h := PacketHeader{Form: HeaderLong, Type: PacketRetry, Version: r.version}
-	pos, err := h.readConnectionIDs(body)
+	pos, err := h.readConnectionIDs(body, 20)
 	if err != nil {
 		return PacketHeader{}, err
 	}

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zqic"
@@ -548,6 +549,78 @@ func TestParsedFrameCheckedStreamLimitAboveMaxStreamsLimit(t *testing.T) {
 		if !errors.Is(pf.Err, zqic.ErrFrameEncoding) {
 			t.Fatalf("ParsedFrameChecked(%#x) pf.Err=%v, want ErrFrameEncoding", ft, pf.Err)
 		}
+	}
+}
+
+func TestConnOnPacketReceivedParsedFrameProjection(t *testing.T) {
+	c := zqic.NewConn(nil, 1024, 10, 10)
+	b := []byte{byte(zqic.FrameMaxData)}
+	b = zqic.AppendVarint(b, 65536)
+	f, _, err := zqic.ParseFrame(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.OnPacketReceived(0, []zqic.ParsedFrame{f.ParsedFrame()}, time.Now())
+	if got := c.FlowCtrl.MaxData(); got != 1024 {
+		t.Fatalf("receive MaxData=%d, want 1024", got)
+	}
+	if got := c.SendFlowCtrl.MaxData(); got != 65536 {
+		t.Fatalf("send MaxData=%d, want 65536", got)
+	}
+}
+
+func TestConnOnPacketReceivedParsedInvalidACKCloses(t *testing.T) {
+	h := &testHandler{}
+	c := zqic.NewConn(h, 1024, 10, 10)
+	b := []byte{byte(zqic.FrameACK)}
+	b = zqic.AppendVarint(b, 10)
+	b = zqic.AppendVarint(b, 0)
+	b = zqic.AppendVarint(b, 0)
+	b = zqic.AppendVarint(b, 11)
+	f, _, err := zqic.ParseFrame(b)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.OnPacketReceived(0, []zqic.ParsedFrame{f.ParsedFrame()}, time.Now())
+	if !h.connClosed || h.closeCode != uint64(zqic.FrameEncodingError) {
+		t.Fatalf("close code=%d closed=%v, want FrameEncodingError", h.closeCode, h.connClosed)
+	}
+	if c.State != zqic.ConnClosing {
+		t.Fatalf("state=%v, want ConnClosing", c.State)
+	}
+}
+
+func TestConnMaxDataDoesNotRaiseReceiveCredit(t *testing.T) {
+	h := &testHandler{}
+	c := zqic.NewConn(h, 4, 10, 10)
+	c.OnPacketReceived(0, []zqic.ParsedFrame{
+		{Type: zqic.FrameMaxData, MaxData: 1 << 20},
+	}, time.Now())
+	c.OnPacketReceived(1, []zqic.ParsedFrame{{
+		Type:     zqic.FrameStream,
+		StreamID: 0,
+		Offset:   0,
+		Data:     []byte("12345"),
+	}}, time.Now())
+	if !h.connClosed || h.closeCode != uint64(zqic.FlowControlError) {
+		t.Fatalf("close code=%d closed=%v, want FlowControlError", h.closeCode, h.connClosed)
+	}
+	if len(h.streamData) != 0 {
+		t.Fatalf("delivered %q after receive credit violation", h.streamData)
+	}
+}
+
+func TestConnSendStreamUsesMaxDataSendCredit(t *testing.T) {
+	c := zqic.NewConn(nil, 4, 10, 10)
+	c.SetPeerStreamDataLimits(0, 8, 0)
+	if c.SendStream(1, 0, []byte("12345"), false) {
+		t.Fatal("SendStream accepted data beyond peer connection credit")
+	}
+	c.OnPacketReceived(0, []zqic.ParsedFrame{
+		{Type: zqic.FrameMaxData, MaxData: 8},
+	}, time.Now())
+	if !c.SendStream(1, 0, []byte("12345"), false) {
+		t.Fatal("SendStream rejected after peer MAX_DATA raised send credit")
 	}
 }
 

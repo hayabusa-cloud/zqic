@@ -1,0 +1,189 @@
+# Driving a connection
+
+Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` drives established QUIC v1 connections on a urex runtime. `ApplicationFlight` exposes the underlying packet operations, and `Conn` provides the synchronous plaintext interface. [Packet protection](protection.md)
+
+## Running on urex
+
+Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port.
+
+After TLS authenticates the peer, the path is validated, and the Initial and Handshake spaces retire, call `svc.Adopt(path, flight)` with an unregistered flight. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
+
+For a guarded write, call `svc.Append(writer, data, grant, done)` on that owner. Keep `data` immutable until `done` runs. The service checks `grant` before each attempt. A four-byte window can admit `abcd` from `abcdef` and park `ef` until an ACK frees space. If the grant then refuses, `done` receives `4` and `ErrAppendDenied`. If it still permits the write, `done` receives `6` and a nil error when the suffix enters the stream. Peer delivery and acknowledgment may follow. A full request queue returns `iox.ErrWouldBlock` immediately and leaves the request with the caller. Call `svc.Wake()` after changing a grant or queuing work directly on a flight. [Guarded append](service_write_linux.go)
+
+Calling `ref.Abort(cause)` wakes the service. Each outstanding append on that connection completes with its accepted count and the supplied cause, including when a grant callback aborts the connection. If the service stops before the callback runs, it supplies its own terminal error. The completion is final even if `cause` wraps `iox.ErrWouldBlock`.
+
+## Established connections
+
+After TLS authenticates the peer and its transport parameters, call `NewApplicationFlight` with the role, peer destination CID, fresh `ApplicationKeys`, both parameter sets, a stream receive capacity and the handler. Set `ApplicationConfig.Handshake` when continuing a `HandshakeFlight`. Both then share the path's congestion window, RTT estimate, probe backoff and one outstanding output. Each space has its own packet numbers. The server queues HANDSHAKE_DONE on establishment. A client retires its handshake flight when that frame arrives. [Handshake confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.2)
+
+Use `OpenStream` or `OpenUniStream` and `SendStream` for reliable bytes and FIN. `MaxDatagramPayload` reflects the peer's grant and the current protected header size. `QueueDatagram` copies a whole message. `ReadCrypto` and `WriteCrypto` carry post-handshake TLS records at their own offsets. The owner checks the addressed path and destination CID, then passes each routed short-header packet to `OpenPacket` with writable scratch. `Receive` accepts plaintext that the owner has already authenticated.
+
+Give `Prepare` the whole writable UDP draft. After host admission call `Published`, then pass the released target's byte count and outcome to `Release`. The first full send commits flow grants, FIN and the exact protected flight charge. A confirmed zero-byte send permits an identical retry. Abandoning the seal preserves the reliable work for a new packet number. Loss reopens reliable information. A DATAGRAM leaves the queue after its full host send. A longer destination CID can also discard queued messages that exceed the new payload limit. [Host handle lifecycle](protection.md#sending-handshake-packets)
+
+Drive queued output until `Prepare` returns `iox.ErrWouldBlock`, then check `NextDeadline(now)`. After the first RTT sample, the opening and application packets share one pacing clock. A full send spaces the next ordinary datagram according to its protected wire length, the congestion window and the smoothed RTT at publication. An unpadded ACK can leave immediately. A due recovery probe can leave early and counts toward the next send. Each connection on a shared socket has its own clock. [QUIC packet pacing](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.7)
+
+Recheck a waiting probe with `EligibleAt(now)` before handing it to the host. An ACK can cancel the probe while all 256 ordinary packet records are still occupied. The same sealed packet can use an ordinary slot once one opens. A later timeout permits a fresh probe, which the owner can prepare after abandoning the old one.
+
+An ACK can cover a pending packet. A stream frame or blocked report can depend on a receive grant carried by that packet. The flight delivers the independent prefix, copies the dependent suffix and resumes it at the original receive time after release. The owner can return the receive buffer immediately. Further packets can be dropped during the wait. `NextDeadline(now)` and `Service(now)` cover delayed ACKs, threshold loss, probes, previous read keys, idle expiry and closing. `Close(code, reason, now)` starts a three-PTO timer. After a peer close or timer expiry, settle every outstanding host target. [Recovery timers](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.1) · [Closing and draining](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)
+
+Use `CloseTransport(code, now)` for a transport failure and `Close(code, reason, now)` for an application shutdown. Before a client receives HANDSHAKE_DONE, drive both the linked opening flight and the application flight, or use `Endpoint.Prepare` for both. Only the 1-RTT close carries the application's code and reason. At the lower level the peer sees APPLICATION_ERROR with an empty reason. After confirmation the endpoint sends closes exclusively at 1-RTT. [Closing before confirmation](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2.3)
+
+The smaller nonzero `MaxIdleTimeout` from the handshake sets the idle period, with a minimum of three RTT-based probe timeouts. Two zero values disable it. Supply `EstablishedAt` when adopting an independently established connection, or service its clock when it becomes ready. A linked opening carries its recorded activity into 1-RTT. A successfully processed packet restarts the clock, as does the first ack-eliciting send after a receipt. If a packet arrives when only a successful outstanding send could have kept the connection open, the owner retains it until the host reports that send. On idle expiry the flight closes silently. `Err()` reports `ErrIdleTimeout` and the close callback observes `ConnClosed` with code `NoError`. [Idle timeout](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.1)
+
+## Sharing a UDP socket
+
+Create an `Endpoint` with the number of connection slots and the byte length of locally issued CIDs. After TLS and path validation, call `Adopt(path, flight)` for each connection. A client and a server can share the table. Use fresh local IDs of the configured length for each incarnation. `ConnRef.Flight()` resolves the reference while that route is registered. The host still handles opening Initial and Handshake input. [Matching packets to connections](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.2)
+
+Pass each complete short-header packet, its observed path and writable scratch to `Endpoint.OpenPacket`. With a nil error, a nonzero `ConnRef` identifies the flight that opened the packet. An authenticated duplicate can return that reference and deliver no new data. A packet skipped during draining or while an earlier input awaits a send result returns a zero reference. A connection-specific error carries the reference of the flight that encountered it.
+
+For output, give `Endpoint.Prepare` one UDP draft. The result carries the connection, destination path and sealed length. The endpoint takes turns among connections with work. Check `EligibleAt(now)` after a wait for host capacity. Publish and release the same send handle, including when the route closes or its slot is reused.
+
+To give the peer another destination ID, call `ref.IssueCID(cid, resetToken)` with a fresh ID and its unique, unpredictable token. The call registers the route and queues a reliable NEW_CONNECTION_ID. It returns the assigned sequence, or `iox.ErrWouldBlock` when the peer's active ID limit or the local eight-ID limit is full. A retirement frees one slot. The peer can retire the handshake ID in a packet addressed to a different ID. If the retirement depends on an advertisement whose UDP send is still pending, the flight retains the dependent frames until the host reports the result. All active IDs lead to the same flight. [Connection ID issuance](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1) · [Retirement](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.16)
+
+Service the endpoint on input, completion and the earliest returned deadline. While waiting for host send capacity, call `ep.Service(now, false)` and arm the host's capacity notification. This lets idle, loss and closing deadlines run while an ACK waits for a writable draft. A forced `ref.Abort(cause)` removes all of that connection's routes immediately. Any host target already submitted still belongs to its original flight.
+
+### When the client's UDP port changes
+
+Pass the observed address to `Endpoint.OpenPacket` and send every `Endpoint.Prepare` result to its returned `Path`. On a server, the highest-numbered authenticated packet containing a non-probing frame selects the client port for ordinary traffic. The client's IP, the local address and the configured interface policy still apply. When the client keeps the same destination CID across a port change, the server can keep using its current peer CID. A new path using a different incoming CID needs an unused peer CID. Clients continue to accept packets from their original server address. [RFC 9000 §§9.1–9.5](https://www.rfc-editor.org/rfc/rfc9000.html#section-9.1)
+
+The server challenges the new and previously active paths. Until a matching PATH_RESPONSE confirms reachability, sends to the new address are limited to three times the bytes received there. A response received on either port validates the address where its challenge was sent. A short challenge establishes reachability and triggers a 1,200-byte check for the path MTU. If validation expires, ordinary output returns to the last validated address. A pending host result always settles the original destination. After a confirmed zero-byte send, recheck `EligibleAt` before retrying its ciphertext. [Path validation](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2)
+
+On an unvalidated port, the application probe timer runs only when the server can send a protected PING there. A published datagram may already have spent part of that port's allowance. A zero-byte result or fresh input on that port can make the original deadline actionable again. If it has passed, service the endpoint immediately. [Probe timeout and address validation](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.2.2.1)
+
+## Connection setup
+
+For the server helper, `NewConnWithParams(handler, &local, &peer, recvBufferSize)` uses the local parameters for incoming data and stream counts, and authenticated peer parameters for outgoing data and stream counts. The power-of-two receive buffer must cover the largest advertised stream window. Smaller windows, including zero, retain their advertised values. `NewConn` keeps the symmetric connection and stream-count setup with 4096-byte stream receive windows. Install its authenticated peer stream limits before writing application data. `SetPeerStreamDataLimits(bidiLocal, bidiRemote, uni)` takes the peer's `initial_max_stream_data_bidi_local`, `bidi_remote` and `uni` values in that order. All three default to zero. In this server-side connection helper, `bidiLocal` covers replies on client-created streams and `bidiRemote` covers server-created bidirectional streams. Both the stream grant and the connection grant cover the final offset of a write or reset. A zero-byte FIN at offset zero is valid with zero byte credit. [QUIC flow control](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.1)
+
+## Output ownership
+
+`Conn.SendStream` copies admitted bytes. `Conn.Tick` returns a plaintext payload that borrows the connection buffer until the next tick. In this helper, building a numbered payload charges it to the sender. A network loss makes the outstanding STREAM ranges, FIN, resets, CRYPTO ranges and CID announcements or retirements eligible for a newly numbered payload. STREAM and CRYPTO retries split to fit the current plaintext budget. Only the final STREAM suffix carries FIN. A late ACK of the original packet settles all its bytes while newer packets keep their own congestion charges. `Scheduler.DiscardCrypto` releases outstanding CRYPTO for the scheduler's encryption level when its keys are discarded. DATAGRAM delivery is best effort. At packet-tracker capacity, reliable output waits and ACK-only output can proceed. [QUIC information recovery](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.3)
+
+`c.Scheduler.EnqueueStreamWithPriority` copies and charges a write through the same admission checks as `c.SendStream`. Its urgency is explicit. `c.Scheduler.EnqueueStream` uses urgency 3. A regular `SendStream` follows the current HTTP/3 priority when the connection has an HTTP/3 state. `ResetStreamAt` and the attached scheduler's `EnqueueResetStreamAt` require the peer's `ReliableResetEnabled` in `NewConnWithParams`. A refusal leaves the stream and flow credit available. [Reliable reset draft 08 §3](https://datatracker.ietf.org/doc/html/draft-ietf-quic-reliable-stream-reset-08#section-3)
+
+## Writing a reliable stream
+
+On an established flight, call `flight.StreamWriter(stream.ID)` to append to an open send direction. The first lookup allocates its byte window. Set `ApplicationConfig.StreamSendBufferSize` to a power of two, or leave it zero to use `StreamBufferSize`. Copies of the writer share the next offset and FIN. Choose either a writer or explicit-offset `SendStream` calls for each stream.
+
+`Write` copies the prefix that fits, including when the peer has granted zero wire credit. You can reuse those input bytes immediately. If only a prefix fits, the call returns the accepted count and `iox.ErrWouldBlock`. Keep the suffix and resume at that count. A write that exactly fills the window succeeds. A request that would take the stream beyond `MaxVarint` returns `ErrVarintTooLarge` before copying. The example finishes one message on its send direction.
+
+```go
+func writeAndFinish(w zqic.StreamWriter, pending *[]byte) error {
+	n, err := w.Write(*pending)
+	*pending = (*pending)[n:]
+	if err != nil {
+		return err
+	}
+	return w.CloseWrite()
+}
+```
+
+When the result is `iox.ErrWouldBlock`, `ApplicationConfig.OnWritable` can resume the same writer on its owner once acknowledgment releases space. An ACK for a later byte leaves the first outstanding byte in place. Acknowledging a smaller retransmission can release just the prefix it carried. A new stream or connection grant permits transmission of admitted bytes. [QUIC flow control](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.1)
+
+`CloseWrite` fixes FIN at the admitted end, even when the window is full or the stream is empty. To abort an active send, call `ResetWrite(code)`. It drops the unsent suffix and sends RESET_STREAM with the number of bytes already assigned to packets. Repeating the same reset succeeds. A peer STOP_SENDING also aborts an active send and reaches `Handler.OnStopSending`. Further writes return `io.ErrClosedPipe`. The receive half of a bidirectional stream can continue after either FIN or reset. Closing the connection revokes its writers. [QUIC sending states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.1) · [Final size](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.5)
+
+### Resuming a write with iox
+
+`iox.WriteStep(w, data, ticket, trigger)` tracks the unwritten suffix and reports the total bytes accepted when it finishes. Keep `data` unchanged until the step finishes or its wait is successfully withdrawn. When `step.Next()` returns a wait, call `wait.Arm` with the owner's function for queuing a ready operation.
+
+For one pending append per stream, the trigger can store its signal and check the writer on the same connection owner. `Writable` checks whether one byte fits without advancing the stream. An ACK that arrived before registration is visible immediately. On a full window, a later ACK can wake the owner through `OnWritable`.
+
+```go
+type writeInterest struct {
+	writer zqic.StreamWriter
+	signal iox.Signal[struct{}]
+}
+
+func (s *writeInterest) Arm(_ iox.Ticket, signal iox.Signal[struct{}]) error {
+	s.signal = signal
+	if s.writer.Writable() != iox.ErrWouldBlock {
+		s.wake()
+	}
+	return nil
+}
+
+func (s *writeInterest) wake() {
+	signal := s.signal
+	s.signal = iox.Signal[struct{}]{}
+	signal.Deliver(struct{}{})
+}
+```
+
+Call `wake` for the matching writer in `OnWritable` and for the matching stream in `OnStopSending`. Wake affected waits on connection close or local stream shutdown, and clear a withdrawn registration. The owner calls `Ready.TryResume` to observe the next write result. Another append can fill the window before that retry runs. In that case the step returns a new wait for the same suffix. [Executable stream-write tests](stream_writable_test.go)
+
+## Receive grants and stream retirement
+
+`Conn.OpenStream`, `Conn.OpenUniStream` and their counterparts on `c.Streams` use the negotiated directional credit. Pass the local initiator to `c.Streams.OpenBidi` and `OpenUni`. A different initiator returns `ErrInvalidTransition` and preserves the next local stream ID. An explicit open skips IDs registered through `Insert`, including retired IDs.
+
+The attached map honors an explicit capacity that covers the advertised window. A smaller request uses the connection's configured receive capacity. `OnStreamData` borrows each contiguous piece until the callback returns. Its length and capacity both end at the last delivered byte, including at a reliable-reset boundary.
+
+Set `ApplicationConfig.OnReadable` to control consumption on an established flight. The callback receives a `StreamReader`. Keep it to resume later, or obtain the same reader for an existing receive direction with `flight.StreamReader(id)`. An introduced peer stream can still have a gap at its first byte. The readable callback fires when bytes, EOF or a reset first become available. Drain it to `iox.ErrWouldBlock` to wait for another notification. While paused, the reader keeps its place and other streams can progress.
+
+`Peek` borrows the contiguous prefix as one or two read-only slices. Use `Consume(n)` to release exactly the bytes the application accepted. A refused count preserves the prefix and its credit. A peek alone releases no capacity. Inspect the reader again after consuming the final bytes to observe `io.EOF` or a `StreamResetError` carrying the peer's code. An ordinary reset abandons unread bytes immediately. A reliable reset preserves its promised prefix. Closing the connection invalidates its readers. This receive mode replaces `OnStreamData` and `OnStreamReset` for the flight. [Receiving stream states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.2)
+
+To increase what the peer may send, queue `EnqueueMaxData`, `EnqueueMaxStreamData`, `EnqueueMaxStreamsBidi` or `EnqueueMaxStreamsUni` on `c.Scheduler`. The connection also queues grants as it releases receive capacity. Each limit takes effect when `Tick`, `TickPath` or `TickPathWithLimit` writes its frame into a numbered packet. If only MAX_DATA fits, the stream's receive limit stays at its previous value. A stream grant requires an open receive direction and an absolute offset within its backing ring. Loss makes the current grant eligible for transmission again. [Flow control frames](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.9)
+
+Absolute grants coalesce to their largest value. Each retired peer stream returns one slot above the greater of the issued and queued counts for its direction, up to 2^60. At the issued count, STREAMS_BLOCKED can request a batch of 16 more streams. Duplicate reports before output request the same batch. [Stream limits](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.6)
+
+`c.Streams.GC()` collects finished streams immediately. `GCDetailed()` returns separate bidi and uni totals, including locally opened streams. Both calls and `Remove(id)` return the same peer slots as automatic collection in `Tick`. On a live connection, `Remove` keeps a stream with missing receive bytes or outstanding send acknowledgments. A standalone map permits explicit removal in any state. A draining or closed connection also permits removal for teardown. [QUIC stream states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3)
+
+### Stopping a read
+
+Use `reader.StopRead(code)` when the application has finished with the receive direction. With callback delivery, call `flight.StopRead(id, code)` from `OnStream` to decline the stream or from `OnStreamData` to discard the rest. The transport drops its references to the unread payload. Copies of the reader return `io.ErrClosedPipe`, and a bidirectional writer can still send a reply. Repeating the same stop succeeds. If the application already consumed FIN or received the peer's reset, the reader returns that terminal result.
+
+The transport sends STOP_SENDING while the peer still owes data. It releases connection credit for the largest stream end already charged, less the bytes previously consumed. Later packets release only increases to that end. An outstanding stream grant takes effect if its host send succeeds. A FIN received ahead of a gap keeps the cancellation pending until the missing bytes arrive or the peer resets the stream. The peer's first stop request reaches `Handler.OnStopSending` once. [QUIC stream cancellation](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5)
+
+## ACKs, paths and connection IDs
+
+`SetACKDelayExponents(local, peer)` applies the two negotiated ACK scales independently. Both default to three. Install the peer's `max_ack_delay` in milliseconds with `SetPeerMaxACKDelay`. The default is 25 ms. The first RTT sample uses the full elapsed time. For later 1-RTT samples, a client awaiting HANDSHAKE_DONE uses the peer's reported delay. After handshake confirmation, both roles cap that delay at the peer's maximum. The estimator subtracts the delay only when the adjusted sample would be at least the minimum RTT observed on the path. [RTT estimation](https://www.rfc-editor.org/rfc/rfc9002.html#section-5.3)
+
+`SetLocalActiveCIDLimit` configures the advertised limit, from two through eight. A plain path challenge validates reachability. To switch the active path, call `Migration.BeginProbe` on the connection's migration controller and pass its challenge to `Conn.SendPathChallenge`. The owner routes the probe and its response on the candidate path. A matching response switches RTT and congestion accounting. [Path migration](https://www.rfc-editor.org/rfc/rfc9000.html#section-9.4) · [Loss detection](https://www.rfc-editor.org/rfc/rfc9002.html#section-6.1.2)
+
+The parameter constructor installs an ACK manager for Application packets on path zero with the local `max_ack_delay`, including on single-path connections. The advertised delay applies until an accepted ACK_FREQUENCY request changes the policy. When both endpoints advertise draft-21 `initial_max_path_id`, the parameter constructor also installs a path manager. Set `HasInitialMaxPathID` to advertise zero. With the symmetric constructor, install `c.PathMgr = zqic.NewPathManager(c.Congestion)` before mixed path-zero sends. The packet owner checks extension eligibility and associates each authenticated packet with its receiving path. Call `OnPathPacketReceived` with that path ID. ACK generation, duplicate detection, flight and loss are per number space. PATH_ACK can name a different path from its carrier. After PATHS_BLOCKED, `PathIDLimits` and path admission use the previous local grant until the helper writes MAX_PATH_ID into a numbered packet.
+
+`TickPath(id, now)` numbers plaintext output on the selected path. `Tick(now)` selects path zero. Before validation, an open path can carry a PATH_RESPONSE to a challenge received on that path, subject to congestion and packet-tracking capacity. Other frames stay queued. The packet owner enforces the amplification limit and pads the resulting datagram. For independently built packets, `Path.RecordSent` records their number, size and send time. `PathMgr.Remove` refuses to detach a connection-owned path. Removing an idle, non-active standalone path retires its ID and stops sends through its old handle. An abandoned path stops ordinary sends immediately. Use the surviving `PathMgr.Active().PathID` for scheduled output, including the reciprocal PATH_ABANDON. The owner can still deliver delayed packets during the three-PTO retirement interval. Unsettled reliable information can move to another path. The retired ID stays unavailable. If the only open path closes, drive the pending CONNECTION_CLOSE on that path. Protecting multipath 1-RTT output requires the draft's path-qualified nonce construction at the packet host. [Multipath packet spaces](https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-2.3) · [Path closure](https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-3.4)
+
+To advertise replacement local CIDs, assign a `CIDIssuer` to `Conn.CIDGen`. The built-in generators use the owner's cryptographic random source. A replacement keeps its sequence, CID and reset token across retransmission. `Scheduler.Reset` preserves admitted reliable resets, their queued prefix, pending path responses and CID issuance. [Connection ID issuance](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1)
+
+### Peer ACK ranges
+
+`ParseFrame` accepts every complete set of range pairs that fits in the packet. Use `for r := range f.RawAckRanges` to inspect the raw pairs while the packet buffer is available. `f.ParsedFrameChecked()` resolves them into descending packet-number intervals and rejects any interval that would extend below zero. Its resolved ranges can outlive the packet. `ParseAckFrame(f.Data, ecn)` also returns owned intervals. The local ACK manager retains 32 ranges when preparing its own reports. [ACK ranges](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.3.1)
+
+For an allocation-free receive loop, call `f.ParsedFrameWithAckStorage(scratch)`. Up to 32 ranges fit in the result itself. For a larger ACK, provide capacity for `f.NumAckRanges()` intervals and keep that storage until the connection has consumed the frame. With insufficient capacity the method allocates the result. After dispatch, the larger ACK's `Ranges` slice can supply scratch for the next packet. `RangesView()` returns all resolved intervals. `Scheduler.EnqueueACK` takes its own copy of the ranges and ECN counters.
+
+## Congestion feedback
+
+NewReno grows its window for acknowledged bytes from a flight that filled the window or left less than one maximum datagram free. In congestion avoidance, acknowledging one window of eligible bytes earns one datagram of growth. A path configured with BBR uses the send record of the newest packet covered by an ACK to sample the total bytes delivered since that send. Multiple packets in one flight can contribute to the same round. [RFC 9002 §7.8](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.8) · [BBR delivery sampling](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1)
+
+## Closing and draining
+
+A local transport error or a call to the attached scheduler's `EnqueueConnectionClose` enters `ConnClosing`. The connection discards pending application output and calls `OnConnectionClose` once with the original reason. It copies a reason that fits its maximum plaintext packet. An oversized reason leaves the wire reason empty so the error code can still reach the peer. Drive `Tick` to construct the close frame. A short output budget leaves it pending, including across an optional scheduler reset.
+
+An accepted peer transport or application close enters `ConnDraining` and cancels any pending local close. This also applies when the owner supplies authenticated frames directly to a newly constructed helper. Both the connection and its attached scheduler then produce zero bytes. A crossed or duplicate close preserves the first callback. Service the closing or draining interval in the owner and apply `EventDrainComplete` when it expires. Host attempts retain their storage until physical release. [RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)
+
+## Owner deadlines
+
+After processing input or building output, call `at, armed := c.NextDeadline(now)`. Use the same monotonic clock for receipt, this query and packet construction. Drive queued output before parking on the timer. When armed, schedule service at `at`. A result equal to `now` means work is due. The query covers Application-space ACKs, time-threshold loss and path retirement across the connection. It is safe to query repeatedly.
+
+For example, with a local `max_ack_delay` of 7 ms, one incoming DATAGRAM can leave the connection quiet until 7 ms after receipt. Call `c.Tick(at)` then and it can build the ACK without another packet arriving. If another DATAGRAM first reaches the default two-packet ACK threshold, querying again returns the current time. [RFC 9000 §13.2.1](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.2.1) · [RFC 9221 §5.2](https://www.rfc-editor.org/rfc/rfc9221.html#section-5.2)
+
+Use a validated sending path and enough plaintext capacity for the ACK. If the host is blocked, wait for writable capacity and use `c.LossDeadline()` to arm any independent loss or retirement. `c.TickPathWithLimit(pathID, now, 0)` services those timers while retaining pending ACKs in surviving spaces. On retry the helper uses the current ACK policy, ranges and measured delay. When multiple ACKs are eligible, it writes those that fit in order of their maximum-delay expiries and rotates among paths with equal expiries. On the protected path, `ApplicationFlight` services PTO, idle expiry and closing.
+
+## Unreliable DATAGRAMs
+
+Pass `MaxDatagramFrameSize` in each endpoint's parameters to `NewConnWithParams`. The peer's value permits sends. The local value permits receives. Each limit includes the frame type, optional Length field and payload. A zero or omitted value disables that direction. `NewConn` leaves both directions disabled. Reliable streams can operate independently. [RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)
+
+`c.MaxDatagramPayload()` reports the largest send that fits the peer grant and a fresh plaintext helper packet. A one-byte grant returns `(0, true)` and permits an empty payload. `c.QueueDatagram(p)` copies a complete payload into one of eight slots. The owner can reuse `p` immediately on success.
+
+| Queue result | Caller action |
+|---|---|
+| `nil` | Drive packet output. |
+| `zqic.ErrDatagramUnsupported` | Use the application's fallback for this direction. |
+| `zqic.ErrDatagramTooLarge` | Choose a smaller application payload. |
+| `iox.ErrWouldBlock` | Retry when a queue slot becomes available. |
+| `zqic.ErrInvalidTransition` | Stop enqueueing on this connection. |
+
+The existing `c.Scheduler.EnqueueDatagram(p)` reports acceptance as a Boolean. A standalone `Scheduler` borrows its payload until `BuildPacket` or `Reset`.
+
+For a specific path, reserve the QUIC header and authentication tag from the available UDP payload size. Pass the remaining plaintext bytes to `c.TickPathWithLimit(pathID, now, maxPayload)`. The limit covers every coalesced frame. A DATAGRAM that fits only without its Length field ends the packet. Put any required QUIC padding before that frame. A payload that cannot fit stays queued while smaller updates can use the available space. `Scheduler.Reset` discards unsent DATAGRAMs. Network loss leaves them out of retransmission. [DATAGRAM wire forms and congestion](https://www.rfc-editor.org/rfc/rfc9221.html#section-4)
+
+On receive, `ParseFrame` and `Frame.ParsedFrame` preserve the actual encoded header width. An independent decoder that supplies `ParsedFrame` directly sets `DatagramHeaderLen` when it accepts a longer encoding. `OnDatagram` borrows one complete payload for the callback. A frame exceeding the local limit closes the connection with `PROTOCOL_VIOLATION` before delivery. [Receive limit](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)

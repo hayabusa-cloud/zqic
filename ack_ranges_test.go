@@ -5,9 +5,12 @@
 package zqic_test
 
 import (
+	"bytes"
 	"encoding/binary"
+	"fmt"
 	"slices"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zqic"
@@ -46,6 +49,82 @@ func peerACKBytes(ft zqic.FrameType, path uint64, ranges []zqic.ResolvedRange) [
 		b = append(b, 3, 4, 5)
 	}
 	return b
+}
+
+func TestPeerACKRangeCounts(t *testing.T) {
+	for _, count := range []int{1, 32, 33, 65, 257} {
+		want := peerRanges(count)
+		for _, ft := range []zqic.FrameType{zqic.FrameACK, zqic.FrameACKECN, zqic.FramePathACK, zqic.FramePathACKECN} {
+			t.Run(fmt.Sprintf("ranges=%d/type=%x", count, ft), func(t *testing.T) {
+				const path = 81
+				wire := peerACKBytes(ft, path, want)
+				packet := append(bytes.Clone(wire), byte(zqic.FramePing))
+				f, n, err := zqic.ParseFrame(packet)
+				if err != nil || n != len(wire) || f.Type != ft || f.NumAckRanges() != count {
+					t.Fatalf("ParseFrame consumed %d, ranges %d, error %v", n, f.NumAckRanges(), err)
+				}
+				next, m, err := zqic.ParseFrame(packet[n:])
+				if err != nil || next.Type != zqic.FramePing || m != 1 || len(f.Data) != cap(f.Data) {
+					t.Fatal("ACK boundary", n, m, err)
+				}
+				i := 0
+				for got := range f.RawAckRanges {
+					r := want[i]
+					raw := zqic.AckRange{Range: uint64(r.Largest - r.Smallest)}
+					if i != 0 {
+						raw.Gap = uint64(want[i-1].Smallest - r.Largest - 2)
+					}
+					if got != raw || (i == 0 || i == 32 || i == count-1) && f.AckRange(i) != raw {
+						t.Fatalf("raw range %d = %+v, want %+v", i, got, raw)
+					}
+					i++
+				}
+				if i != count {
+					t.Fatalf("raw iteration reached %d of %d ranges", i, count)
+				}
+				pf, err := f.ParsedFrameChecked()
+				isPath := ft == zqic.FramePathACK || ft == zqic.FramePathACKECN
+				ecn := ft == zqic.FrameACKECN || ft == zqic.FramePathACKECN
+				if err != nil || !pf.HasAckFrame || isPath && pf.StreamID != path {
+					t.Fatal("projection", pf.StreamID, err)
+				}
+				direct, err := zqic.ParseAckFrame(f.Data, ecn)
+				if err != nil {
+					t.Fatal("direct ACK parser", err)
+				}
+				clear(packet)
+				for _, af := range []*zqic.AckFrame{&pf.AckFrameValue, &direct} {
+					if af.NumRanges() != count || af.Range(count-1) != want[count-1] || !slices.Equal(af.RangesView(), want) ||
+						af.LargestAcked != want[0].Largest || af.AckDelay != 7 || af.HasECN != ecn ||
+						ecn && af.ECN != (zqic.ECNCounts{ECT0: 3, ECT1: 4, ECNCE: 5}) {
+						t.Fatal("resolved ranges or ECN changed after reuse of the packet")
+					}
+					for i, r := range want {
+						if !zqic.AckContains(af, r.Smallest) || !zqic.AckContains(af, r.Largest) || zqic.AckContains(af, r.Smallest-1) {
+							t.Fatalf("membership disagrees at range %d", i)
+						}
+					}
+				}
+				out := bytes.Repeat([]byte{0xa7}, len(wire))
+				for _, budget := range []int{len(out) - 1, len(out)} {
+					pb := zqic.NewPacketBuilder(out, budget)
+					var ok bool
+					if isPath {
+						ok = pb.WritePathACK(path, direct)
+					} else {
+						ok = pb.WriteACK(direct)
+					}
+					if budget < len(wire) {
+						if ok || pb.Written() != 0 || !bytes.Equal(out, bytes.Repeat([]byte{0xa7}, len(out))) {
+							t.Fatal("short write changed the destination")
+						}
+					} else if !ok || !bytes.Equal(pb.Bytes(), wire) {
+						t.Fatal("encoded ACK differs from peer frame")
+					}
+				}
+			})
+		}
+	}
 }
 
 func TestPeerACKRangeErrors(t *testing.T) {
@@ -153,6 +232,41 @@ func TestPeerACKCallerRanges(t *testing.T) {
 	}
 }
 
+func TestPeerACKOldestRangeSettlesStream(t *testing.T) {
+	now := time.Unix(1, 0)
+	c := newConnWithStreamCredit(nil, 1024, 2, 2)
+	for i, id := range []uint64{1, 5} {
+		if !c.SendStream(id, 0, []byte("x"), true) {
+			t.Fatal("stream admission", id)
+		}
+		if payload, pn := c.Tick(now); len(payload) == 0 || pn != int64(i) {
+			t.Fatal("stream packet", pn)
+		}
+	}
+	for pn := int64(2); pn <= 64; pn++ {
+		if sent := sendPing(t, c, now); sent != pn {
+			t.Fatal("PING packet", sent)
+		}
+	}
+	var even [33]zqic.ResolvedRange
+	for i := range even {
+		pn := int64(64 - 2*i)
+		even[i] = zqic.ResolvedRange{Smallest: pn, Largest: pn}
+	}
+	f, _, err := zqic.ParseFrame(peerACKBytes(zqic.FrameACK, 0, even[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := f.ParsedFrameChecked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.OnPacketReceived(0, []zqic.ParsedFrame{pf}, now.Add(time.Millisecond))
+	if c.Streams.Get(1).SendState != zqic.StreamSendDataRecvd || c.Streams.Get(5).SendState == zqic.StreamSendDataRecvd {
+		t.Fatal("the oldest acknowledged FIN must settle and the FIN in the gap must remain outstanding")
+	}
+}
+
 func TestPeerACKStorage(t *testing.T) {
 	for _, count := range []int{32, 33, 513} {
 		want := peerRanges(count)
@@ -195,5 +309,71 @@ func TestPeerACKStorage(t *testing.T) {
 	storage := slices.Clone(ranges)
 	if pf, err := f.ParsedFrameWithAckStorage(storage); err != zqic.ErrFrameEncoding || pf.HasAckFrame || !slices.Equal(storage, ranges) {
 		t.Fatal("a failed projection published or overwrote ranges", err)
+	}
+}
+
+func TestPeerACKPathAndLocalHistory(t *testing.T) {
+	now := time.Unix(1, 0)
+	c := zqic.NewConn(nil, 0, 0, 0)
+	c.PathMgr = zqic.NewPathManager(c.Congestion)
+	if _, ok := c.PathMgr.Get(0).RecordSent(17, true, now); !ok {
+		t.Fatal("path zero send")
+	}
+	cc := zqic.NewNewReno()
+	p := c.PathMgr.Add(1, cc)
+	local, numbers := zqic.NewAckManager(), zqic.NewPNState()
+	var even [33]zqic.ResolvedRange
+	for i := range 65 {
+		pn := int64(i)
+		if sent, ok := p.RecordSent(1, i%2 == 0 || i == 63, now); !ok || sent != pn {
+			t.Fatal("path one send", sent)
+		}
+		if i%2 == 0 {
+			even[32-i/2] = zqic.ResolvedRange{Smallest: pn, Largest: pn}
+			local.OnPacketReceived(pn, true, now)
+			if !numbers.RecordRecv(pn) {
+				t.Fatal("local receive", pn)
+			}
+		}
+	}
+	f, _, err := zqic.ParseFrame(peerACKBytes(zqic.FramePathACKECN, 1, even[:]))
+	if err != nil {
+		t.Fatal(err)
+	}
+	var scratch [33]zqic.ResolvedRange
+	pf, err := f.ParsedFrameWithAckStorage(scratch[:0])
+	if err != nil {
+		t.Fatal(err)
+	}
+	for i := range 2 {
+		c.OnPathPacketReceived(0, int64(i), []zqic.ParsedFrame{pf}, now.Add(time.Millisecond))
+		if cc.BytesInFlight() != 1 || c.Congestion.BytesInFlight() != 17 || p.PNState().LargestAcked != 64 {
+			t.Fatal("PATH_ACK settlement", cc.BytesInFlight(), c.Congestion.BytesInFlight())
+		}
+	}
+	own := local.AckFrame(0)
+	if own.NumRanges() != 32 || own.Range(31).Smallest != 2 || zqic.AckContains(&own, 0) || numbers.RecordRecv(0) {
+		t.Fatal("local history retention changed")
+	}
+}
+
+func TestPeerACKQueuedSnapshot(t *testing.T) {
+	want := peerRanges(65)
+	ranges := slices.Clone(want)
+	counts := zqic.ECNCounts{ECT0: 3, ECT1: 4, ECNCE: 5}
+	af := zqic.AckFrame{LargestAcked: want[0].Largest, AckDelay: 7, Ranges: ranges, ECNCounts: &counts}
+	wire := peerACKBytes(zqic.FrameACKECN, 0, want)
+	var s zqic.Scheduler
+	s.EnqueueACK(af)
+	clear(ranges)
+	counts = zqic.ECNCounts{}
+	out := bytes.Repeat([]byte{0xaa}, len(wire))
+	short := zqic.NewPacketBuilder(out, len(wire)-1)
+	if s.BuildPacket(short) != 0 || !s.Pending() || !bytes.Equal(out, bytes.Repeat([]byte{0xaa}, len(out))) {
+		t.Fatal("a short builder lost or wrote the pending ACK")
+	}
+	full := zqic.NewPacketBuilder(out, len(out))
+	if s.BuildPacket(full) != 1 || s.Pending() || !bytes.Equal(full.Bytes(), wire) {
+		t.Fatal("queued ranges or ECN counters changed with caller storage")
 	}
 }

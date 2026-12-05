@@ -302,6 +302,68 @@ func TestParseFrameDatagramNoLen(t *testing.T) {
 	}
 }
 
+// --- PacketBuilder extensions ---
+
+func TestPacketBuilderWriteACKFrequency(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 64), 64)
+	f := zqic.AckFreqFrame{
+		SequenceNumber:        1,
+		AckElicitingThreshold: 10,
+		RequestMaxAckDelay:    25000,
+		ReorderingThreshold:   1,
+	}
+	if !pb.WriteACKFrequency(f) {
+		t.Fatal("WriteACKFrequency failed")
+	}
+	if pb.Written() == 0 {
+		t.Error("no bytes written")
+	}
+}
+
+func TestPacketBuilderWriteACKFrequencyOverflow(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 64), 2)
+	f := zqic.AckFreqFrame{SequenceNumber: 1, AckElicitingThreshold: 10, RequestMaxAckDelay: 25000}
+	if pb.WriteACKFrequency(f) {
+		t.Error("expected overflow failure")
+	}
+}
+
+func TestPacketBuilderWriteImmediateACK(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 16), 16)
+	if !pb.WriteImmediateACK() {
+		t.Fatal("WriteImmediateACK failed")
+	}
+	if pb.Written() == 0 {
+		t.Error("no bytes written")
+	}
+}
+
+func TestPacketBuilderWriteImmediateACKOverflow(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 16), 0)
+	if pb.WriteImmediateACK() {
+		t.Error("expected overflow failure")
+	}
+}
+
+func TestPacketBuilderWriteResetStreamAt(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 64), 64)
+	f := zqic.ResetStreamAtFrame{StreamID: 4, ErrorCode: 0, FinalSize: 1000, ReliableSize: 500}
+	if !pb.WriteResetStreamAt(f) {
+		t.Fatal("WriteResetStreamAt failed")
+	}
+	if pb.Written() == 0 {
+		t.Error("no bytes written")
+	}
+}
+
+func TestPacketBuilderWriteResetStreamAtOverflow(t *testing.T) {
+	pb := zqic.NewPacketBuilder(make([]byte, 64), 2)
+	f := zqic.ResetStreamAtFrame{StreamID: 4, ErrorCode: 0, FinalSize: 1000, ReliableSize: 500}
+	if pb.WriteResetStreamAt(f) {
+		t.Error("expected overflow failure")
+	}
+}
+
 // --- Transport Params extensions ---
 
 func TestTransportParamsMinAckDelay(t *testing.T) {
@@ -346,6 +408,165 @@ func TestTransportParamsMaxDatagramFrameSize(t *testing.T) {
 	}
 }
 
+// --- H3 Priority ---
+
+func TestH3PriorityDefault(t *testing.T) {
+	p := zqic.DefaultH3Priority()
+	if p.Urgency != 3 {
+		t.Errorf("default urgency = %d, want 3", p.Urgency)
+	}
+	if p.Incremental {
+		t.Error("default incremental should be false")
+	}
+}
+
+func TestH3PriorityParse(t *testing.T) {
+	cases := []struct {
+		input string
+		u     uint8
+		i     bool
+	}{
+		{"u=0", 0, false},
+		{"u=7, i=?1", 7, true},
+		{"u=5, i=?0", 5, false},
+		{"u=3", 3, false},
+		{"i=?1, u=1", 1, true},
+		{"u=5, i", 5, true},
+		{"u=10, i;flag", 3, true},
+		{"u=5, ext=\"value, u=0\"", 5, false},
+		{"u=0007, i=?1;p=\"other, i=?0\"", 7, true},
+		{"x=(1;a=2 \"u=2, i=?0\"), u=-0, i", 0, true},
+		{"u=2, u=1.5, i, i=1", 3, false},
+		{"u=2, i, unknown=:YQ==:, date=@-9, ds=%\"%e2%82%ac, i=?0\"", 2, true},
+		{"u=5, x=(1", 3, false},
+		{"i, u=1, x=\"bad", 3, false},
+		{"i, x=:A:", 3, false},
+		{"u=4, x=%\"%ff\"", 3, false},
+		{"u=4, x=1234567890123456", 3, false},
+		{"u=4, server=One/two:key; name=\"A\\\"B\\\\C\", i", 4, true},
+		{"u=4, p=*", 4, false},
+		{"u=4, i\t,\tx=:YQ:", 4, true},
+		{"u=4, ", 3, false},
+		{"u=4;=1", 3, false},
+		{"u=4, p=:ab?c:", 3, false},
+		{"u=4, p=:YQ", 3, false},
+		{"u=4, p=\"bad\\q\"", 3, false},
+		{"u=4, p=\"\n\"", 3, false},
+		{"u=4, p=%\"%x0\"", 3, false},
+		{"u=4, p=%\"%", 3, false},
+		{"", 3, false},
+	}
+	for _, tc := range cases {
+		p := zqic.ParseH3Priority([]byte(tc.input))
+		if p.Urgency != tc.u || p.Incremental != tc.i {
+			t.Errorf("ParseH3Priority(%q) = {%d, %v}, want {%d, %v}",
+				tc.input, p.Urgency, p.Incremental, tc.u, tc.i)
+		}
+	}
+}
+
+func TestH3PriorityMarshalRoundTrip(t *testing.T) {
+	p := zqic.H3Priority{Urgency: 5, Incremental: true}
+	buf := make([]byte, 16)
+	n := zqic.MarshalH3Priority(buf, p)
+	parsed := zqic.ParseH3Priority(buf[:n])
+	if parsed.Urgency != 5 || !parsed.Incremental {
+		t.Errorf("round trip: got {%d, %v}, want {5, true}", parsed.Urgency, parsed.Incremental)
+	}
+}
+
+func TestH3PriorityMarshalNoIncremental(t *testing.T) {
+	p := zqic.H3Priority{Urgency: 2, Incremental: false}
+	buf := make([]byte, 16)
+	n := zqic.MarshalH3Priority(buf, p)
+	if n != 3 { // "u=2"
+		t.Errorf("non-incremental size = %d, want 3", n)
+	}
+}
+
+func TestH3PriorityUpdateRoundTrip(t *testing.T) {
+	f := zqic.H3PriorityUpdateFrame{
+		ElementID: 4,
+		Priority:  []byte("u=0, i=?1"),
+	}
+	buf := make([]byte, 64)
+	n := zqic.EncodeH3PriorityUpdate(buf, zqic.H3FramePriorityUpdateRequest, f)
+	if n == 0 {
+		t.Fatal("encode failed")
+	}
+
+	// Parse as H3 frame first
+	h3f, h3n, err := zqic.ParseH3Frame(buf[:n])
+	if err != nil {
+		t.Fatalf("ParseH3Frame failed: %v", err)
+	}
+	if h3n != n {
+		t.Errorf("consumed %d, want %d", h3n, n)
+	}
+	if h3f.Type != zqic.H3FramePriorityUpdateRequest {
+		t.Errorf("type = %d, want PRIORITY_UPDATE_REQUEST", h3f.Type)
+	}
+
+	// Parse payload
+	parsed, err := zqic.ParseH3PriorityUpdate(h3f.Payload)
+	if err != nil {
+		t.Fatalf("parse failed: %v", err)
+	}
+	if parsed.ElementID != 4 {
+		t.Errorf("elementID = %d, want 4", parsed.ElementID)
+	}
+	if string(parsed.Priority) != "u=0, i=?1" {
+		t.Errorf("priority = %q, want %q", parsed.Priority, "u=0, i=?1")
+	}
+}
+
+func TestH3PriorityUpdateInvalidVarints(t *testing.T) {
+	cases := []struct {
+		name string
+		ft   zqic.H3FrameType
+		f    zqic.H3PriorityUpdateFrame
+	}{
+		{
+			name: "frame type",
+			ft:   zqic.H3FrameType(zqic.MaxVarint + 1),
+			f: zqic.H3PriorityUpdateFrame{
+				ElementID: 4,
+				Priority:  []byte("u=0"),
+			},
+		},
+		{
+			name: "element id",
+			ft:   zqic.H3FramePriorityUpdateRequest,
+			f: zqic.H3PriorityUpdateFrame{
+				ElementID: zqic.MaxVarint + 1,
+				Priority:  []byte("u=0"),
+			},
+		},
+	}
+	for _, tc := range cases {
+		t.Run(tc.name, func(t *testing.T) {
+			buf := make([]byte, 64)
+			fillH3TestBuffer(buf)
+			n := h3EncodeNoPanic(t, func() int {
+				return zqic.EncodeH3PriorityUpdate(buf, tc.ft, tc.f)
+			})
+			if n != 0 {
+				t.Fatalf("encoded invalid PRIORITY_UPDATE: %d, want 0", n)
+			}
+			if buf[0] != 0xa5 {
+				t.Fatalf("buffer mutated on invalid PRIORITY_UPDATE: %#x", buf[0])
+			}
+		})
+	}
+}
+
+func TestH3PriorityUpdateTruncated(t *testing.T) {
+	_, err := zqic.ParseH3PriorityUpdate(nil)
+	if err == nil {
+		t.Error("expected truncation error for nil payload")
+	}
+}
+
 // --- Benchmarks ---
 
 func BenchmarkEncodeAckFreqFrame(b *testing.B) {
@@ -370,5 +591,24 @@ func BenchmarkEncodeResetStreamAtFrame(b *testing.B) {
 	b.ResetTimer()
 	for b.Loop() {
 		zqic.EncodeResetStreamAtFrame(buf, f)
+	}
+}
+
+func BenchmarkMarshalH3Priority(b *testing.B) {
+	p := zqic.H3Priority{Urgency: 3, Incremental: true}
+	buf := make([]byte, 16)
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		zqic.MarshalH3Priority(buf, p)
+	}
+}
+
+func BenchmarkParseH3Priority(b *testing.B) {
+	data := []byte("u=3, i=?1")
+	b.ReportAllocs()
+	b.ResetTimer()
+	for b.Loop() {
+		zqic.ParseH3Priority(data)
 	}
 }

@@ -7,6 +7,7 @@ package zqic_test
 import (
 	"bytes"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zqic"
@@ -118,5 +119,67 @@ func TestFrameDeclaredLengthFitsInput(t *testing.T) {
 				t.Fatalf("frame %x length %d consumed %d, error %v", prefix[0], length, n, err)
 			}
 		}
+	}
+}
+
+func TestH3FrameBorrowedPayload(t *testing.T) {
+	for _, payload := range []string{"", "h3"} {
+		wire := []byte{0x40, 0, 0x40, byte(len(payload))} // DATA type and length in two bytes each
+		wire = append(wire, payload...)
+		frameEnd := len(wire)
+		wire = append(wire, byte(zqic.H3FrameHeaders), 0)
+		for i := range frameEnd {
+			if _, n, err := zqic.ParseH3Frame(wire[:i]); n != 0 || err != zqic.ErrFrameTruncated {
+				t.Fatalf("prefix of %d bytes consumed %d, error %v", i, n, err)
+			}
+		}
+		f, n, err := zqic.ParseH3Frame(wire)
+		if err != nil || n != frameEnd || f.Type != zqic.H3FrameData || f.Length != uint64(len(payload)) ||
+			string(f.Payload) != payload || cap(f.Payload) != len(payload) {
+			t.Fatalf("DATA consumed %d, payload %q with capacity %d, error %v", n, f.Payload, cap(f.Payload), err)
+		}
+		if len(payload) > 0 && &f.Payload[0] != &wire[4] {
+			t.Fatal("DATA does not borrow its wire payload")
+		}
+		grown := append(f.Payload, 0xff)
+		next, m, err := zqic.ParseH3Frame(wire[n:])
+		if grown[len(payload)] != 0xff || err != nil || m != 2 || next.Type != zqic.H3FrameHeaders {
+			t.Fatalf("following HEADERS consumed %d, type %x, error %v", m, next.Type, err)
+		}
+	}
+}
+
+type frameBorrowHandler struct {
+	testHandler
+	check func([]byte)
+}
+
+func (h *frameBorrowHandler) OnDatagram(_ *zqic.ConnState, data []byte) {
+	h.check(data)
+}
+
+func (h *frameBorrowHandler) OnConnectionClose(_ *zqic.ConnState, _ uint64, reason []byte) {
+	h.check(reason)
+}
+
+func TestFrameBorrowAcrossCallbacks(t *testing.T) {
+	storage := []byte("dc!")
+	calls := 0
+	h := &frameBorrowHandler{check: func(data []byte) {
+		t.Helper()
+		if calls >= 2 || len(data) != 1 || cap(data) != 1 || &data[0] != &storage[calls] {
+			t.Fatalf("callback %d received %q with capacity %d", calls, data, cap(data))
+		}
+		_ = append(data, '?')
+		calls++
+	}}
+	c := datagramConn(t, h, 8, 0)
+	frames := []zqic.ParsedFrame{
+		{Type: zqic.FrameDatagramLen, Data: storage[:1]},
+		{Type: zqic.FrameConnectionClose, Reason: storage[1:2]},
+	}
+	c.OnPacketReceived(0, frames, time.Unix(1, 0))
+	if calls != 2 || string(storage) != "dc!" {
+		t.Fatalf("received %d callbacks, storage %q", calls, storage)
 	}
 }

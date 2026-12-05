@@ -1,0 +1,365 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zqic
+
+import (
+	"math"
+	"math/bits"
+	"net/netip"
+	"time"
+
+	"code.hybscloud.com/iox"
+)
+
+// DatagramPath names both ends of a UDP path. Use concrete, zone-free
+// addresses and carry an IPv6 scope in Interface. A zero Interface on adoption
+// accepts input on any interface with that exact local address and port.
+type DatagramPath struct {
+	Local, Peer netip.AddrPort
+	Interface   uint32
+}
+
+func (p DatagramPath) canonical() (DatagramPath, bool) {
+	local, peer := p.Local.Addr().Unmap(), p.Peer.Addr().Unmap()
+	if !local.IsValid() || !peer.IsValid() || local.BitLen() != peer.BitLen() ||
+		local.IsUnspecified() || peer.IsUnspecified() || local.IsMulticast() || peer.IsMulticast() ||
+		local.Zone() != "" || peer.Zone() != "" || p.Local.Port() == 0 || p.Peer.Port() == 0 {
+		return DatagramPath{}, false
+	}
+	p.Local, p.Peer = netip.AddrPortFrom(local, p.Local.Port()), netip.AddrPortFrom(peer, p.Peer.Port())
+	return p, true
+}
+
+// EndpointConfig bounds the connections on one host. Locally issued
+// connection IDs must have the same nonzero length for short-header routing.
+type EndpointConfig struct {
+	Capacity, LocalCIDLength int
+}
+
+// Endpoint routes established connections and validates changes of client UDP
+// port. One owner serializes admission, ingress, service and host completion.
+// Construct it with NewEndpoint and do not copy it.
+type Endpoint struct {
+	slots     []endpointSlot
+	occupied  []uint64 // one bit per live slot, ending at the highest occupied word
+	routes    map[ConnID]endpointRoute
+	cidLength int
+	next      int
+	onRetire  func()
+}
+
+type endpointSlot struct {
+	flight *ApplicationFlight
+	path   DatagramPath
+	gen    uint64
+}
+
+type endpointRoute struct {
+	slot     int
+	sequence uint64
+}
+
+// ConnRef identifies one connection incarnation. It is comparable and safe
+// to retain across route retirement and reuse of an endpoint slot.
+type ConnRef struct {
+	ep   *Endpoint
+	slot int
+	gen  uint64
+}
+
+// NewEndpoint provisions a CID table and round-robin scheduler for a shared UDP host.
+func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
+	if cfg.Capacity <= 0 || cfg.LocalCIDLength < 1 || cfg.LocalCIDLength > 20 {
+		return nil, ErrTransportParam
+	}
+	return &Endpoint{
+		slots:     make([]endpointSlot, cfg.Capacity),
+		occupied:  make([]uint64, 0, 1+(cfg.Capacity-1)/64),
+		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
+		cidLength: cfg.LocalCIDLength,
+	}, nil
+}
+
+// Adopt registers a TLS-authenticated flight and its validated path. Supply
+// fresh keys and a fresh local CID for each incarnation. An error leaves the
+// flight with the caller. Capacity pressure returns iox.ErrWouldBlock.
+func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef, error) {
+	path, ok := path.canonical()
+	if !ok {
+		return ConnRef{}, ErrDatagramPath
+	}
+	if flight == nil || flight.conn == nil || flight.route.ep != nil || flight.State() != ConnEstablished {
+		return ConnRef{}, ErrInvalidTransition
+	}
+	cid, ok := flight.conn.LocalCIDs.Find(0)
+	if !ok || cid.Len() != e.cidLength {
+		return ConnRef{}, ErrTransportParam
+	}
+	if _, exists := e.routes[cid]; exists {
+		return ConnRef{}, ErrInvalidTransition
+	}
+	for i := range e.slots {
+		s := &e.slots[i]
+		if s.flight == nil && s.gen < math.MaxUint64 {
+			*s = endpointSlot{flight: flight, path: path, gen: s.gen + 1}
+			word := i / 64
+			if word >= len(e.occupied) {
+				e.occupied = e.occupied[:word+1]
+			}
+			e.occupied[word] |= uint64(1) << (i % 64)
+			ref := ConnRef{e, i, s.gen}
+			e.routes[cid], flight.route = endpointRoute{slot: i}, ref
+			if flight.conn.initiator == StreamInitServer {
+				flight.adoptPath(path)
+			}
+			return ref, nil
+		}
+	}
+	return ConnRef{}, iox.ErrWouldBlock
+}
+
+// Flight returns the original flight while the connection is registered.
+func (r ConnRef) Flight() (*ApplicationFlight, bool) {
+	if r.ep == nil {
+		return nil, false
+	}
+	s := &r.ep.slots[r.slot]
+	if s.gen != r.gen || s.flight == nil {
+		return nil, false
+	}
+	return s.flight, true
+}
+
+// IssueCID registers a fresh local connection ID and queues its reliable
+// NEW_CONNECTION_ID advertisement. Supply a unique, unpredictable reset token.
+// The peer can use any registered ID to address this connection.
+// At the peer's active ID limit or the local eight-ID limit, it returns
+// iox.ErrWouldBlock. A refusal consumes no sequence number.
+func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
+	f, ok := r.Flight()
+	if !ok || f.State() != ConnEstablished {
+		return 0, ErrInvalidTransition
+	}
+	if cid.Len() != r.ep.cidLength {
+		return 0, ErrTransportParam
+	}
+	if _, exists := r.ep.routes[cid]; exists {
+		return 0, ErrInvalidTransition
+	}
+	c := f.conn
+	for _, entry := range c.LocalCIDs.ids[:c.LocalCIDs.count] {
+		if entry.active && entry.resetTokenActive && entry.resetToken == token {
+			return 0, ErrInvalidTransition
+		}
+	}
+	if uint64(c.LocalCIDs.Active()) >= min(f.peerCIDLimit, uint64(len(c.LocalCIDs.ids))) {
+		return 0, iox.ErrWouldBlock
+	}
+	seq, err := c.advertiseCID(cid, token)
+	if err != nil {
+		return 0, err
+	}
+	r.ep.routes[cid] = endpointRoute{r.slot, seq}
+	return seq, nil
+}
+
+func (e *Endpoint) remove(i int) {
+	s := &e.slots[i]
+	ids := &s.flight.conn.LocalCIDs
+	for _, entry := range ids.ids[:ids.count] {
+		if entry.active {
+			delete(e.routes, entry.cid)
+		}
+	}
+	s.flight.route = ConnRef{}
+	*s = endpointSlot{gen: s.gen}
+	e.occupied[i/64] &^= uint64(1) << (i % 64)
+	for n := len(e.occupied); n > 0 && e.occupied[n-1] == 0; n-- {
+		e.occupied = e.occupied[:n-1]
+	}
+	if e.onRetire != nil {
+		e.onRetire()
+	}
+}
+
+// nextOccupied returns the first occupied slot in [start, end), or end.
+// A service callback can change any slot, so look again after each visit.
+func (e *Endpoint) nextOccupied(start, end int) int {
+	for start < end && start/64 < len(e.occupied) {
+		base := start - start%64
+		word := e.occupied[start/64] & (^uint64(0) << (start % 64))
+		if word != 0 {
+			return min(end, base+bits.TrailingZeros64(word))
+		}
+		start = base + 64
+	}
+	return end
+}
+
+func (e *Endpoint) registered(yield func(int, *ApplicationFlight) bool) {
+	for i := 0; i < len(e.slots); {
+		f := e.slots[i].flight
+		if f == nil {
+			i = e.nextOccupied(i+1, len(e.slots))
+			continue
+		}
+		if !yield(i, f) {
+			return
+		}
+		i++
+	}
+}
+
+// Abort removes all routes for the connection and stops it with the supplied
+// local cause. Use it for a host failure or forced teardown. For orderly application
+// close call ApplicationFlight.Close and service the retirement deadline.
+// The host must still return every outstanding physical target.
+func (r ConnRef) Abort(cause error) error {
+	f, ok := r.Flight()
+	if !ok || cause == nil {
+		return ErrInvalidTransition
+	}
+	r.ep.remove(r.slot)
+	if f.State() != ConnClosed {
+		f.stop(cause)
+	}
+	return nil
+}
+
+// OpenPacket routes one complete short-header packet on its receiving path.
+// Pass writable scratch of at least len(packet)-16 bytes. On a nil error,
+// a nonzero reference identifies the flight that opened the packet. Unknown
+// routes, unmatched paths and skipped packets return a zero reference.
+// A connection-specific error carries the original flight's reference. Return
+// truncated host datagrams to the host before calling this method.
+func (e *Endpoint) OpenPacket(dst, packet []byte, path DatagramPath, now time.Time) (ConnRef, error) {
+	return e.openPacket(dst, packet, path, now, len(packet))
+}
+
+func (e *Endpoint) openPacket(dst, packet []byte, path DatagramPath, now time.Time, udpSize int) (ConnRef, error) {
+	h, off, err := ParseShortHeader(packet, e.cidLength)
+	if err != nil || packet[0]&0x40 == 0 || len(packet)-off < 20 {
+		return ConnRef{}, nil
+	}
+	cid, _ := NewConnID(h.DCID)
+	route, ok := e.routes[cid]
+	if !ok {
+		return ConnRef{}, nil
+	}
+	s := &e.slots[route.slot]
+	path, ok = path.canonical()
+	if !ok || s.path.Local != path.Local || s.path.Peer.Addr() != path.Peer.Addr() ||
+		s.flight.paths == nil && s.path.Peer != path.Peer ||
+		s.path.Interface != 0 && s.path.Interface != path.Interface || udpSize > len(s.flight.early.buf) {
+		return ConnRef{}, nil
+	}
+	ref := ConnRef{e, route.slot, s.gen}
+	if len(dst) < len(packet)-16 {
+		return ref, ErrPacketTruncated
+	}
+	origin := packetOrigin{localSeq: route.sequence, addr: path, bytes: len(packet)}
+	routed, err := s.flight.openPacket(dst, packet, off, origin, now)
+	if !routed {
+		return ConnRef{}, nil
+	}
+	return ref, err
+}
+
+// OutboundDatagram retains the chosen destination and issuing connection
+// alongside its send handle. The sealed bytes occupy dst[:Size] in Prepare.
+type OutboundDatagram struct {
+	PreparedDatagram
+	Conn ConnRef
+	Path DatagramPath
+	Size int
+}
+
+// Prepare takes one round-robin turn across registered flights. It includes any
+// remaining Handshake output. A blocked connection yields to the next one.
+// On iox.ErrWouldBlock no preparation is held. Other errors identify their
+// connection in the result. A submitted target always settles its original flight.
+func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) {
+	for left := len(e.slots); left > 0; {
+		i := e.next
+		s := &e.slots[i]
+		f := s.flight
+		next := i + 1
+		if f == nil {
+			// Skip only the empty part of this turn, up to the wrap point.
+			end := i + min(left, len(e.slots)-i)
+			next = e.nextOccupied(next, end)
+		}
+		left -= next - i
+		e.next = next
+		if next == len(e.slots) {
+			e.next = 0
+		}
+		if f == nil {
+			continue
+		}
+		f.Service(now)
+		if s.flight != f {
+			continue
+		}
+		if f.State() == ConnClosed {
+			e.remove(i)
+			continue
+		}
+		if f.State() == ConnDraining {
+			continue
+		}
+		var p PreparedDatagram
+		var size int
+		var err error
+		ref, path := ConnRef{e, i, s.gen}, s.path
+		if h := f.handshake; h != nil && (!h.space[PNSpaceInitial].discarded || !h.space[PNSpaceHandshake].discarded) {
+			p, size, err = h.prepare(dst, now)
+		}
+		if size == 0 && (err == nil || err == iox.ErrWouldBlock) {
+			p, size, err = f.prepare(dst, now)
+			if size > 0 && f.draft.path != nil {
+				path = f.draft.path.addr
+			}
+		}
+		if err != iox.ErrWouldBlock {
+			return OutboundDatagram{p, ref, path, size}, err
+		}
+	}
+	return OutboundDatagram{}, iox.ErrWouldBlock
+}
+
+// Service advances every registered flight and removes terminal routes. It
+// returns the earliest remaining deadline after service callbacks finish.
+// Pass writable=false while waiting for host capacity so due ACKs and pacing
+// wakes can wait. Service again on capacity, input or a send result. Keep
+// reaping targets after route removal.
+func (e *Endpoint) Service(now time.Time, writable bool) (time.Time, bool) {
+	e.advance(now)
+	return e.nextDeadline(now, writable)
+}
+
+func (e *Endpoint) advance(now time.Time) {
+	for i, f := range e.registered {
+		f.Service(now)
+		if f.State() == ConnClosed && e.slots[i].flight == f {
+			e.remove(i)
+		}
+	}
+}
+
+func (e *Endpoint) nextDeadline(now time.Time, writable bool) (time.Time, bool) {
+	// A later callback may have changed the deadline or incarnation of an
+	// earlier flight. Choose the wake from the connections that remain.
+	var deadline time.Time
+	var armed bool
+	for i, f := range e.registered {
+		if f.State() == ConnClosed {
+			e.remove(i)
+		} else if at, ok := f.nextDeadline(now, writable); ok && (!armed || at.Before(deadline)) {
+			deadline, armed = at, true
+		}
+	}
+	return deadline, armed
+}

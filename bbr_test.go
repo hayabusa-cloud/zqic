@@ -72,6 +72,89 @@ func TestBBRRTpropEstimation(t *testing.T) {
 	}
 }
 
+func TestBBRStartupToDrain(t *testing.T) {
+	const packets, size = 10, zqic.MaxDatagramSize
+	for _, tracked := range []bool{false, true} {
+		b := zqic.NewBBR()
+		p := zqic.NewPath(1, b)
+		now := time.Unix(1, 0)
+		for round := range 5 {
+			for range packets {
+				if tracked {
+					if _, ok := p.RecordSent(size, true, now); !ok {
+						t.Fatal("path refused packet")
+					}
+				} else {
+					b.OnPacketSent(size, now)
+				}
+			}
+			at := now.Add(100 * time.Millisecond)
+			if tracked {
+				first := int64(round * packets)
+				last := first + packets - 1
+				p.OnACK(&zqic.AckFrame{LargestAcked: last, Ranges: []zqic.ResolvedRange{{Smallest: first, Largest: last}}}, at)
+			} else {
+				for range packets {
+					b.OnPacketAcked(size, now, at)
+					if round == 0 && b.CongestionWindow() < zqic.InitialWindow() {
+						t.Fatal("partial first flight shrank the initial window")
+					}
+				}
+			}
+			if b.BytesInFlight() != 0 || b.BtlBw() != packets*size*10 || round == 0 && !b.InSlowStart() {
+				t.Fatalf("tracked=%t round=%d: flight %d, rate %d, startup %t", tracked, round, b.BytesInFlight(), b.BtlBw(), b.InSlowStart())
+			}
+			now = at
+		}
+		if b.InSlowStart() {
+			t.Fatal("five steady flights did not leave Startup")
+		}
+	}
+}
+
+func TestBBRReorderedPacketsSharingSendTime(t *testing.T) {
+	b := zqic.NewBBR()
+	p := zqic.NewPath(0, b)
+	t0 := time.Unix(1, 0)
+	t1, t2 := t0.Add(100*time.Millisecond), t0.Add(200*time.Millisecond)
+	ack := func(pn int64, at time.Time) {
+		p.OnACK(&zqic.AckFrame{LargestAcked: pn, Ranges: []zqic.ResolvedRange{{Smallest: pn, Largest: pn}}}, at)
+	}
+	p.RecordSent(1200, true, t0)
+	p.RecordSent(1200, true, t1)
+	ack(0, t1)
+	p.RecordSent(1200, true, t1)
+	ack(2, t2)
+	if b.BtlBw() != 12000 || b.BytesInFlight() != 1200 {
+		t.Fatalf("newer send: rate %d, flight %d", b.BtlBw(), b.BytesInFlight())
+	}
+	ack(1, t2)
+	if b.BtlBw() != 18000 || b.BytesInFlight() != 0 {
+		t.Fatalf("older send: rate %d, flight %d", b.BtlBw(), b.BytesInFlight())
+	}
+}
+
+func TestBBRSnapshotSurvivesTrackerCompaction(t *testing.T) {
+	b := zqic.NewBBR()
+	p := zqic.NewPath(1, b)
+	start := time.Unix(1, 0)
+	mid := start.Add(100 * time.Millisecond)
+	for range 3 {
+		p.RecordSent(1200, true, start)
+	}
+	p.OnACK(&zqic.AckFrame{LargestAcked: 1, Ranges: []zqic.ResolvedRange{{Smallest: 1, Largest: 1}}}, mid)
+	p.RecordSent(6000, true, mid)
+	for pn := 4; pn <= 256; pn++ {
+		if n, ok := p.RecordSent(1, true, mid); !ok || n != int64(pn) {
+			t.Fatal("reusing the acknowledged slot", pn, n, ok)
+		}
+	}
+	p.OnACK(&zqic.AckFrame{LargestAcked: 3, Ranges: []zqic.ResolvedRange{{Smallest: 3, Largest: 3}}}, mid.Add(100*time.Millisecond))
+	if got := b.BtlBw(); got != 60000 {
+		t.Fatalf("compacted packet's rate = %d, want 60000", got)
+	}
+}
+
 func TestBBRStandaloneAmbiguousTimestamp(t *testing.T) {
 	b := zqic.NewBBR()
 	start := time.Unix(1, 0)
@@ -85,6 +168,24 @@ func TestBBRStandaloneAmbiguousTimestamp(t *testing.T) {
 	}
 	if b.BytesInFlight() != 0 || b.BtlBw() != 12000 {
 		t.Fatal("ambiguous feedback", b.BytesInFlight(), b.BtlBw())
+	}
+}
+
+func TestBBRTrackedACKAllocations(t *testing.T) {
+	b := zqic.NewBBR()
+	p := zqic.NewPath(1, b)
+	ack := zqic.AckFrame{Ranges: make([]zqic.ResolvedRange, 1)}
+	now := time.Unix(1, 0)
+	allocs := testing.AllocsPerRun(100, func() {
+		first, _ := p.RecordSent(1200, true, now)
+		last, _ := p.RecordSent(1200, true, now)
+		ack.LargestAcked = last
+		ack.Ranges[0] = zqic.ResolvedRange{Smallest: first, Largest: last}
+		now = now.Add(time.Millisecond)
+		p.OnACK(&ack, now)
+	})
+	if allocs != 0 || b.BytesInFlight() != 0 || b.BtlBw() != 2400000 {
+		t.Fatalf("allocations %v, flight %d, rate %d", allocs, b.BytesInFlight(), b.BtlBw())
 	}
 }
 

@@ -82,6 +82,193 @@ func TestConnTransitionInvalid(t *testing.T) {
 	}
 }
 
+// --- Stream ID tests ---
+
+func TestStreamIDClientBidi(t *testing.T) {
+	id := zqic.NewStreamID(zqic.StreamInitClient, zqic.StreamBidi, 0)
+	if id.Initiator() != zqic.StreamInitClient {
+		t.Fatal("expected client")
+	}
+	if id.Type() != zqic.StreamBidi {
+		t.Fatal("expected bidi")
+	}
+}
+
+func TestStreamIDServerUni(t *testing.T) {
+	id := zqic.NewStreamID(zqic.StreamInitServer, zqic.StreamUni, 5)
+	if id.Initiator() != zqic.StreamInitServer {
+		t.Fatal("expected server")
+	}
+	if id.Type() != zqic.StreamUni {
+		t.Fatal("expected uni")
+	}
+	if uint64(id) != 5<<2|2|1 {
+		t.Fatalf("id=%d", id)
+	}
+}
+
+// --- StreamMap tests ---
+
+func TestStreamMapOpenBidi(t *testing.T) {
+	m := zqic.NewStreamMap(10, 5)
+	s, err := m.OpenBidi(zqic.StreamInitClient, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ID.Type() != zqic.StreamBidi {
+		t.Fatal("expected bidi")
+	}
+	if m.Len() != 1 {
+		t.Fatalf("len=%d", m.Len())
+	}
+}
+
+func TestStreamMapOpenUni(t *testing.T) {
+	m := zqic.NewStreamMap(10, 5)
+	s, err := m.OpenUni(zqic.StreamInitServer, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if s.ID.Type() != zqic.StreamUni {
+		t.Fatal("expected uni")
+	}
+}
+
+func TestStreamMapLimit(t *testing.T) {
+	m := zqic.NewStreamMap(2, 1)
+	m.OpenBidi(zqic.StreamInitClient, 64)
+	m.OpenBidi(zqic.StreamInitClient, 64)
+	_, err := m.OpenBidi(zqic.StreamInitClient, 64)
+	if err == nil {
+		t.Fatal("expected stream limit error")
+	}
+}
+
+func TestStreamMapUniLimit(t *testing.T) {
+	m := zqic.NewStreamMap(10, 1)
+	m.OpenUni(zqic.StreamInitClient, 64)
+	_, err := m.OpenUni(zqic.StreamInitClient, 64)
+	if err == nil {
+		t.Fatal("expected stream limit error")
+	}
+}
+
+func TestStreamMapGetInsertRemove(t *testing.T) {
+	m := zqic.NewStreamMap(10, 10)
+	s, _ := m.OpenBidi(zqic.StreamInitClient, 64)
+	id := s.ID
+
+	got := m.Get(id)
+	if got != s {
+		t.Fatal("Get returned wrong stream")
+	}
+
+	m.Remove(id)
+	if m.Get(id) != nil {
+		t.Fatal("stream should be removed")
+	}
+}
+
+func TestStreamMapInsertDuplicate(t *testing.T) {
+	m := zqic.NewStreamMap(10, 10)
+	s := zqic.NewStream(zqic.NewStreamID(zqic.StreamInitClient, zqic.StreamBidi, 0), 64)
+	if !m.Insert(s) {
+		t.Fatal("first insert should succeed")
+	}
+	if m.Insert(s) {
+		t.Fatal("duplicate insert should fail")
+	}
+}
+
+func TestStreamMapRejectsUndefinedInitiator(t *testing.T) {
+	m := zqic.NewStreamMap(1, 1)
+	for _, open := range []func(zqic.StreamInitiator, int) (*zqic.Stream, error){m.OpenBidi, m.OpenUni} {
+		if st, err := open(zqic.StreamInitiator(2), 64); st != nil || err != zqic.ErrInvalidTransition {
+			t.Errorf("undefined initiator returned a stream: %t, error: %v", st != nil, err)
+		}
+		if _, err := open(zqic.StreamInitClient, 64); err != nil {
+			t.Errorf("valid initiator after refusal: %v", err)
+		}
+	}
+}
+
+func TestStreamMapOpenPreservesRegisteredIDs(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		kind zqic.StreamType
+		open func(*zqic.StreamMap, zqic.StreamInitiator, int) (*zqic.Stream, error)
+	}{
+		{"bidi", zqic.StreamBidi, (*zqic.StreamMap).OpenBidi},
+		{"uni", zqic.StreamUni, (*zqic.StreamMap).OpenUni},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			m := zqic.NewStreamMap(2, 2)
+			first := zqic.NewStreamID(zqic.StreamInitServer, tc.kind, 0)
+			retired := zqic.NewStreamID(zqic.StreamInitServer, tc.kind, 1)
+			st := zqic.NewStream(first, 64)
+			if !m.Insert(st) || !m.Insert(zqic.NewStream(retired, 64)) {
+				t.Fatal("could not register streams")
+			}
+			m.Remove(retired)
+			if _, err := tc.open(m, zqic.StreamInitServer, 64); err != zqic.ErrStreamLimit {
+				t.Errorf("open at the limit returned %v", err)
+			}
+			m.SetMaxBidi(5)
+			m.SetMaxUni(5)
+			later := zqic.NewStreamID(zqic.StreamInitServer, tc.kind, 4)
+			if !m.Insert(zqic.NewStream(later, 64)) {
+				t.Fatal("could not register a later ID")
+			}
+			next, err := tc.open(m, zqic.StreamInitServer, 64)
+			if err != nil || next.ID != first+8 || m.Get(first) != st || m.Get(retired) != nil {
+				t.Fatal("open must preserve the live stream, leave the retired ID empty and assign sequence 2")
+			}
+		})
+	}
+}
+
+func TestStreamMapStopsAtLargestStreamID(t *testing.T) {
+	c := newConnWithStreamCredit(nil, 64, zqic.MaxStreamsLimit, zqic.MaxStreamsLimit)
+	c.Streams.SetMaxBidi(zqic.MaxStreamsLimit + 1)
+	c.Streams.SetMaxUni(zqic.MaxStreamsLimit + 1)
+	for _, kind := range []zqic.StreamType{zqic.StreamBidi, zqic.StreamUni} {
+		last := zqic.NewStreamID(zqic.StreamInitServer, kind, zqic.MaxStreamsLimit-1)
+		if !c.SendStream(uint64(last), 0, []byte("x"), true) {
+			t.Fatalf("could not open final stream %d", last)
+		}
+		open := c.OpenStream
+		if kind == zqic.StreamUni {
+			open = c.OpenUniStream
+		}
+		if st, err := open(); st != nil || err != zqic.ErrStreamLimit {
+			t.Errorf("open after stream %d returned a stream: %t, error: %v", last, st != nil, err)
+		}
+	}
+}
+
+func TestStreamMapSetLimits(t *testing.T) {
+	m := zqic.NewStreamMap(0, 0)
+	_, err := m.OpenBidi(zqic.StreamInitClient, 64)
+	if err == nil {
+		t.Fatal("expected limit error")
+	}
+	m.SetMaxBidi(5)
+	_, err = m.OpenBidi(zqic.StreamInitClient, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+
+	_, err = m.OpenUni(zqic.StreamInitClient, 64)
+	if err == nil {
+		t.Fatal("expected limit error")
+	}
+	m.SetMaxUni(5)
+	_, err = m.OpenUni(zqic.StreamInitClient, 64)
+	if err != nil {
+		t.Fatal(err)
+	}
+}
+
 // --- FlowController tests ---
 
 func TestFlowControllerConsume(t *testing.T) {

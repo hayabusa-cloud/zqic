@@ -1,0 +1,602 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zqic_test
+
+import (
+	"bytes"
+	"net/netip"
+	"testing"
+	"time"
+
+	"code.hybscloud.com/iox"
+	"code.hybscloud.com/zqic"
+)
+
+func portPath(port uint16) zqic.DatagramPath {
+	p := endpointPath()
+	p.Peer = netip.AddrPortFrom(p.Peer.Addr(), port)
+	return p
+}
+
+func (x *routedCIDTest) ingress(p zqic.DatagramPath, wire []byte, want zqic.ConnRef) {
+	x.t.Helper()
+	var scratch [1200]byte
+	if ref, err := x.ep.OpenPacket(scratch[:], wire, p, x.now); err != nil || ref != want {
+		x.t.Fatal("routed input", p.Peer, ref, err)
+	}
+}
+
+type portPacket struct {
+	zqic.OutboundDatagram
+	dcid      string
+	challenge []byte
+	response  []byte
+	ordinary  bool
+}
+
+func (x *routedCIDTest) outbound() portPacket {
+	x.t.Helper()
+	var wire, scratch [1200]byte
+	out, err := x.ep.Prepare(wire[:], x.now)
+	if err != nil || !out.Eligible() {
+		x.t.Fatal("prepare", out, err)
+	}
+	// The fixture uses two-byte local and peer CIDs throughout.
+	b, _, err := x.peer.OpenTo(scratch[:], wire[:out.Size], 3, x.now, time.Second)
+	if err != nil {
+		x.t.Fatal(err)
+	}
+	p := portPacket{OutboundDatagram: out, dcid: string(wire[1:3])}
+	for len(b) > 0 {
+		f, n, err := zqic.ParseFrame(b)
+		if err != nil {
+			x.t.Fatal(err)
+		}
+		switch f.Type {
+		case zqic.FramePadding:
+		case zqic.FramePathChallenge:
+			p.challenge = bytes.Clone(f.ParsedFrame().Data)
+		case zqic.FramePathResponse:
+			p.response = bytes.Clone(f.ParsedFrame().Data)
+		default:
+			p.ordinary = true
+		}
+		b = b[n:]
+	}
+	return p
+}
+
+func (x *routedCIDTest) sent(p portPacket) {
+	x.t.Helper()
+	appSent(x.t, appPublish(x.t, p.PreparedDatagram, x.now), p.Size)
+}
+
+func (x *routedCIDTest) echo(token []byte, via zqic.DatagramPath) {
+	x.t.Helper()
+	if len(token) != 8 {
+		x.t.Fatal("missing challenge", token)
+	}
+	x.ingress(via, x.packet("aa", append([]byte{byte(zqic.FramePathResponse)}, token...)...), x.ref)
+}
+
+func TestEndpointPortShortProofBeforeHostResult(t *testing.T) {
+	for _, result := range []zqic.DatagramOutcome{zqic.DatagramUnsent, zqic.DatagramSent} {
+		x := routedCIDRole(t, zqic.ServerRole, 2)
+		old, next := endpointPath(), portPath(4000)
+		x.ingress(next, x.packet("aa", byte(zqic.FramePing)), x.ref)
+		short := x.outbound()
+		if short.Path != next || short.Size != 32 || short.dcid != "pp" || short.ordinary {
+			t.Fatalf("first rebinding probe %+v", short)
+		}
+		target := appPublish(t, short.PreparedDatagram, x.now)
+		x.echo(short.challenge, old)
+		if result == zqic.DatagramUnsent {
+			retry, err := target.Release(result, 0)
+			if err != nil || !retry.Eligible() {
+				t.Fatal("zero-byte result granted reachability", retry, err)
+			}
+			appSent(t, appPublish(t, retry, x.now), short.Size)
+			previous := x.outbound()
+			if previous.Path != old || previous.Size != 1200 || previous.ordinary {
+				t.Fatal("early echo validated an unsent probe", previous)
+			}
+			x.sent(previous)
+			x.echo(short.challenge, old)
+		} else {
+			appSent(t, target, short.Size)
+		}
+		full := x.outbound()
+		if full.Path != next || full.Size != 1200 || full.ordinary || bytes.Equal(short.challenge, full.challenge) {
+			t.Fatal("short proof did not enable a fresh full-size challenge", full)
+		}
+		x.sent(full)
+		x.echo(full.challenge, old)
+		// A previously validated path is still challenged after the move.
+		if result == zqic.DatagramSent {
+			prior := x.outbound()
+			if prior.Path != old || prior.Size != 1200 || prior.ordinary || bytes.Equal(prior.challenge, full.challenge) {
+				t.Fatal("old path probe", prior)
+			}
+			x.sent(prior)
+			x.echo(prior.challenge, next)
+		}
+		x.now = x.now.Add(5 * time.Second)
+		if err := x.flight.QueueDatagram([]byte("after validation")); err != nil {
+			t.Fatal(err)
+		}
+		out := x.outbound()
+		if !out.ordinary || out.Path != next {
+			t.Fatal("validated destination expired", out)
+		}
+	}
+}
+
+func TestEndpointPortSelectionWithOldSendOutstanding(t *testing.T) {
+	for _, result := range []zqic.DatagramOutcome{zqic.DatagramUnsent, zqic.DatagramSent} {
+		x := routedCIDRole(t, zqic.ServerRole, 2)
+		old, next, third := endpointPath(), portPath(4000), portPath(4001)
+		if err := x.flight.QueueDatagram([]byte("old address")); err != nil {
+			t.Fatal(err)
+		}
+		out := x.outbound()
+		target := appPublish(t, out.PreparedDatagram, x.now)
+		delayed := x.packet("aa", 1)
+		newer := x.packet("aa", 1)
+		probe := append([]byte{byte(zqic.FramePathChallenge)}, []byte("thirdudp")...)
+		x.ingress(third, x.packet("aa", probe...), x.ref)
+		x.ingress(next, newer, x.ref)
+		x.ingress(old, delayed, x.ref)
+		x.ingress(old, newer, x.ref)
+		var buf [1200]byte
+		if _, _, err := x.flight.Prepare(buf[:], x.now); err != zqic.ErrDatagramPath {
+			t.Fatal("addressless prepare", err)
+		}
+		if result == zqic.DatagramUnsent {
+			retry, err := target.Release(result, 0)
+			if err != nil || retry.Eligible() {
+				t.Fatal("old ciphertext eligible for a different port", err)
+			}
+			if err := retry.Abandon(); err != nil {
+				t.Fatal(err)
+			}
+		} else {
+			appSent(t, target, out.Size)
+		}
+		proved := false
+		responded := false
+		for range 5 {
+			p := x.outbound()
+			x.sent(p)
+			if p.Path == third {
+				if p.ordinary || !bytes.Equal(p.response, []byte("thirdudp")) {
+					t.Fatal("probe-only address received ordinary traffic or the wrong response", p)
+				}
+				responded = true
+			}
+			if p.Path == next && len(p.challenge) != 0 {
+				x.echo(p.challenge, old)
+			}
+			if p.ordinary {
+				if p.Path != next {
+					t.Fatal("reordered or duplicated packet chose ordinary destination", p.Path)
+				}
+				proved = true
+				break
+			}
+		}
+		if !proved || !responded {
+			t.Fatal("missing ordinary send or response", proved, responded)
+		}
+	}
+}
+
+func TestEndpointPortDifferentCIDWaitsForSpare(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	x.issue("bb", 1, 1, nil)
+	x.sent(x.outbound())
+	probeAt, ok := x.ep.Service(x.now, false)
+	if !ok {
+		t.Fatal("missing initial probe deadline")
+	}
+	old, next := endpointPath(), portPath(4000)
+	x.ingress(next, x.packet("bb", 1), x.ref)
+	p := x.outbound()
+	if p.Path != old || len(p.challenge) == 0 || p.ordinary {
+		t.Fatal("reused a peer CID across an intentional change", p)
+	}
+	x.sent(p)
+	var buf [1200]byte
+	if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+		t.Fatal("ordinary send without spare CID", err)
+	}
+	if at, ok := x.ep.Service(x.now, false); !ok || !at.After(probeAt) {
+		t.Fatal("probe timer without a destination CID", at, ok)
+	}
+	original, _ := zqic.NewConnID([]byte("pp"))
+	if err := x.flight.SetPeerCID(original); err != zqic.ErrDatagramPath {
+		t.Fatal("explicitly reused original CID", err)
+	}
+	newID := append([]byte{byte(zqic.FrameNewConnectionID), 1, 0, 2, 'q', 'q'}, make([]byte, 16)...)
+	x.ingress(old, x.packet("aa", newID...), x.ref)
+	if at, ok := x.ep.Service(x.now, false); !ok || !at.Equal(probeAt) {
+		t.Fatal("spare CID did not restore the probe deadline", at, ok)
+	}
+	p = x.outbound()
+	if p.Path != next || p.dcid != "qq" || len(p.challenge) == 0 || p.ordinary {
+		t.Fatal("spare CID did not unblock candidate", p)
+	}
+	x.sent(p)
+	x.now = x.now.Add(4 * time.Second)
+	if err := x.flight.QueueDatagram([]byte("after timeout")); err != nil {
+		t.Fatal(err)
+	}
+	p = x.outbound()
+	if p.Path != old || p.dcid != "pp" || !p.ordinary {
+		t.Fatal("validation expiry did not restore original address and CID", p)
+	}
+}
+
+func TestEndpointPortCreditAndEligibility(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, next := endpointPath(), portPath(4000)
+	w := x.packet("aa", 1)
+	bad := bytes.Clone(w)
+	bad[len(bad)-1] ^= 1
+	x.ingress(next, bad, zqic.ConnRef{})
+	for _, p := range []zqic.DatagramPath{
+		{Local: old.Local, Peer: old.Peer}, {Local: old.Peer, Peer: next.Peer, Interface: 1},
+		{Local: old.Local, Peer: netip.MustParseAddrPort("127.0.0.2:4000"), Interface: 1},
+	} {
+		x.ingress(p, w, zqic.ConnRef{})
+	}
+	x.ingress(next, w, x.ref)
+	short := x.outbound()
+	x.ingress(next, x.packet("aa", make([]byte, 400)...), x.ref)
+	if short.Eligible() {
+		t.Fatal("short probe stayed eligible after full padding became affordable")
+	}
+	if err := short.Abandon(); err != nil {
+		t.Fatal(err)
+	}
+	var tiny [80]byte
+	if out, err := x.ep.Prepare(tiny[:], x.now); err == nil {
+		if out.Size == 0 || out.Path != next {
+			t.Fatal("unexpected small output", out)
+		}
+		var scratch [80]byte
+		body, _, err := x.peer.OpenTo(scratch[:], tiny[:out.Size], 3, x.now, time.Second)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for len(body) != 0 {
+			frame, n, err := zqic.ParseFrame(body)
+			if err != nil || frame.Type == zqic.FramePathChallenge || frame.Type == zqic.FramePathResponse {
+				t.Fatal("caller capacity substituted for mandatory padding", frame.Type, err)
+			}
+			body = body[n:]
+		}
+		x.sent(portPacket{OutboundDatagram: out})
+	} else if err != iox.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	full := x.outbound()
+	if full.Size != 1200 || full.Path != next || len(full.challenge) != 8 {
+		t.Fatal("full-size probe", full)
+	}
+	x.sent(full)
+}
+
+func TestEndpointPortAllowanceAndDeadline(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, next := endpointPath(), portPath(4000)
+	st, err := x.flight.OpenStream()
+	if err != nil || !x.flight.SendStream(st.ID, 0, make([]byte, 64), true) {
+		t.Fatal("queue reliable data", err)
+	}
+	ping := x.packet("aa", 1)
+	x.ingress(next, ping, x.ref)
+	x.ingress(next, ping, x.ref)
+	x.ingress(old, x.packet("aa", make([]byte, 600)...), x.ref)
+	var buf [1200]byte
+	sent := 0
+	for turn := 0; ; turn++ {
+		out, err := x.ep.Prepare(buf[:], x.now)
+		if err == iox.ErrWouldBlock {
+			break
+		}
+		if err != nil || !out.Eligible() || turn > 6 {
+			t.Fatal("send with bounded credit", turn, out.Size, err)
+		}
+		if out.Path == next {
+			sent += out.Size
+		}
+		appSent(t, appPublish(t, out.PreparedDatagram, x.now), out.Size)
+	}
+	if sent != 3*len(ping) {
+		t.Fatal("new port send budget", sent, 3*len(ping))
+	}
+	x.now = x.now.Add(50 * time.Millisecond)
+	for _, writable := range []bool{false, true} {
+		if at, ok := x.ep.Service(x.now, writable); !ok || !at.After(x.now) {
+			t.Fatal("deadline at exhausted allowance", writable, at, ok)
+		}
+	}
+	x.ingress(next, x.packet("aa", make([]byte, 72)...), x.ref)
+	if p := x.outbound(); p.Path != next || !p.ordinary {
+		t.Fatal("new credit did not resume reliable output", p)
+	}
+}
+
+func TestEndpointPortProbeAllowance(t *testing.T) {
+	// The fixture uses a two-byte CID, a four-byte packet number and a 16-byte tag.
+	const overhead = 1 + 2 + 4 + 16
+	const pingSize = overhead + 1
+	for _, tc := range []struct {
+		name string
+		left int
+	}{{"exhausted", 0}, {"one byte short", pingSize - 1}, {"exact fit", pingSize}} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedCIDRole(t, zqic.ServerRole, 2)
+			x.sent(x.outbound()) // HANDSHAKE_DONE on the original port.
+			probeAt, ok := x.ep.Service(x.now, false)
+			if !ok || !probeAt.After(x.now) {
+				t.Fatal("initial probe deadline", probeAt, ok)
+			}
+			// Both path checks start before the server has its first RTT sample.
+			validationAt := x.now.Add(3 * probeAt.Sub(x.now))
+			checkTimer := func(stage string, want time.Time) {
+				t.Helper()
+				if at, ok := x.ep.Service(x.now, false); !ok || !at.Equal(want) {
+					t.Errorf("%s: next deadline %v (armed %t), want %v", stage, at.Sub(x.now), ok, want.Sub(x.now))
+				}
+			}
+			if err := x.flight.QueueDatagram(make([]byte, 100)); err != nil {
+				t.Fatal(err)
+			}
+			old := x.outbound()
+			oldSend := appPublish(t, old.PreparedDatagram, x.now)
+			next := portPath(4000)
+			input := make([]byte, 10)
+			input[0] = byte(zqic.FramePing)
+			wire := x.packet("aa", input...)
+			x.ingress(next, wire, x.ref)
+			checkTimer("unsettled send to original port", probeAt)
+			appSent(t, oldSend, old.Size)
+			challenge := x.outbound()
+			if challenge.Path != next || len(challenge.challenge) == 0 {
+				t.Fatal("new port challenge", challenge)
+			}
+			x.sent(challenge)
+			x.sent(x.outbound()) // The server also challenges the original port.
+
+			spend := 3*len(wire) - challenge.Size - tc.left
+			// A length-bearing DATAGRAM adds one byte for its type and one for its length.
+			if err := x.flight.QueueDatagram(make([]byte, spend-overhead-2)); err != nil {
+				t.Fatal(err)
+			}
+			out := x.outbound()
+			if out.Size != spend || out.Path != next {
+				t.Fatal("send to new port", out.Size, spend, out.Path)
+			}
+			want := probeAt
+			if tc.left < pingSize {
+				want = validationAt
+			}
+			checkTimer("prepared", probeAt)
+			target := appPublish(t, out.PreparedDatagram, x.now)
+			checkTimer("published", want)
+			retry, err := target.Release(zqic.DatagramUnsent, 0)
+			if err != nil {
+				t.Fatal(err)
+			}
+			checkTimer("zero-byte result", probeAt)
+			appSent(t, appPublish(t, retry, x.now), out.Size)
+			checkTimer("full send", want)
+			if tc.left < pingSize {
+				x.ingress(endpointPath(), x.packet("aa", 0), x.ref)
+				checkTimer("credit on original port", validationAt)
+				if tc.left == 0 {
+					x.now = probeAt.Add(time.Millisecond)
+					checkTimer("overdue while blocked", validationAt)
+				}
+				x.ingress(next, x.packet("aa", 0), x.ref)
+				if x.now.Before(probeAt) {
+					checkTimer("credit on new port", probeAt)
+				}
+			}
+
+			x.now = probeAt.Add(time.Millisecond)
+			var buf, scratch [pingSize]byte
+			probe, err := x.ep.Prepare(buf[:], x.now)
+			if err != nil || probe.Path != next || probe.Size != pingSize {
+				t.Fatal("overdue probe", probe.Path, probe.Size, err)
+			}
+			body, _, err := x.peer.OpenTo(scratch[:], buf[:], 3, x.now, time.Second)
+			if err != nil || !bytes.Equal(body, []byte{byte(zqic.FramePing)}) {
+				t.Fatal("probe payload", body, err)
+			}
+			appSent(t, appPublish(t, probe.PreparedDatagram, x.now), probe.Size)
+		})
+	}
+}
+
+func TestEndpointPortDelayedProofAndRetry(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, next := endpointPath(), portPath(4000)
+	input := make([]byte, 1000)
+	input[0] = 1
+	x.ingress(next, x.packet("aa", input...), x.ref)
+	first := x.outbound()
+	x.sent(first)
+	prior := x.outbound()
+	x.sent(prior)
+	x.now = x.now.Add(1100 * time.Millisecond)
+	second := x.outbound()
+	if second.Path != next || first.Size != 1200 || second.Size != 1200 ||
+		len(second.challenge) != 8 || bytes.Equal(first.challenge, second.challenge) {
+		t.Fatal("retransmitted validation", first, second)
+	}
+	x.sent(second)
+	x.echo(first.challenge, old)
+	x.now = x.now.Add(5 * time.Second)
+	if err := x.flight.QueueDatagram([]byte("new port")); err != nil {
+		t.Fatal(err)
+	}
+	if p := x.outbound(); p.Path != next || !p.ordinary {
+		t.Fatal("delayed first return did not confirm the path", p)
+	}
+}
+
+func TestEndpointPortShortReturnPreservesFullChallenge(t *testing.T) {
+	for _, pending := range []bool{false, true} {
+		x := routedCIDRole(t, zqic.ServerRole, 2)
+		old, next := endpointPath(), portPath(4000)
+		x.ingress(next, x.packet("aa", 1), x.ref)
+		short := x.outbound()
+		x.sent(short)
+		x.sent(x.outbound()) // revalidation of the original port
+		x.ingress(next, x.packet("aa", make([]byte, 450)...), x.ref)
+		x.now = x.now.Add(1100 * time.Millisecond)
+		full := x.outbound()
+		target := appPublish(t, full.PreparedDatagram, x.now)
+		if full.Path != next || full.Size != 1200 || len(full.challenge) != 8 {
+			t.Fatal("expected expanded retry", full)
+		}
+		if !pending {
+			appSent(t, target, full.Size)
+		}
+		x.echo(short.challenge, old)
+		x.echo(full.challenge, old)
+		if pending {
+			appSent(t, target, full.Size)
+		}
+		x.now = x.now.Add(5 * time.Second)
+		if err := x.flight.QueueDatagram([]byte("after both returns")); err != nil {
+			t.Fatal(err)
+		}
+		if p := x.outbound(); p.Path != next || !p.ordinary {
+			t.Fatal("short return displaced an expanded challenge", pending, p)
+		}
+	}
+}
+
+func TestEndpointPortSameCIDAfterWaitingForSpare(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	x.issue("bb", 1, 1, nil)
+	x.sent(x.outbound())
+	old, next := endpointPath(), portPath(4000)
+	x.ingress(next, x.packet("bb", 1), x.ref)
+	prior := x.outbound()
+	if prior.Path != old {
+		t.Fatal("new address used a reserved CID", prior)
+	}
+	x.sent(prior)
+	x.ingress(next, x.packet("aa", 1), x.ref)
+	if p := x.outbound(); p.Path != next || p.dcid != "pp" || len(p.challenge) != 8 {
+		t.Fatal("same-CID input did not release the wait for a spare", p)
+	}
+}
+
+func TestEndpointPortEvictionWithPublishedChallenge(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, b, c, d := endpointPath(), portPath(4000), portPath(4001), portPath(4002)
+	x.ingress(b, x.packet("aa", append([]byte{byte(zqic.FramePathChallenge)}, []byte("reserved")...)...), x.ref)
+	out := x.outbound()
+	target := appPublish(t, out.PreparedDatagram, x.now)
+	x.ingress(c, x.packet("aa", 1), x.ref)
+	x.ingress(d, x.packet("aa", 0), x.ref) // both other validations still run
+	x.ingress(d, x.packet("aa", 1), x.ref)
+	retry, err := target.Release(zqic.DatagramUnsent, 0)
+	if err != nil || retry.Eligible() || out.Path != b {
+		t.Fatal("evicted zero-byte target", out, err)
+	}
+	if err := retry.Abandon(); err != nil {
+		t.Fatal(err)
+	}
+	x.echo(out.challenge, old)
+	out = x.outbound()
+	if out.Path != d || out.Size != 32 || len(out.response) != 0 {
+		t.Fatal("evicted address affected its replacement", out)
+	}
+}
+
+func TestEndpointPortAdoptsPendingResponse(t *testing.T) {
+	x := &routedCIDTest{t: t, now: time.Unix(100, 0), nextPN: 1}
+	x.flight = routedFlight(t, zqic.ServerRole, "aa", "pp", 0, nil)
+	x.peer = appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+	ask := append([]byte{byte(zqic.FramePathChallenge)}, []byte("original")...)
+	if err := x.flight.Receive(0, ask, x.now); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1200]byte
+	prep, wire := appPrepare(t, x.flight, buf[:], x.now)
+	target := appPublish(t, prep, x.now)
+	var err error
+	x.ep, err = zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	old, next := endpointPath(), portPath(4000)
+	x.ref, err = x.ep.Adopt(old, x.flight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.ingress(next, x.packet("aa", 1), x.ref)
+	appSent(t, target, len(wire))
+	active := x.outbound()
+	x.sent(active)
+	previous := x.outbound()
+	if active.Path != next || previous.Path != old || len(previous.challenge) != 8 || len(previous.response) != 0 {
+		t.Fatal("adopted response sent twice or on the wrong path", active, previous)
+	}
+}
+
+func TestEndpointPortChallengeOnPassivePathExpires(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, next := endpointPath(), portPath(4000)
+	body := make([]byte, 400)
+	body[0] = byte(zqic.FramePathChallenge)
+	copy(body[1:9], "eligible")
+	x.ingress(next, x.packet("aa", body...), x.ref)
+	first := x.outbound()
+	x.sent(first)
+	x.echo(first.challenge, old)
+	if first.Path != next || !bytes.Equal(first.response, []byte("eligible")) || first.ordinary || first.Size != 1200 {
+		t.Fatal("passive response", first)
+	}
+	x.now = x.now.Add(5 * time.Second)
+	x.ingress(next, x.packet("aa", 1), x.ref)
+	first = x.outbound()
+	if first.Path != next || first.Size != 32 || len(first.challenge) != 8 || first.ordinary {
+		t.Fatal("old passive proof continued to fund a new migration", first)
+	}
+}
+
+func TestEndpointPortUnchangedIngressAllocs(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	p := portPath(4000)
+	x.ingress(p, x.packet("aa", 1), x.ref)
+	short := x.outbound()
+	x.sent(short)
+	x.echo(short.challenge, endpointPath())
+	full := x.outbound()
+	x.sent(full)
+	x.echo(full.challenge, endpointPath())
+	var buf, scratch [1200]byte
+	allocs := testing.AllocsPerRun(1000, func() {
+		buf[0], buf[1], buf[2], buf[7] = 0x43, 'a', 'a', 1
+		wire, err := x.peer.Seal(buf[:8], 3, x.nextPN)
+		if err != nil {
+			t.Fatal(err)
+		}
+		x.nextPN++
+		if ref, err := x.ep.OpenPacket(scratch[:], wire, p, x.now); ref != x.ref || err != nil {
+			t.Fatal(ref, err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatal("seal and receive on the validated port", allocs)
+	}
+}

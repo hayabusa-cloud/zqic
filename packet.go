@@ -83,7 +83,7 @@ func ParseLongHeader(b []byte) (PacketHeader, int, error) {
 	if h.Type == PacketRetry {
 		return h, 0, ErrPacketHeader
 	}
-	pos, err := h.readConnectionIDs(b)
+	pos, err := h.readConnectionIDs(b, 20)
 	if err != nil {
 		return h, 0, err
 	}
@@ -118,10 +118,10 @@ func ParseLongHeader(b []byte) (PacketHeader, int, error) {
 	return h, pos, nil
 }
 
-// Both long-header parsers check the seven-byte minimum before reading the CIDs.
-func (h *PacketHeader) readConnectionIDs(b []byte) (int, error) {
+// The caller checks the seven-byte minimum and supplies its version's CID limit.
+func (h *PacketHeader) readConnectionIDs(b []byte, limit int) (int, error) {
 	dcidLen := int(b[5])
-	if dcidLen > 20 {
+	if dcidLen > limit {
 		return 0, ErrCIDLength
 	}
 	pos := 6 + dcidLen
@@ -133,7 +133,7 @@ func (h *PacketHeader) readConnectionIDs(b []byte) (int, error) {
 		return 0, ErrPacketTruncated
 	}
 	scidLen := int(b[pos])
-	if scidLen > 20 {
+	if scidLen > limit {
 		return 0, ErrCIDLength
 	}
 	pos++

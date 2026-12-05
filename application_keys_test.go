@@ -220,6 +220,85 @@ func TestApplicationKeysSimultaneousUpdatesAndBounds(t *testing.T) {
 	}
 }
 
+func TestApplicationKeysDatagramAndRecovery(t *testing.T) {
+	const pto = 10 * time.Millisecond
+	now := time.Unix(100, 0)
+	client, server := trafficPair(t, tls.TLS_AES_128_GCM_SHA256, 32)
+	handler := new(datagramObserver)
+	sender := datagramConn(t, nil, 0, 32)
+	receiver := datagramConn(t, handler, 32, 0)
+	output := func(c *zqic.Conn, keys *zqic.ApplicationKeys) ([]byte, int64) {
+		body, pn := c.Tick(now)
+		if len(body) == 0 {
+			t.Fatal("missing numbered output")
+		}
+		wire := make([]byte, 5+len(body), 5+len(body)+16)
+		wire[0] = 0x43
+		copy(wire[5:], body)
+		wire, err := keys.Seal(wire, 1, uint64(pn))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return wire, pn
+	}
+	deliver := func(c *zqic.Conn, keys *zqic.ApplicationKeys, wire []byte) {
+		var dst [128]byte
+		body, pn, err := keys.OpenTo(dst[:], wire, 1, now, pto)
+		if err != nil {
+			t.Fatal(err)
+		}
+		var frames []zqic.ParsedFrame
+		for _, f := range decodedFrames(t, body) {
+			p, err := f.ParsedFrameChecked()
+			if err != nil {
+				t.Fatal(err)
+			}
+			frames = append(frames, p)
+		}
+		c.OnPacketReceived(pn, frames, now)
+	}
+	if err := sender.QueueDatagram([]byte("first")); err != nil {
+		t.Fatal(err)
+	}
+	old, pn0 := output(sender, client)
+	if !client.InWritePhase(pn0) || client.InWritePhase(pn0+1) {
+		t.Fatal("initial publication interval")
+	}
+	if err := client.InitiateUpdate(true, now); err != nil {
+		t.Fatal(err)
+	}
+	if err := sender.QueueDatagram([]byte("second")); err != nil {
+		t.Fatal(err)
+	}
+	newer, pn1 := output(sender, client)
+	if pn1 != pn0+1 || client.InWritePhase(pn0) || !client.InWritePhase(pn1) {
+		t.Fatal("stale ciphertext after an update")
+	}
+	// The first packet was already sent and delayed on the path.
+	deliver(receiver, server, newer)
+	deliver(receiver, server, newer)
+	if handler.calls != 1 || string(handler.datagramData) != "second" {
+		t.Fatal("new generation duplicate", handler.calls, handler.datagramData)
+	}
+	deliver(receiver, server, old)
+	if handler.calls != 2 || string(handler.datagramData) != "secondfirst" {
+		t.Fatal("delayed datagram", handler.calls, handler.datagramData)
+	}
+	now = now.Add(30 * time.Millisecond)
+	ack, _ := output(receiver, server)
+	deliver(sender, client, ack)
+	if sender.PNState.LargestAcked != pn1 || sender.Congestion.BytesInFlight() != 0 {
+		t.Fatal("authenticated recovery feedback", sender.PNState.LargestAcked, sender.Congestion.BytesInFlight())
+	}
+	at, ok := client.Acknowledge(sender.PNState.LargestAcked, now, pto)
+	if !ok || client.InitiateUpdate(true, at) != nil {
+		t.Fatal("ACK in the updated generation", at, ok)
+	}
+	if client.InWritePhase(pn0) || client.InWritePhase(pn1) {
+		t.Fatal("wrapped phase bit authorized old ciphertext")
+	}
+}
+
 func TestApplicationKeysAuthenticatedOrder(t *testing.T) {
 	// Each wire packet has a valid tag. These two-generation observations
 	// distinguish authenticated number-order errors from an unknown key.

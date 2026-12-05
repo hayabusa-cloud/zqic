@@ -101,6 +101,100 @@ func TestAckManagerRejectsInvalidDelay(t *testing.T) {
 	}
 }
 
+func TestConnAckFrequencyDelayError(t *testing.T) {
+	c := zqic.NewConn(nil, 4096, 4, 4)
+	c.State = zqic.ConnEstablished
+	c.AckMgr = zqic.NewAckManager()
+	var wire [64]byte
+	n := zqic.EncodeAckFreqFrame(wire[:], zqic.AckFreqFrame{RequestMaxAckDelay: 16_384_000})
+	f, _, err := zqic.ParseFrame(wire[:n])
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := f.ParsedFrameChecked()
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(1, 0)
+	c.OnPacketReceived(0, []zqic.ParsedFrame{pf, {Type: zqic.FrameImmediateACK}}, now)
+	out, _ := c.Tick(now)
+	closeFrame, _, err := zqic.ParseFrame(out)
+	if err != nil || closeFrame.Type != zqic.FrameConnectionClose || closeFrame.ErrorCode != uint64(zqic.ProtocolViolation) {
+		t.Fatalf("close type=%v code=%v err=%v", closeFrame.Type, closeFrame.ErrorCode, err)
+	}
+	if c.AckMgr.Pending() != 0 || c.AckMgr.MaxAckDelay() != 25*time.Millisecond {
+		t.Fatal("invalid policy or packet suffix changed ACK state")
+	}
+}
+
+func TestConnIgnoresStaleAckFrequency(t *testing.T) {
+	c := zqic.NewConn(nil, 4096, 4, 4)
+	c.State = zqic.ConnEstablished
+	c.AckMgr = zqic.NewAckManager()
+	c.AckMgr.OnAckFrequency(zqic.AckFreqFrame{SequenceNumber: 5, RequestMaxAckDelay: 25_000})
+	c.OnPacketReceived(0, []zqic.ParsedFrame{{
+		Type: zqic.FrameACKFrequency, HasAckFreq: true,
+		AckFreqValue: zqic.AckFreqFrame{SequenceNumber: 4, RequestMaxAckDelay: zqic.MaxVarint},
+	}}, time.Unix(1, 0))
+	if c.State != zqic.ConnEstablished || c.AckMgr.MaxAckDelay() != 25*time.Millisecond {
+		t.Fatal("obsolete request changed connection or ACK policy")
+	}
+}
+
+func TestConnACKWhileCongested(t *testing.T) {
+	for _, automatic := range []bool{false, true} {
+		c := zqic.NewConn(nil, 4096, 4, 4)
+		now := time.Unix(1, 0)
+		if automatic {
+			c.AckMgr = zqic.NewAckManager()
+			for pn := range int64(2) {
+				c.OnPacketReceived(pn, []zqic.ParsedFrame{{Type: zqic.FramePing}}, now)
+			}
+		} else {
+			c.ScheduleACK(1, 0)
+		}
+		c.Scheduler.EnqueuePing()
+		window := c.Congestion.CongestionWindow()
+		c.Congestion.OnPacketSent(window, now)
+		out, pn := c.Tick(now)
+		f, n, err := zqic.ParseFrame(out)
+		if err != nil || f.Type != zqic.FrameACK || n != len(out) || pn != 0 {
+			t.Fatalf("automatic=%v: expected ACK-only output, pn=%d frame=%v err=%v", automatic, pn, f.Type, err)
+		}
+		if c.Congestion.BytesInFlight() != window || !c.Scheduler.Pending() {
+			t.Fatal("ACK changed bytes in flight or discarded queued work")
+		}
+		if automatic && c.AckMgr.Pending() != 0 {
+			t.Fatal("constructed ACK did not commit its epoch")
+		}
+		if out, pn := c.Tick(now); len(out) != 0 || pn != -1 {
+			t.Fatal("eliciting output bypassed the congestion gate")
+		}
+		c.Congestion.OnPacketAcked(window, now, now.Add(time.Millisecond))
+		out, pn = c.Tick(now.Add(time.Millisecond))
+		f, n, err = zqic.ParseFrame(out)
+		if err != nil || f.Type != zqic.FramePing || n != len(out) || pn != 1 {
+			t.Fatalf("queued PING did not resume: pn=%d frame=%v err=%v", pn, f.Type, err)
+		}
+	}
+}
+
+func TestConnACKDelayFromZeroTime(t *testing.T) {
+	c := zqic.NewConn(nil, 4096, 4, 4)
+	c.AckMgr = zqic.NewAckManager()
+	var start time.Time
+	c.OnPacketReceived(0, []zqic.ParsedFrame{{Type: zqic.FramePing}}, start)
+	out, _ := c.Tick(start.Add(25 * time.Millisecond))
+	f, _, err := zqic.ParseFrame(out)
+	if err != nil {
+		t.Fatal(err)
+	}
+	pf, err := f.ParsedFrameChecked()
+	if err != nil || !pf.HasAckFrame || pf.AckFrameValue.AckDelay != 25_000>>3 {
+		t.Fatalf("ACK delay=%d err=%v", pf.AckFrameValue.AckDelay, err)
+	}
+}
+
 func TestAckManagerFiniteReceiveSet(t *testing.T) {
 	for _, threshold := range []int64{0, 1, 3, 5, zqic.MaxVarint} {
 		for seed := range uint64(32) {
@@ -161,5 +255,28 @@ func TestAckManagerPolicyAllocs(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("allocations=%v, want zero", allocs)
+	}
+}
+
+func TestConnCongestedACKAllocs(t *testing.T) {
+	c := zqic.NewConn(nil, 4096, 4, 4)
+	c.AckMgr = zqic.NewAckManager()
+	now := time.Unix(1, 0)
+	c.Congestion.OnPacketSent(c.Congestion.CongestionWindow(), now)
+	c.Scheduler.EnqueuePing()
+	pn := int64(0)
+	allocs := testing.AllocsPerRun(100, func() {
+		for range 2 {
+			c.OnPacketReceived(pn, []zqic.ParsedFrame{{Type: zqic.FramePing}}, now)
+			pn++
+		}
+		out, _ := c.Tick(now)
+		if len(out) == 0 || c.AckMgr.Pending() != 0 {
+			panic("missing ACK output")
+		}
+		allocSinkInt = len(out)
+	})
+	if allocs != 0 {
+		t.Fatalf("allocations=%v, want zero after connection initialization", allocs)
 	}
 }

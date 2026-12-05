@@ -7,6 +7,7 @@ package zqic
 import (
 	"bytes"
 	"encoding/binary"
+	"slices"
 )
 
 // Role identifies an endpoint's fixed QUIC role.
@@ -391,14 +392,8 @@ func (tp *TransportParams) ValidatePeer(peer Role, initialSourceCID, originalDes
 		if tp.present&serverOnly != 0 {
 			return ErrTransportParam
 		}
-		if tp.ChosenVersion != 0 {
-			found := false
-			for _, version := range tp.CompatibleVersions {
-				found = found || version == tp.ChosenVersion
-			}
-			if !found {
-				return ErrTransportParam
-			}
+		if tp.ChosenVersion != 0 && !slices.Contains(tp.CompatibleVersions, tp.ChosenVersion) {
+			return ErrTransportParam
 		}
 		return nil
 	}
@@ -500,35 +495,24 @@ func marshalVersionInfo(dst []byte, tp *TransportParams) int {
 	return off
 }
 
-// NegotiateVersion implements Compatible Version Negotiation per RFC 9368 §2.
-// Given local compatible versions and peer's version_information TP, it returns
-// the best mutually compatible version. Returns 0 if no compatible version exists.
+// NegotiateVersion selects the first usable local version in the peer's
+// Available Versions, or zero if none is available. Supply local versions in
+// preference order. Versions reserved for negotiation are never selected.
 func NegotiateVersion(local []uint32, peer *TransportParams) uint32 {
-	if peer.ChosenVersion == 0 || len(peer.CompatibleVersions) == 0 {
+	if peer == nil || peer.ChosenVersion == 0 {
 		return 0
 	}
-	// Find the first local version that appears in peer's compatible list.
-	// Local list is ordered by preference (most preferred first).
-	for _, lv := range local {
-		for _, pv := range peer.CompatibleVersions {
-			if lv == pv {
-				return lv
-			}
+	for _, v := range local {
+		if usableVersion(v) && slices.Contains(peer.CompatibleVersions, v) {
+			return v
 		}
 	}
 	return 0
 }
 
-// IsVersionCompatible checks whether a version appears in the compatible list
-// of the version_information transport parameter.
+// IsVersionCompatible reports whether version is usable and appears as the
+// chosen or an available version in the peer's Version Information.
 func IsVersionCompatible(version uint32, tp *TransportParams) bool {
-	if version == tp.ChosenVersion {
-		return true
-	}
-	for _, v := range tp.CompatibleVersions {
-		if v == version {
-			return true
-		}
-	}
-	return false
+	return tp != nil && tp.ChosenVersion != 0 && usableVersion(version) &&
+		(version == tp.ChosenVersion || slices.Contains(tp.CompatibleVersions, version))
 }

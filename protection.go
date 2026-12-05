@@ -30,8 +30,9 @@ var (
 )
 
 const (
-	aesSealLimit = 1 << 23
-	aesFailLimit = 1 << 52
+	aesSealLimit           = 1 << 23
+	aesFailLimit           = 1 << 52
+	maxProtectedPacketSize = 65535
 )
 
 type packetSuite struct {
@@ -172,7 +173,7 @@ func expandQUICLabel(h func() hash.Hash, secret []byte, label string, size int) 
 // At 2^23 seals the owner must retire
 // these keys. Packets are limited to 65535 bytes, including the tag.
 func (k *PacketKeys) Seal(packet []byte, pnOffset int, pn uint64) ([]byte, error) {
-	if len(packet) == 0 || pnOffset < 1 || pnOffset > len(packet) || len(packet) > 65535-16 {
+	if len(packet) == 0 || pnOffset < 1 || pnOffset > len(packet) || len(packet) > maxProtectedPacketSize-16 {
 		return nil, ErrPacketHeader
 	}
 	pnLen := int(packet[0]&3) + 1
@@ -234,7 +235,7 @@ func (k *PacketKeys) OpenTo(dst, packet []byte, pnOffset int, largestPN int64) (
 }
 
 func (k *PacketKeys) openHeader(dst, packet []byte, pnOffset int, largestPN int64) (int, int64, error) {
-	if pnOffset < 1 || pnOffset > len(packet) || len(packet)-pnOffset < 20 || len(packet) > 65535 {
+	if pnOffset < 1 || pnOffset > len(packet) || len(packet)-pnOffset < 20 || len(packet) > maxProtectedPacketSize {
 		return 0, 0, ErrPacketTruncated
 	}
 	if len(dst) < len(packet)-16 {

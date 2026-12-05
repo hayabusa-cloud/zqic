@@ -43,6 +43,7 @@ type ApplicationKeys struct {
 	retireAt     time.Time
 	updateAt     time.Time
 	acknowledged bool
+	owned        bool // transferred to an ApplicationFlight
 }
 
 type trafficSecret struct {

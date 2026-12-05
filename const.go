@@ -233,4 +233,5 @@ const (
 	KeyUpdateError          TransportError = 0x0e
 	AEADLimitReached        TransportError = 0x0f
 	NoViablePath            TransportError = 0x10
+	VersionNegotiationError TransportError = 0x11 // RFC 9368
 )
