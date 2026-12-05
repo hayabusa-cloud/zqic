@@ -70,10 +70,10 @@ func (f *HandshakeFlight) CloseTransport(code TransportError, now time.Time) err
 
 // CloseTransport starts local closing with a QUIC transport error code.
 func (f *ApplicationFlight) CloseTransport(code TransportError, now time.Time) error {
-	if f.expireIdle(now) {
-		return f.err
+	if err := f.checkActive(now); err != nil {
+		return err
 	}
-	if code > MaxVarint || f.conn.closing() {
+	if code > MaxVarint {
 		return ErrInvalidTransition
 	}
 	f.conn.closeWithTransportError(code)

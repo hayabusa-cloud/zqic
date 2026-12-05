@@ -23,7 +23,7 @@ func (f *ApplicationFlight) StopRead(id StreamID, code uint64) error {
 // An already consumed FIN or delivered peer reset returns its original result.
 func (r StreamReader) StopRead(code uint64) error {
 	c, st := r.conn, r.stream
-	if c == nil || c.closing() {
+	if c == nil || c.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if code > MaxVarint {
@@ -48,16 +48,19 @@ func (r StreamReader) StopRead(code uint64) error {
 	ring.buf, ring.scratch = nil, nil
 	c.recvReleased += st.RecvCredit - ring.readOff
 	c.updateConnCredit(false)
-	if !c.completeStoppedRead(st) {
-		s := &c.Scheduler
-		st.readStopPrev = s.readStopTail
-		if s.readStopTail == nil {
-			s.readStopHead = st
-		} else {
-			s.readStopTail.readStopNext = st
-		}
-		s.readStopTail = st
+	if c.completeStoppedRead(st) {
+		r.wakeForCredit()
+		return nil
 	}
+	s := &c.Scheduler
+	st.readStopPrev = s.readStopTail
+	if s.readStopTail == nil {
+		s.readStopHead = st
+	} else {
+		s.readStopTail.readStopNext = st
+	}
+	s.readStopTail = st
+	c.route.wake()
 	return nil
 }
 

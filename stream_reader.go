@@ -24,7 +24,7 @@ type StreamReader struct {
 func (f *ApplicationFlight) StreamReader(id StreamID) (StreamReader, error) {
 	c := f.conn
 	s := c.Streams.Get(id)
-	if c.onReadable == nil || c.closing() || s == nil || s.sendOnly || s.h3Rejected {
+	if c.onReadable == nil || c.applicationClosed() || s == nil || s.sendOnly || s.h3Rejected {
 		return StreamReader{}, ErrInvalidTransition
 	}
 	return StreamReader{c, s}, nil
@@ -43,7 +43,7 @@ func (r StreamReader) ID() StreamID {
 // stream. A gap returns iox.ErrWouldBlock. After consumption, FIN yields
 // io.EOF and a reliable reset yields StreamResetError at its promised offset.
 func (r StreamReader) Peek() (first, second []byte, err error) {
-	if r.conn == nil || r.conn.closing() {
+	if r.conn == nil || r.conn.applicationClosed() {
 		return nil, nil, ErrInvalidTransition
 	}
 	s := r.stream
@@ -68,7 +68,7 @@ func (r StreamReader) Peek() (first, second []byte, err error) {
 // count beyond that prefix returns ErrOutOfWindow and leaves the cursor and
 // flow credit intact. Consume(0) is a no-op while the reader is open.
 func (r StreamReader) Consume(n int) error {
-	if r.conn == nil || r.conn.closing() {
+	if r.conn == nil || r.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if r.stream.readStop != 0 {
@@ -89,7 +89,16 @@ func (r StreamReader) Consume(n int) error {
 	if n == available && !s.resetDelivered && s.RecvState != StreamRecvDataRead {
 		s.readNotified = false
 	}
+	r.wakeForCredit()
 	return nil
+}
+
+func (r StreamReader) wakeForCredit() {
+	// Collecting a terminal stream can return a peer slot even when neither
+	// byte window needs an update.
+	if r.stream.creditPending || r.conn.Scheduler.maxDataPending || r.stream.IsTerminal() {
+		r.conn.route.wake()
+	}
 }
 
 func (s *Stream) readableBytes() int {
@@ -105,7 +114,7 @@ func (s *Stream) readableBytes() int {
 }
 
 func (c *Conn) notifyReadable(s *Stream, n int) {
-	if s.readStop == 0 && !s.readNotified && !c.closing() && (n > 0 || s.RecvState == StreamRecvDataRead || s.resetDelivered) {
+	if s.readStop == 0 && !s.readNotified && !c.applicationClosed() && (n > 0 || s.RecvState == StreamRecvDataRead || s.resetDelivered) {
 		s.readNotified = true
 		c.onReadable(StreamReader{c, s})
 	}

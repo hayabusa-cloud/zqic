@@ -85,7 +85,7 @@ func (c *Conn) SendStream(streamID uint64, offset uint64, data []byte, fin bool)
 }
 
 func (c *Conn) sendStream(streamID, offset uint64, data []byte, fin bool, urgency uint8, prioritySource *H3ConnState) bool {
-	if c.closing() {
+	if c.applicationClosed() {
 		return false
 	}
 	if streamFrameSize(streamID, offset, len(data)) < 0 {
@@ -124,6 +124,7 @@ func (c *Conn) sendStream(streamID, offset uint64, data []byte, fin bool, urgenc
 	if st.SendState == StreamSendReady {
 		st.SendState = StreamSendSend
 	}
+	c.route.wake()
 	return true
 }
 

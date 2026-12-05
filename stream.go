@@ -198,7 +198,7 @@ func (m *StreamMap) OpenUni(init StreamInitiator, recvBufCap int) (*Stream, erro
 }
 
 func (m *StreamMap) open(init StreamInitiator, kind StreamType, recvBufCap int) (*Stream, error) {
-	if init > StreamInitServer || m.conn != nil && (init != m.conn.initiator || m.conn.closing()) {
+	if init > StreamInitServer || m.conn != nil && (init != m.conn.initiator || m.conn.applicationClosed()) {
 		return nil, ErrInvalidTransition
 	}
 	next, limit := &m.nextBidi, m.maxBidiLocal

@@ -47,7 +47,8 @@ type Endpoint struct {
 	routes    map[ConnID]endpointRoute
 	cidLength int
 	next      int
-	onRetire  func()
+	wakeOwner func() error
+	stopErr   error // closes native admission before published sends settle
 }
 
 type endpointSlot struct {
@@ -67,6 +68,14 @@ type ConnRef struct {
 	ep   *Endpoint
 	slot int
 	gen  uint64
+}
+
+// Locally queued work requests a later turn from the service that owns it.
+// A caller-driven endpoint has no driver to wake.
+func (r ConnRef) wake() {
+	if r.ep != nil && r.ep.wakeOwner != nil {
+		_ = r.ep.wakeOwner()
+	}
 }
 
 // NewEndpoint provisions a CID table and round-robin scheduler for a shared UDP host.
@@ -90,7 +99,7 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 	if !ok {
 		return ConnRef{}, ErrDatagramPath
 	}
-	if flight == nil || flight.conn == nil || flight.route.ep != nil || flight.State() != ConnEstablished {
+	if flight == nil || flight.conn == nil || flight.conn.route.ep != nil || flight.State() != ConnEstablished {
 		return ConnRef{}, ErrInvalidTransition
 	}
 	cid, ok := flight.conn.LocalCIDs.Find(0)
@@ -110,10 +119,11 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 			}
 			e.occupied[word] |= uint64(1) << (i % 64)
 			ref := ConnRef{e, i, s.gen}
-			e.routes[cid], flight.route = endpointRoute{slot: i}, ref
+			e.routes[cid], flight.conn.route = endpointRoute{slot: i}, ref
 			if flight.conn.initiator == StreamInitServer {
 				flight.adoptPath(path)
 			}
+			ref.wake()
 			return ref, nil
 		}
 	}
@@ -139,7 +149,7 @@ func (r ConnRef) Flight() (*ApplicationFlight, bool) {
 // iox.ErrWouldBlock. A refusal consumes no sequence number.
 func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 	f, ok := r.Flight()
-	if !ok || f.State() != ConnEstablished {
+	if !ok || f.State() != ConnEstablished || r.ep.stopErr != nil {
 		return 0, ErrInvalidTransition
 	}
 	if cid.Len() != r.ep.cidLength {
@@ -162,6 +172,7 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 		return 0, err
 	}
 	r.ep.routes[cid] = endpointRoute{r.slot, seq}
+	r.wake()
 	return seq, nil
 }
 
@@ -173,15 +184,14 @@ func (e *Endpoint) remove(i int) {
 			delete(e.routes, entry.cid)
 		}
 	}
-	s.flight.route = ConnRef{}
+	ref := s.flight.conn.route
+	s.flight.conn.route = ConnRef{}
 	*s = endpointSlot{gen: s.gen}
 	e.occupied[i/64] &^= uint64(1) << (i % 64)
 	for n := len(e.occupied); n > 0 && e.occupied[n-1] == 0; n-- {
 		e.occupied = e.occupied[:n-1]
 	}
-	if e.onRetire != nil {
-		e.onRetire()
-	}
+	ref.wake()
 }
 
 // nextOccupied returns the first occupied slot in [start, end), or end.

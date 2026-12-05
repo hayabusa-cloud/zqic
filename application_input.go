@@ -32,13 +32,14 @@ func (e *applicationInput) held() bool { return e.n != 0 || e.idleWait }
 // The input and scratch may be reused on return.
 func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.Time) error {
 	origin := packetOrigin{bytes: len(wire)}
-	if ep := f.route.ep; ep != nil {
+	if ref := f.conn.route; ref.ep != nil {
+		ep := ref.ep
 		if pnOffset != 1+ep.cidLength || len(wire) < pnOffset {
 			return ErrPacketHeader
 		}
 		cid, _ := NewConnID(wire[1:pnOffset])
 		route, ok := ep.routes[cid]
-		if !ok || route.slot != f.route.slot {
+		if !ok || route.slot != ref.slot {
 			return ErrPacketHeader
 		}
 		origin.localSeq, origin.addr = route.sequence, ep.slots[route.slot].path
@@ -98,7 +99,7 @@ func (f *ApplicationFlight) Receive(pn int64, payload []byte, now time.Time) err
 		return nil
 	}
 	origin := packetOrigin{bytes: len(payload)}
-	if r := f.route; r.ep != nil {
+	if r := f.conn.route; r.ep != nil {
 		origin.addr = r.ep.slots[r.slot].path
 	}
 	return f.receive(pn, payload, origin, now)
@@ -226,9 +227,9 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 				payload = payload[n:]
 				continue
 			}
-			if retire && f.route.ep != nil {
+			if retire && c.route.ep != nil {
 				if cid, active := c.LocalCIDs.Find(p.Sequence); active {
-					delete(f.route.ep.routes, cid)
+					delete(c.route.ep.routes, cid)
 				}
 			}
 			switch {

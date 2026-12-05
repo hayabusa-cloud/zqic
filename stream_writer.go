@@ -32,7 +32,7 @@ type streamWrite struct {
 func (f *ApplicationFlight) StreamWriter(id StreamID) (StreamWriter, error) {
 	c := f.conn
 	s := c.Streams.Get(id)
-	if c.closing() || s == nil || s.h3Rejected || id.Type() == StreamUni && id.Initiator() != c.initiator {
+	if c.applicationClosed() || s == nil || s.h3Rejected || id.Type() == StreamUni && id.Initiator() != c.initiator {
 		return StreamWriter{}, ErrInvalidTransition
 	}
 	if s.writer == nil {
@@ -77,7 +77,7 @@ func (writer StreamWriter) Writable() error {
 }
 
 func (w *streamWrite) checkWrite(size int) error {
-	if w == nil || w.flight.conn.closing() {
+	if w == nil || w.flight.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if w.finished || w.stream.sendReset != nil {
@@ -100,6 +100,14 @@ func (w *streamWrite) waitForSpace() error {
 // MaxVarint returns ErrVarintTooLarge before any bytes are copied.
 func (writer StreamWriter) Write(p []byte) (int, error) {
 	w := writer.state
+	n, err := w.write(p)
+	if n > 0 {
+		w.flight.conn.route.wake()
+	}
+	return n, err
+}
+
+func (w *streamWrite) write(p []byte) (int, error) {
 	if err := w.checkWrite(len(p)); err != nil {
 		return 0, err
 	}
@@ -124,7 +132,7 @@ func (writer StreamWriter) Write(p []byte) (int, error) {
 // The peer can continue sending on a bidirectional stream.
 func (writer StreamWriter) CloseWrite() error {
 	w := writer.state
-	if w == nil || w.flight.conn.closing() {
+	if w == nil || w.flight.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if w.stream.sendReset != nil {
@@ -134,6 +142,7 @@ func (writer StreamWriter) CloseWrite() error {
 		w.finished, w.waiting = true, false
 		w.stream.SendState = StreamSendSend
 		w.flight.conn.Scheduler.scheduleWriter(w)
+		w.flight.conn.route.wake()
 	}
 	return nil
 }
@@ -143,7 +152,7 @@ func (writer StreamWriter) CloseWrite() error {
 // the same reset succeeds. A completed FIN or another reset returns io.ErrClosedPipe.
 func (writer StreamWriter) ResetWrite(code uint64) error {
 	w := writer.state
-	if w == nil || w.flight.conn.closing() {
+	if w == nil || w.flight.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if code > MaxVarint {
@@ -159,6 +168,7 @@ func (writer StreamWriter) ResetWrite(code uint64) error {
 		return io.ErrClosedPipe
 	}
 	w.flight.conn.resetSend(w.stream, code)
+	w.flight.conn.route.wake()
 	return nil
 }
 
@@ -263,7 +273,7 @@ func notifyStreamWriters(head *streamWrite) {
 	for w := head; w != nil; {
 		next := w.afterACK
 		w.afterACK = nil
-		if w.waiting && !w.flight.conn.closing() && w.room() > 0 {
+		if w.waiting && !w.flight.conn.applicationClosed() && w.room() > 0 {
 			w.waiting = false
 			w.flight.onWritable(StreamWriter{w})
 		}

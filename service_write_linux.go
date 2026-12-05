@@ -22,16 +22,17 @@ var ErrAppendDenied = errors.New("zqic: stream append denied")
 // Append requests one complete stream append. The owner checks grant before
 // each write attempt. A nil grant permits it. Keep data valid and immutable
 // until done receives the total locally accepted byte count and final error.
+// Closing or resetting the writer settles its suffix with io.ErrClosedPipe.
 // Aborting the connection wakes parked appends and supplies their terminal
 // cause. A service that stops before completion supplies its own error.
 // A refusal to enqueue returns immediately without taking data or calling done.
 // Only one request may be outstanding per writer. Serialize other writes to
 // that stream if the application requires this append to remain contiguous.
 func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWriter], done func(int, error)) error {
-	if s.err != nil {
-		return s.err
+	if err := s.Err(); err != nil {
+		return err
 	}
-	if done == nil || w.state == nil || w.state.flight.route.ep != s.endpoint {
+	if done == nil || w.state == nil || w.state.flight.conn.route.ep != s.endpoint {
 		return ErrInvalidTransition
 	}
 	if err := w.state.checkWrite(len(data)); err != nil {
@@ -49,7 +50,7 @@ func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWrite
 		return err
 	}
 	_, pending := takt.Step(kont.ExprPerform(appendBytes{data: data}))
-	s.appends = append(s.appends, &serviceAppend{writer: w, ref: w.state.flight.route, grant: grant, pending: pending, done: done})
+	s.appends = append(s.appends, &serviceAppend{writer: w, ref: w.state.flight.conn.route, grant: grant, pending: pending, done: done})
 	return nil
 }
 
@@ -78,18 +79,19 @@ type serviceAppend struct {
 
 func (a *serviceAppend) Dispatch(op kont.Operation) (kont.Resumed, error) {
 	data := op.(appendBytes).data
-	n, err := a.writer.Write(data[a.offset.Observe():])
+	// This owner turn already services output after dispatching appends.
+	n, err := a.writer.state.write(data[a.offset.Observe():])
 	a.offset = a.offset.Step(n)
 	return a.offset.Observe(), err
 }
 
 func (s *Service) appendCause(a *serviceAppend) error {
-	if s.err != nil {
-		return s.err
+	if err := s.Err(); err != nil {
+		return err
 	}
 	f := a.writer.state.flight
-	if f.route == a.ref && f.State() == ConnEstablished {
-		return nil
+	if f.conn.route == a.ref && f.State() == ConnEstablished {
+		return a.writer.state.checkWrite(0)
 	}
 	if err := f.Err(); err != nil {
 		return err
@@ -102,7 +104,7 @@ func (s *Service) advanceAppend(a *serviceAppend) (accepted int, err error, park
 		return a.offset.Observe(), cause, false
 	}
 	view, allowed := cove.CheckSuspension(a.writer, a.pending, a.grant)
-	// A grant runs application code and can retire this connection or its owner.
+	// Application code in the grant can end the writer, connection or service.
 	if cause := s.appendCause(a); cause != nil {
 		return a.offset.Observe(), cause, false
 	}

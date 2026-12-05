@@ -40,7 +40,6 @@ type Service struct {
 	driver   *urex.Driver
 	scratch  []byte
 	onError  func(ConnRef, error)
-	err      error
 	ipv4     bool
 	scope    uint32
 
@@ -82,12 +81,11 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	s.scratch = make([]byte, cfg.MaxPacket)
 	s.driver, err = urex.NewDriver(urex.DriverOptions{Step: s.step, Stop: s.Close})
-	ep.onRetire = func() {
-		if len(s.appends) != 0 {
-			_ = s.driver.Wake()
-		}
+	if err != nil {
+		return nil, err
 	}
-	return s, err
+	ep.wakeOwner = s.driver.Wake
+	return s, nil
 }
 
 // Middleware mounts both the addressed host and its owner-driven service.
@@ -97,8 +95,8 @@ func (s *Service) Middleware() urex.Middleware {
 
 // BindFD takes ownership of a bound UDP descriptor on success.
 func (s *Service) BindFD(fd int32) error {
-	if s.err != nil {
-		return s.err
+	if err := s.Err(); err != nil {
+		return err
 	}
 	// Read the path constraints before transferring descriptor ownership.
 	f := iofd.FD(fd)
@@ -136,8 +134,8 @@ func (s *Service) LocalAddr() netip.AddrPort { return s.host.LocalAddr() }
 // must match this socket and its receive size must cover the flight's grant.
 // A refusal leaves the flight with the caller.
 func (s *Service) Adopt(path DatagramPath, f *ApplicationFlight) (ConnRef, error) {
-	if s.err != nil {
-		return ConnRef{}, s.err
+	if err := s.Err(); err != nil {
+		return ConnRef{}, err
 	}
 	local := s.LocalAddr()
 	bound, ip := local.Addr().WithZone("").Unmap(), path.Local.Addr().Unmap()
@@ -160,39 +158,40 @@ func (s *Service) Adopt(path DatagramPath, f *ApplicationFlight) (ConnRef, error
 	if len(f.early.buf) > len(s.scratch) {
 		return ConnRef{}, ErrTransportParam
 	}
-	ref, err := s.endpoint.Adopt(path, f)
-	if err == nil {
-		_ = s.driver.Wake()
-	}
-	return ref, err
+	return s.endpoint.Adopt(path, f)
 }
 
-// Wake schedules an owner turn after changing a grant or queuing output
-// directly on an adopted flight. Appends and native input wake it themselves.
+// Wake schedules an owner turn after the application changes an append grant.
+// Queuing transport output on an adopted connection wakes its owner directly.
 func (s *Service) Wake() error {
-	if s.err != nil {
-		return s.err
+	if err := s.Err(); err != nil {
+		return err
 	}
 	return s.driver.Wake()
 }
 
 // Err returns the terminal host error, or urex.ErrClosed after Close.
-func (s *Service) Err() error { return s.err }
+func (s *Service) Err() error {
+	if s.endpoint == nil {
+		return nil
+	}
+	return s.endpoint.stopErr
+}
 
-// Close stops admission and requests cleanup of this service on its owner.
-// The runtime continues to reap published targets before reclaiming their loans.
+// Close stops application admission on every adopted connection immediately.
+// The owner completes pending appends and reaps sends already published to the host.
 func (s *Service) Close() { s.stop(urex.ErrClosed) }
 
 func (s *Service) stop(err error) {
-	if s.err == nil {
-		s.err = err
+	if s.Err() == nil {
+		s.endpoint.stopErr = err
 		s.host.Close()
 		_ = s.driver.Wake()
 	}
 }
 
 func (s *Service) fail(err error) {
-	if s.err == nil {
+	if s.Err() == nil {
 		s.stop(err)
 		s.report(ConnRef{}, err)
 	}
@@ -206,7 +205,7 @@ func (s *Service) report(ref ConnRef, err error) {
 
 func (s *Service) input(v urex.PacketView) {
 	info := v.Info()
-	if s.err != nil || info.Truncated || info.ControlTruncated || !info.LocalKnown {
+	if s.Err() != nil || info.Truncated || info.ControlTruncated || !info.LocalKnown {
 		return
 	}
 	path := DatagramPath{Local: netip.AddrPortFrom(info.Local, s.LocalAddr().Port()), Peer: info.Peer, Interface: info.Interface}
@@ -265,17 +264,17 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 		s.Close()
 	}
 	s.reap(now)
-	if s.err == nil {
+	if s.Err() == nil {
 		s.endpoint.advance(now)
 	}
 	s.advanceAppends()
-	if s.err == nil && s.LocalAddr().IsValid() && s.target == (urex.PacketAttempt{}) && s.wait == (urex.PacketWait{}) {
+	if s.Err() == nil && s.LocalAddr().IsValid() && s.target == (urex.PacketAttempt{}) && s.wait == (urex.PacketWait{}) {
 		s.send(now)
 	}
-	if s.err != nil {
+	if err := s.Err(); err != nil {
 		for i := range s.endpoint.registered {
 			ref := ConnRef{s.endpoint, i, s.endpoint.slots[i].gen}
-			_ = ref.Abort(s.err)
+			_ = ref.Abort(err)
 		}
 		if s.wait != (urex.PacketWait{}) {
 			_ = s.wait.Cancel()
@@ -332,7 +331,7 @@ func (s *Service) send(now time.Time) {
 		}
 		s.out, s.packet = out, packet
 	}
-	if !s.out.EligibleAt(now) || s.err != nil {
+	if !s.out.EligibleAt(now) || s.Err() != nil {
 		s.abandon()
 		_ = s.driver.Wake()
 		return
@@ -383,7 +382,7 @@ func (s *Service) reap(now time.Time) {
 	s.target = urex.PacketAttempt{}
 	retry, err := s.attempt.Release(targetOutcome(result, s.out.Size), result.Written)
 	s.attempt = DatagramAttempt{}
-	if retry.current() && s.err == nil && retry.EligibleAt(now) {
+	if retry.current() && s.Err() == nil && retry.EligibleAt(now) {
 		s.packet, err = target.Recover()
 		if err == nil {
 			s.out.PreparedDatagram = retry
@@ -396,10 +395,10 @@ func (s *Service) reap(now time.Time) {
 		_ = target.Return()
 		s.out = OutboundDatagram{}
 	}
-	if err != nil && s.err == nil {
+	if err != nil && s.Err() == nil {
 		s.report(ref, err)
 	}
-	if result.TargetErr == zcall.EAGAIN && s.err == nil {
+	if result.TargetErr == zcall.EAGAIN && s.Err() == nil {
 		s.park(urex.PacketWaitSubmit)
 	}
 }

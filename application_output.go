@@ -43,9 +43,9 @@ func applicationOverhead(peer ConnID) int { return 1 + peer.Len() + 4 + 16 }
 // another client port, use Endpoint.Prepare for its addressed output.
 func (f *ApplicationFlight) Prepare(dst []byte, now time.Time) (PreparedDatagram, int, error) {
 	f.Service(now)
-	if r := f.paths; r != nil && f.route.ep != nil && (f.State() == ConnEstablished || f.State() == ConnClosing) {
-		original := f.route.ep.slots[f.route.slot].path.Peer
-		for _, p := range r.known {
+	if ref := f.conn.route; f.paths != nil && ref.ep != nil && (f.State() == ConnEstablished || f.State() == ConnClosing) {
+		original := ref.ep.slots[ref.slot].path.Peer
+		for _, p := range f.paths.known {
 			if p != nil && p.addr.Peer != original {
 				return PreparedDatagram{}, 0, ErrDatagramPath
 			}
@@ -321,6 +321,7 @@ func (f *ApplicationFlight) stop(err error) {
 	}
 	c.Scheduler.discardOutput()
 	f.retireRecovery()
+	c.route.wake()
 	if notify && c.handler != nil {
 		code := InternalError
 		if e, ok := err.(TransportCloseError); ok {
@@ -354,6 +355,7 @@ func (f *ApplicationFlight) beginRetirement(now time.Time, peerCode TransportErr
 			h.startClosing(cl)
 		}
 		f.retireRecovery()
+		c.route.wake()
 	}
 	if c.State == ConnDraining && !f.closing.cause.Remote {
 		f.closing.drain(peerCode)

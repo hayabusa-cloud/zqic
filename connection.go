@@ -33,6 +33,7 @@ type Conn struct {
 	RemoteCIDs   ConnIDSet
 	CryptoSt     *CryptoState
 
+	route                                   ConnRef
 	initiator                               StreamInitiator
 	confirmed                               bool
 	handler                                 Handler
@@ -192,6 +193,7 @@ func (c *Conn) QueueDatagram(data []byte) error {
 	copy(slot, data)
 	s.datagrams[s.nDatagram] = slot
 	s.nDatagram++
+	c.route.wake()
 	return nil
 }
 
@@ -201,4 +203,9 @@ func (c *Conn) closeWithTransportError(code TransportError) {
 
 func (c *Conn) closing() bool {
 	return c.State == ConnClosing || c.State == ConnDraining || c.State == ConnClosed
+}
+
+// Service shutdown ends application access before the owner settles a physical send.
+func (c *Conn) applicationClosed() bool {
+	return c.closing() || c.route.ep != nil && c.route.ep.stopErr != nil
 }

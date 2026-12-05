@@ -61,7 +61,6 @@ type ApplicationFlight struct {
 	err            error
 	receiveResetAt bool
 	closing        *flightClose
-	route          ConnRef
 	paths          *endpointPaths
 	nonProbingPN   int64
 	peerCIDLimit   uint64
@@ -193,7 +192,7 @@ func (f *ApplicationFlight) BytesInFlight() int { return f.conn.Congestion.Bytes
 // the current reservation settles.
 func (f *ApplicationFlight) SetPeerCID(peer ConnID) error {
 	c := f.conn
-	if !c.closing() {
+	if !c.applicationClosed() {
 		for i := range c.RemoteCIDs.count {
 			e := &c.RemoteCIDs.ids[i]
 			if e.active && e.cid == peer {
@@ -256,7 +255,7 @@ func (f *ApplicationFlight) SendStream(id StreamID, offset uint64, data []byte, 
 // ReadCrypto takes contiguous 1-RTT CRYPTO bytes for the TLS owner. The view
 // borrows the receive buffer until its next read or write.
 func (f *ApplicationFlight) ReadCrypto() []byte {
-	if f.conn.closing() {
+	if f.conn.applicationClosed() {
 		return nil
 	}
 	return f.conn.CryptoSt.Read()
@@ -266,17 +265,20 @@ func (f *ApplicationFlight) ReadCrypto() []byte {
 // Application CRYPTO offset. On iox.ErrWouldBlock the caller retains the suffix.
 func (f *ApplicationFlight) WriteCrypto(data []byte) (int, error) {
 	c := f.conn
-	if c.closing() {
+	if c.applicationClosed() {
 		return 0, ErrInvalidTransition
 	}
 	if uint64(len(data)) > MaxVarint-f.cryptoEnd {
 		return 0, ErrVarintTooLarge
 	}
 	n := min(len(data), len(c.CryptoSt.ring.buf))
-	if n > 0 && !c.Scheduler.EnqueueCrypto(f.cryptoEnd, data[:n]) {
-		return 0, iox.ErrWouldBlock
+	if n > 0 {
+		if !c.Scheduler.EnqueueCrypto(f.cryptoEnd, data[:n]) {
+			return 0, iox.ErrWouldBlock
+		}
+		f.cryptoEnd += uint64(n)
+		c.route.wake()
 	}
-	f.cryptoEnd += uint64(n)
 	if n < len(data) {
 		return n, iox.ErrWouldBlock
 	}
@@ -293,7 +295,7 @@ func (f *ApplicationFlight) MaxDatagramPayload() (int, bool) {
 // QueueDatagram copies one best-effort message. The queue retains its place
 // across refused or known-unsent attempts. Network loss never queues a retry.
 func (f *ApplicationFlight) QueueDatagram(data []byte) error {
-	if f.conn.closing() {
+	if f.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
 	if n, ok := f.MaxDatagramPayload(); ok && len(data) > n {
@@ -304,10 +306,10 @@ func (f *ApplicationFlight) QueueDatagram(data []byte) error {
 
 // Close starts local closing with an application error code and optional reason.
 func (f *ApplicationFlight) Close(code uint64, reason []byte, now time.Time) error {
-	if f.expireIdle(now) {
-		return f.err
+	if err := f.checkActive(now); err != nil {
+		return err
 	}
-	if code > MaxVarint || f.conn.closing() {
+	if code > MaxVarint {
 		return ErrInvalidTransition
 	}
 	f.conn.Scheduler.enqueueClose(code, reason, true)
@@ -318,13 +320,20 @@ func (f *ApplicationFlight) Close(code uint64, reason []byte, now time.Time) err
 // InitiateKeyUpdate advances the write generation when handshake confirmation
 // and acknowledgment of the preceding generation permit it.
 func (f *ApplicationFlight) InitiateKeyUpdate(now time.Time) error {
+	if err := f.checkActive(now); err != nil {
+		return err
+	}
+	return f.keys.InitiateUpdate(f.conn.confirmed, now)
+}
+
+func (f *ApplicationFlight) checkActive(now time.Time) error {
+	if f.conn.applicationClosed() {
+		return ErrInvalidTransition
+	}
 	if f.expireIdle(now) {
 		return f.err
 	}
-	if f.conn.closing() {
-		return ErrInvalidTransition
-	}
-	return f.keys.InitiateUpdate(f.conn.confirmed, now)
+	return nil
 }
 
 func (f *ApplicationFlight) inputHeld() bool {
