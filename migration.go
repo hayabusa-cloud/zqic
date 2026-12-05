@@ -4,7 +4,21 @@
 
 package zqic
 
-import "math/bits"
+import (
+	"math/bits"
+	"time"
+)
+
+// MigrationState records the progress of local path validation.
+type MigrationState uint8
+
+const (
+	MigrationIdle      MigrationState = iota // no migration in progress
+	MigrationProbing                         // awaiting a matching PATH_RESPONSE
+	MigrationValidated                       // PATH_RESPONSE received, path confirmed
+)
+
+const maxPathResponses = 4
 
 // AmplificationLimiter enforces RFC 9000 §8.1 anti-amplification.
 // Before address validation, a server MUST NOT send more than three
@@ -51,4 +65,87 @@ func (a *AmplificationLimiter) IsValidated() bool {
 // Reset resets the limiter for a new unvalidated address.
 func (a *AmplificationLimiter) Reset() {
 	*a = AmplificationLimiter{}
+}
+
+// MigrationController tracks validation and amplification credit for a candidate
+// path. It also bounds the number of replies owed to peer challenges.
+// The zero value is ready to use.
+type MigrationController struct {
+	State MigrationState
+	Amp   AmplificationLimiter
+
+	challenge        [8]byte
+	deadline         time.Time
+	pendingResponses int
+}
+
+// NewMigrationController returns an idle migration controller.
+func NewMigrationController() *MigrationController {
+	return &MigrationController{}
+}
+
+// BeginProbe replaces any previous probe and resets the candidate path's
+// amplification credit. The caller sends a PATH_CHALLENGE with the supplied
+// fresh, unpredictable value. For the validation timer in RFC 9000 §8.2.4,
+// pass the larger of the current and candidate paths' probe timeouts.
+func (mc *MigrationController) BeginProbe(challenge [8]byte, pto time.Duration, now time.Time) {
+	mc.State = MigrationProbing
+	mc.challenge = challenge
+	mc.deadline = threePTOsAfter(now, pto)
+	mc.Amp.Reset()
+}
+
+// OnPathResponse validates the candidate path if data matches the active probe.
+// The caller can service a due deadline with CheckTimeout before handling a response.
+func (mc *MigrationController) OnPathResponse(data [8]byte) bool {
+	if mc.State != MigrationProbing || data != mc.challenge {
+		return false
+	}
+	mc.State = MigrationValidated
+	mc.Amp.Validate()
+	return true
+}
+
+// OnPathChallenge reserves a slot for a PATH_RESPONSE to a peer challenge.
+// It returns false when four responses are already pending.
+func (mc *MigrationController) OnPathChallenge() bool {
+	if mc.pendingResponses >= maxPathResponses {
+		return false
+	}
+	mc.pendingResponses++
+	return true
+}
+
+// ResponseSent releases one reserved slot when its PATH_RESPONSE leaves the queue.
+func (mc *MigrationController) ResponseSent() {
+	if mc.pendingResponses > 0 {
+		mc.pendingResponses--
+	}
+}
+
+// CheckTimeout abandons a pending probe on the first call at or after its
+// deadline and reports whether it did so. The deadline is three probe timeouts
+// after BeginProbe's start time. A nonpositive timeout makes it due at the start.
+func (mc *MigrationController) CheckTimeout(now time.Time) bool {
+	if mc.State != MigrationProbing || now.Before(mc.deadline) {
+		return false
+	}
+	mc.State = MigrationIdle
+	return true
+}
+
+// Complete returns the controller to idle and preserves its amplification credit
+// and pending responses.
+func (mc *MigrationController) Complete() {
+	mc.State = MigrationIdle
+}
+
+// IsProbing returns true if a migration probe is in progress.
+func (mc *MigrationController) IsProbing() bool {
+	return mc.State == MigrationProbing
+}
+
+// IsValidated reports whether the controller is in the MigrationValidated state.
+func (mc *MigrationController) IsValidated() bool {
+	return mc.State == MigrationValidated
 }
