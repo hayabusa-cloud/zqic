@@ -9,13 +9,19 @@ import (
 	"crypto/aes"
 	"crypto/cipher"
 	"crypto/tls"
+	_ "embed"
 	"encoding/hex"
-	"os"
 	"strings"
 	"testing"
 
 	"code.hybscloud.com/zqic"
 )
+
+//go:embed spec/vectors/rfc9001/server-initial.hex
+var serverInitialVector string
+
+//go:embed spec/vectors/rfc9001/client-initial.hex
+var clientInitialVector string
 
 func protectionHex(t *testing.T, s string) []byte {
 	t.Helper()
@@ -43,7 +49,7 @@ func TestPacketProtectionRFC9001ServerInitial(t *testing.T) {
 	payload := protectionHex(t, "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"+
 		"88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"+
 		"0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304")
-	checkInitialVector(t, "spec/vectors/rfc9001/server-initial.hex", serverWrite, clientRead, header, payload, len(header)-2, 1)
+	checkInitialVector(t, serverInitialVector, serverWrite, clientRead, header, payload, len(header)-2, 1)
 }
 
 func TestPacketProtectionRFC9001ClientInitial(t *testing.T) {
@@ -60,16 +66,12 @@ func TestPacketProtectionRFC9001ClientInitial(t *testing.T) {
 		"75300901100f088394c8f03e51570806048000ffff")
 	payload := make([]byte, 1162) // RFC 9001 Appendix A.2 pads the CRYPTO frame to this length.
 	copy(payload, cryptoFrame)
-	checkInitialVector(t, "spec/vectors/rfc9001/client-initial.hex", clientWrite, serverRead, header, payload, len(header)-4, 2)
+	checkInitialVector(t, clientInitialVector, clientWrite, serverRead, header, payload, len(header)-4, 2)
 }
 
-func checkInitialVector(t *testing.T, file string, writeKey, readKey *zqic.PacketKeys, header, payload []byte, pnOffset int, pn uint64) {
+func checkInitialVector(t *testing.T, vector string, writeKey, readKey *zqic.PacketKeys, header, payload []byte, pnOffset int, pn uint64) {
 	t.Helper()
-	data, err := os.ReadFile(file)
-	if err != nil {
-		t.Fatal(err)
-	}
-	wire := protectionHex(t, strings.Join(strings.Fields(string(data)), ""))
+	wire := protectionHex(t, strings.Join(strings.Fields(vector), ""))
 	packet := make([]byte, 0, len(wire))
 	packet = append(packet, header...)
 	packet = append(packet, payload...)

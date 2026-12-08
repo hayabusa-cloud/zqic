@@ -10,7 +10,9 @@ GOWORK=off go test -cover ./...
 GOWORK=off go test -race ./...
 ```
 
-The native service tests use local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. On Linux, the race run also needs a supported architecture, cgo and a C compiler. Use a writable `GOCACHE` if necessary.
+The native service tests use local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. On Linux, the race run also needs a supported architecture, cgo and a C compiler. Use a writable `GOCACHE` if necessary.
+
+CI runs the normal and race suites on Linux amd64 and arm64 with the Go 1.27 and stable Atomix compilers selected by the pinned `urex` module. Both RFC 9001 Initial packet vectors are embedded in the test binaries, so the native jobs can run them without a checkout. Download the `zqic-coverage-<arch>-<go-version>` artifact for the Go statement coverage profile. [CI workflow](../.github/workflows/ci.yml)
 
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
 

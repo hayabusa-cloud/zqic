@@ -1,0 +1,123 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+concurrency:
+  group: ${{ github.workflow }}-${{ github.ref }}
+  cancel-in-progress: true
+
+env:
+  GOWORK: 'off'
+  GOTOOLCHAIN: local
+  GOFLAGS: -mod=readonly
+
+defaults:
+  run:
+    shell: bash
+
+jobs:
+  build:
+    name: Build ${{ matrix.target.arch }} (${{ matrix.go-version }})
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 10
+    strategy: &targets
+      fail-fast: false
+      matrix:
+        go-version: ['1.27.x', stable]
+        target:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-26.04-arm}
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/setup-go@v7
+        with:
+          go-version: ${{ matrix.go-version }}
+      - name: Select the stack compiler from the released urex module
+        env:
+          GO_LINE: ${{ matrix.go-version }}
+        run: |
+          go mod download code.hybscloud.com/urex
+          urex_dir=$(go list -m -f '{{.Dir}}' code.hybscloud.com/urex)
+          bash "$urex_dir/.github/setup-go.sh" "$GO_LINE"
+      - name: Check formatting, dependencies and vet
+        run: |
+          go version
+          go list -m all
+          files=$(gofmt -l .)
+          if [[ -n "$files" ]]; then
+            printf '%s\n' "$files"
+            exit 1
+          fi
+          go mod tidy -diff
+          go mod verify
+          git diff --exit-code -- go.mod go.sum
+          go vet ./...
+      - name: Cross-compile the other Linux targets and the portable package
+        if: matrix.target.arch == 'amd64' && matrix.go-version == '1.27.x'
+        run: |
+          for target in linux/riscv64 linux/loong64 darwin/arm64 windows/amd64; do
+            GOOS="${target%/*}" GOARCH="${target#*/}" CGO_ENABLED=0 go test -c -o /dev/null ./...
+          done
+      - name: Build normal and race test binaries
+        run: |
+          bundle="$RUNNER_TEMP/zqic-tests"
+          mkdir -p "$bundle/normal" "$bundle/race"
+          go test -c -o "$bundle/normal/" ./...
+          go test -race -covermode=atomic -c -o "$bundle/race/" ./...
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zqic-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          path: ${{ runner.temp }}/zqic-tests/
+          if-no-files-found: error
+          retention-days: 1
+
+  native:
+    name: Test ${{ matrix.target.arch }} (${{ matrix.go-version }})
+    needs: build
+    runs-on: ${{ matrix.target.runner }}
+    timeout-minutes: 5
+    strategy: *targets
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zqic-tests-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          path: ${{ runner.temp }}/zqic-tests
+      - name: Run the native suites and collect statement coverage
+        working-directory: ${{ runner.temp }}/zqic-tests
+        run: |
+          uname -srmo
+          kernel=$(uname -r)
+          if ! dpkg --compare-versions "${kernel%%-*}" ge 6.18; then
+            echo "Native tests require Linux 6.18 or later (found $kernel)." >&2
+            exit 1
+          fi
+          if [[ $(uname -m) == aarch64 ]] && ! grep -qw uscat /proc/cpuinfo; then
+            echo 'The arm64 service requires FEAT_LSE2.' >&2
+            exit 1
+          fi
+          memlock_kib=$(ulimit -l)
+          if [[ $memlock_kib != unlimited ]] && (( memlock_kib < 65536 )); then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          chmod u+x normal/*.test race/*.test
+          for binary in normal/*.test; do
+            "$binary" -test.v -test.timeout=120s
+          done
+          for binary in race/*.test; do
+            "$binary" -test.v -test.timeout=120s -test.coverprofile="${binary%.test}.cover"
+          done
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zqic-coverage-${{ matrix.target.arch }}-${{ matrix.go-version }}
+          path: ${{ runner.temp }}/zqic-tests/race/*.cover
+          if-no-files-found: error
