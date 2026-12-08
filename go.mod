@@ -10,7 +10,7 @@ require (
 	code.hybscloud.com/sock v0.3.4
 	code.hybscloud.com/takt v0.3.0
 	code.hybscloud.com/tempo v0.1.1
-	code.hybscloud.com/urex v0.0.0-beta1
+	code.hybscloud.com/urex v0.1.0
 	code.hybscloud.com/uring v0.1.1
 	code.hybscloud.com/zcall v0.4.5
 )
