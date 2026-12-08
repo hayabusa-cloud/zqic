@@ -18,6 +18,6 @@ To check coalesced service input, withdrawal of a blocked write grant, plaintext
 GOWORK=off go test -run '^Test(ServiceCoalescedPeer|ServiceBlockedAppendWaitsForGrantWake|PathSchedulerTickPath|H3WebTransportSettingDomain)$' .
 ```
 
-For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. The packet protection guide gives the vector and fuzz commands. [Packet protection](../protection.md)
+For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. Use the published Initial packets to check protection in both directions, and the packet protection guide for fuzzing. [Interoperability checks](clients/interoperability.md) · [Packet protection](../protection.md)
 
 For documentation changes, check relative links, heading fragments and exported identifiers against the module. An optional dependency check with a compatible scanner uses `GOWORK=off govulncheck .` and the scanner's current vulnerability database.

@@ -10,6 +10,8 @@ import (
 	"crypto/cipher"
 	"crypto/tls"
 	"encoding/hex"
+	"os"
+	"strings"
 	"testing"
 
 	"code.hybscloud.com/zqic"
@@ -24,44 +26,31 @@ func protectionHex(t *testing.T, s string) []byte {
 	return b
 }
 
-func TestPacketProtectionRFC9001ServerInitial(t *testing.T) {
-	// RFC 9001 Appendix A.3: independent known-answer vector, not a round trip.
+func initialVectorKeys(t *testing.T) (client, server *zqic.PacketKeys) {
+	t.Helper()
 	dcid := protectionHex(t, "8394c8f03e515708")
-	_, key, err := zqic.InitialPacketKeys(dcid)
+	client, server, err := zqic.InitialPacketKeys(dcid)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return client, server
+}
+
+func TestPacketProtectionRFC9001ServerInitial(t *testing.T) {
+	_, serverWrite := initialVectorKeys(t)
+	_, clientRead := initialVectorKeys(t)
 	header := protectionHex(t, "c1000000010008f067a5502a4262b50040750001")
 	payload := protectionHex(t, "02000000000600405a020000560303eefce7f7b37ba1d1632e96677825ddf739"+
 		"88cfc79825df566dc5430b9a045a1200130100002e00330024001d00209d3c94"+
 		"0d89690b84d08a60993c144eca684d1081287c834d5311bcf32bb9da1a002b00020304")
-	want := protectionHex(t, "cf000000010008f067a5502a4262b5004075c0d95a482cd0991cd25b0aac406a"+
-		"5816b6394100f37a1c69797554780bb38cc5a99f5ede4cf73c3ec2493a1839b3"+
-		"dbcba3f6ea46c5b7684df3548e7ddeb9c3bf9c73cc3f3bded74b562bfb19fb84"+
-		"022f8ef4cdd93795d77d06edbb7aaf2f58891850abbdca3d20398c276456cbc42158407dd074ee")
-	packet := make([]byte, 0, len(want))
-	packet = append(packet, header...)
-	packet = append(packet, payload...)
-	sealed, err := key.Seal(packet, len(header)-2, 1)
-	if err != nil || !bytes.Equal(sealed, want) {
-		t.Fatalf("seal: %x, %v", sealed, err)
-	}
-	opened, pn, err := key.Open(sealed, len(header)-2, -1)
-	if err != nil || pn != 1 || !bytes.Equal(opened, payload) {
-		t.Fatalf("open: pn=%d %x %v", pn, opened, err)
-	}
-	if !bytes.Equal(sealed[:len(header)], header) {
-		t.Fatal("unprotected header differs")
-	}
+	checkInitialVector(t, "spec/vectors/rfc9001/server-initial.hex", serverWrite, clientRead, header, payload, len(header)-2, 1)
 }
 
 func TestPacketProtectionRFC9001ClientInitial(t *testing.T) {
-	key, _, err := zqic.InitialPacketKeys(protectionHex(t, "8394c8f03e515708"))
-	if err != nil {
-		t.Fatal(err)
-	}
+	clientWrite, _ := initialVectorKeys(t)
+	serverRead, _ := initialVectorKeys(t)
 	header := protectionHex(t, "c300000001088394c8f03e5157080000449e00000002")
-	payload := protectionHex(t, "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868"+
+	cryptoFrame := protectionHex(t, "060040f1010000ed0303ebf8fa56f12939b9584a3896472ec40bb863cfd3e868"+
 		"04fe3a47f06a2b69484c00000413011302010000c000000010000e00000b6578"+
 		"616d706c652e636f6dff01000100000a00080006001d00170018001000070005"+
 		"04616c706e000500050100000000003300260024001d00209370b2c9caa47fba"+
@@ -69,17 +58,40 @@ func TestPacketProtectionRFC9001ClientInitial(t *testing.T) {
 		"0d0010000e0403050306030203080408050806002d00020101001c0002400100"+
 		"3900320408ffffffffffffffff05048000ffff07048000ffff08011001048000"+
 		"75300901100f088394c8f03e51570806048000ffff")
-	packet := make([]byte, 1200)
-	copy(packet, header)
-	copy(packet[len(header):], payload)
-	out, err := key.Seal(packet[:1184], len(header)-4, 2)
+	payload := make([]byte, 1162) // RFC 9001 Appendix A.2 pads the CRYPTO frame to this length.
+	copy(payload, cryptoFrame)
+	checkInitialVector(t, "spec/vectors/rfc9001/client-initial.hex", clientWrite, serverRead, header, payload, len(header)-4, 2)
+}
+
+func checkInitialVector(t *testing.T, file string, writeKey, readKey *zqic.PacketKeys, header, payload []byte, pnOffset int, pn uint64) {
+	t.Helper()
+	data, err := os.ReadFile(file)
 	if err != nil {
 		t.Fatal(err)
 	}
-	prefix := protectionHex(t, "c000000001088394c8f03e5157080000449e7b9aec34d1b1c98dd7689fb8ec11d242b123dc9b")
-	tag := protectionHex(t, "e221af44860018ab0856972e194cd934")
-	if !bytes.Equal(out[:len(prefix)], prefix) || !bytes.Equal(out[len(out)-len(tag):], tag) {
-		t.Fatalf("wire vector mismatch: prefix=%x tail=%x", out[:len(prefix)], out[len(out)-len(tag):])
+	wire := protectionHex(t, strings.Join(strings.Fields(string(data)), ""))
+	packet := make([]byte, 0, len(wire))
+	packet = append(packet, header...)
+	packet = append(packet, payload...)
+	sealed, err := writeKey.Seal(packet, pnOffset, pn)
+	if err != nil {
+		t.Errorf("Seal: %v", err)
+	} else if !bytes.Equal(sealed, wire) {
+		t.Error("Seal produced different bytes from the RFC packet")
+	}
+
+	opened, gotPN, err := readKey.Open(wire, pnOffset, -1)
+	if err != nil {
+		t.Fatalf("Open RFC packet: %v", err)
+	}
+	if gotPN != int64(pn) {
+		t.Errorf("Open packet number = %d, want %d", gotPN, pn)
+	}
+	if !bytes.Equal(wire[:len(header)], header) {
+		t.Error("Open recovered a different header")
+	}
+	if !bytes.Equal(opened, payload) {
+		t.Error("Open recovered a different payload")
 	}
 }
 
