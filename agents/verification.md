@@ -12,6 +12,8 @@ GOWORK=off go test -race ./...
 
 The native service tests use local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. On Linux, the race run also needs a supported architecture, cgo and a C compiler. Use a writable `GOCACHE` if necessary.
 
+Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
+
 To check coalesced service input, withdrawal of a blocked write grant, plaintext path selection and the WebTransport Boolean setting, run the corresponding public tests.
 
 ```sh

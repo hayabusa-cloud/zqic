@@ -4,7 +4,7 @@ Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` dr
 
 ## Running on urex
 
-Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port.
+Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port. [Runnable socket example](example_linux_test.go)
 
 After TLS authenticates the peer, the path is validated, and the Initial and Handshake spaces retire, call `svc.Adopt(path, flight)` with an unregistered flight. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
 
@@ -186,7 +186,7 @@ Use a validated sending path and enough plaintext capacity for the ACK. If the h
 
 Pass `MaxDatagramFrameSize` in each endpoint's parameters to `NewConnWithParams`. The peer's value permits sends. The local value permits receives. Each limit includes the frame type, optional Length field and payload. A zero or omitted value disables that direction. `NewConn` leaves both directions disabled. Reliable streams can operate independently. [RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)
 
-`c.MaxDatagramPayload()` reports the largest send that fits the peer grant and a fresh plaintext helper packet. A one-byte grant returns `(0, true)` and permits an empty payload. `c.QueueDatagram(p)` copies a complete payload into one of eight slots. The owner can reuse `p` immediately on success.
+`c.MaxDatagramPayload()` reports the largest send that fits the peer grant and a fresh plaintext helper packet. A one-byte grant returns `(0, true)` and permits an empty payload. `c.QueueDatagram(p)` copies a complete payload into one of eight slots. The owner can reuse `p` immediately on success. [Runnable DATAGRAM example](example_test.go)
 
 | Queue result | Caller action |
 |---|---|
@@ -196,7 +196,7 @@ Pass `MaxDatagramFrameSize` in each endpoint's parameters to `NewConnWithParams`
 | `iox.ErrWouldBlock` | Retry when a queue slot becomes available. |
 | `zqic.ErrInvalidTransition` | Stop enqueueing on this connection. |
 
-The existing `c.Scheduler.EnqueueDatagram(p)` reports acceptance as a Boolean. A standalone `Scheduler` borrows its payload until `BuildPacket` or `Reset`.
+`c.Scheduler.EnqueueDatagram(p)` reports admission to the connection queue as a Boolean. A standalone `Scheduler` borrows its payload until `BuildPacket` consumes the entry or `Reset` clears it. When the builder reaches a standalone DATAGRAM that does not fit, it drops that entry. [Standalone scheduler example](example_test.go)
 
 For a specific path, reserve the QUIC header and authentication tag from the available UDP payload size. Pass the remaining plaintext bytes to `c.TickPathWithLimit(pathID, now, maxPayload)`. The limit covers every coalesced frame. A DATAGRAM that fits only without its Length field ends the packet. Put any required QUIC padding before that frame. A payload that cannot fit stays queued while smaller updates can use the available space. `Scheduler.Reset` discards unsent DATAGRAMs. Network loss leaves them out of retransmission. [DATAGRAM wire forms and congestion](https://www.rfc-editor.org/rfc/rfc9221.html#section-4)
 
