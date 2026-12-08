@@ -6,6 +6,7 @@ package zqic
 
 import (
 	"crypto/rand"
+	"net/netip"
 	"time"
 )
 
@@ -181,12 +182,33 @@ func (f *ApplicationFlight) dropPath(p *endpointPath, now time.Time) {
 	}
 }
 
-func (f *ApplicationFlight) receivingPath(addr DatagramPath, pn int64, move bool, now time.Time) *endpointPath {
-	r := f.paths
+func (r *endpointPaths) byPeer(peer netip.AddrPort) *endpointPath {
 	for _, p := range r.known {
-		if p != nil && p.addr.Peer == addr.Peer {
+		if p != nil && p.addr.Peer == peer {
 			return p
 		}
+	}
+	return nil
+}
+
+// A physical receipt adds allowance even when its 1-RTT input is skipped.
+// A fresh authenticated packet can establish a new path after the old one expires.
+func (r *endpointPaths) creditKnown(peer netip.AddrPort, credit amplificationBalance, now time.Time) bool {
+	if r == nil {
+		return false
+	}
+	p := r.byPeer(peer)
+	if p == nil || p.amp.IsValidated() || p.check != nil && !now.Before(p.check.expires) {
+		return false
+	}
+	p.amp.add(credit)
+	return true
+}
+
+func (f *ApplicationFlight) receivingPath(addr DatagramPath, pn int64, move bool, now time.Time) *endpointPath {
+	r := f.paths
+	if p := r.byPeer(addr.Peer); p != nil {
+		return p
 	}
 	slot := -1
 	for i, p := range r.known {
@@ -231,7 +253,7 @@ func (f *ApplicationFlight) observePath(origin packetOrigin, pn int64, payload [
 	if p == nil {
 		return nil
 	}
-	p.amp.RecordReceived(uint64(origin.bytes))
+	p.amp.add(origin.credit)
 	if pn > p.lastPN {
 		if !p.hasPeer {
 			from := r.active

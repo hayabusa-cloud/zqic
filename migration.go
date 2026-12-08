@@ -25,18 +25,28 @@ const maxPathResponses = 4
 // Before address validation, a server MUST NOT send more than three
 // times the data received from the client.
 type AmplificationLimiter struct {
-	// Signed 128-bit balance, in bytes. QUIC's packet number and packet
-	// size limits keep an unvalidated path well within this range.
-	high, low uint64
+	amplificationBalance
 	validated bool
+}
+
+// Signed 128-bit allowance in bytes. A receipt can be retained until the
+// connection admits its path, then added to that path's balance once.
+type amplificationBalance struct{ high, low uint64 }
+
+func receivedAllowance(n uint64) amplificationBalance {
+	hi, lo := bits.Mul64(n, 3)
+	return amplificationBalance{high: hi, low: lo}
+}
+
+func (a *amplificationBalance) add(b amplificationBalance) {
+	var carry uint64
+	a.low, carry = bits.Add64(a.low, b.low, 0)
+	a.high += b.high + carry
 }
 
 // RecordReceived adds to the received byte count from this address.
 func (a *AmplificationLimiter) RecordReceived(n uint64) {
-	hi, lo := bits.Mul64(n, 3)
-	var carry uint64
-	a.low, carry = bits.Add64(a.low, lo, 0)
-	a.high += hi + carry
+	a.add(receivedAllowance(n))
 }
 
 // CanSend returns true if sending n bytes would stay within the

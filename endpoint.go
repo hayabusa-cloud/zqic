@@ -5,6 +5,7 @@
 package zqic
 
 import (
+	"bytes"
 	"math"
 	"math/bits"
 	"net/netip"
@@ -244,16 +245,52 @@ func (r ConnRef) Abort(cause error) error {
 // routes, unmatched paths and skipped packets return a zero reference.
 // A connection-specific error carries the original flight's reference. Return
 // truncated host datagrams to the host before calling this method.
+// Supply each arrival once. A scratch-size error leaves it available to retry.
 func (e *Endpoint) OpenPacket(dst, packet []byte, path DatagramPath, now time.Time) (ConnRef, error) {
-	return e.openPacket(dst, packet, path, now, len(packet))
-}
-
-func (e *Endpoint) openPacket(dst, packet []byte, path DatagramPath, now time.Time, udpSize int) (ConnRef, error) {
-	h, off, err := ParseShortHeader(packet, e.cidLength)
-	if err != nil || packet[0]&0x40 == 0 || len(packet)-off < 20 {
+	h, _, err := ParseShortHeader(packet, e.cidLength)
+	if err != nil || packet[0]&0x40 == 0 {
 		return ConnRef{}, nil
 	}
-	cid, _ := NewConnID(h.DCID)
+	return e.receiveDatagram(dst, packet, h.DCID, path, now, len(packet), len(packet))
+}
+
+// Opening spaces have retired. Their packets can still add to the first
+// destination's allowance, even if no 1-RTT packet is present.
+func (e *Endpoint) openDatagram(dst, wire []byte, path DatagramPath, now time.Time) (ConnRef, error) {
+	if len(wire) == 0 || !IsLongHeader(wire[0]) {
+		return e.OpenPacket(dst, wire, path, now)
+	}
+	var firstCID, short []byte
+	var received int
+	for tail := wire; len(tail) != 0; {
+		h, part, err := ParseProtectedPacket(tail, e.cidLength)
+		if err != nil {
+			break
+		}
+		if len(tail) == len(wire) {
+			if len(h.DCID) != e.cidLength {
+				return ConnRef{}, nil
+			}
+			firstCID = h.DCID
+		}
+		if bytes.Equal(h.DCID, firstCID) && part[0]&0x40 != 0 {
+			received += len(part)
+			if h.Form == HeaderShort {
+				short = part
+			}
+		}
+		tail = tail[len(part):]
+	}
+	if received == 0 {
+		return ConnRef{}, nil
+	}
+	return e.receiveDatagram(dst, short, firstCID, path, now, len(wire), received)
+}
+
+// udpSize checks the negotiated receive limit. received counts only bytes
+// attributed to this destination. packet is its 1-RTT packet, if any.
+func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, now time.Time, udpSize, received int) (ConnRef, error) {
+	cid, _ := NewConnID(dcid)
 	route, ok := e.routes[cid]
 	if !ok {
 		return ConnRef{}, nil
@@ -266,15 +303,30 @@ func (e *Endpoint) openPacket(dst, packet []byte, path DatagramPath, now time.Ti
 		return ConnRef{}, nil
 	}
 	ref := ConnRef{e, route.slot, s.gen}
-	if len(dst) < len(packet)-16 {
+	off := 1 + e.cidLength
+	canOpen := len(packet)-off >= 20
+	if canOpen && len(dst) < len(packet)-16 {
 		return ref, ErrPacketTruncated
 	}
-	origin := packetOrigin{localSeq: route.sequence, addr: path, bytes: len(packet)}
-	routed, err := s.flight.openPacket(dst, packet, off, origin, now)
-	if !routed {
-		return ConnRef{}, nil
+	f := s.flight
+	origin := packetOrigin{localSeq: route.sequence, addr: path, credit: receivedAllowance(uint64(received))}
+	credited := f.paths.creditKnown(path.Peer, origin.credit, now)
+	if credited {
+		origin.credit = amplificationBalance{}
+	} else if e := &f.early; f.paths != nil && e.idleWait && e.origin.addr.Peer == path.Peer && e.origin.credit != (amplificationBalance{}) {
+		// The authenticated packet introducing this port still awaits the
+		// host's send result. Its allowance becomes usable on admission.
+		e.origin.credit.add(origin.credit)
 	}
-	return ref, err
+	if canOpen {
+		if opened, err := f.openPacket(dst, packet, off, origin, now); opened {
+			return ref, err
+		}
+	}
+	if credited {
+		ref.wake()
+	}
+	return ConnRef{}, nil
 }
 
 // OutboundDatagram retains the chosen destination and issuing connection

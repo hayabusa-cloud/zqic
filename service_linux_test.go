@@ -7,11 +7,13 @@
 package zqic_test
 
 import (
+	"bytes"
 	"errors"
 	"fmt"
 	"io"
 	"net"
 	"net/netip"
+	"os"
 	"strings"
 	"testing"
 	"time"
@@ -941,11 +943,7 @@ func TestServiceCoalescedPeer(t *testing.T) {
 		draft, packet := appPrepare(t, client, buf[:], at)
 		var wire []byte
 		for _, id := range ids {
-			wire = append(wire, 0xe0, 0, 0, 0, 1, byte(len(id)))
-			wire = append(wire, id...)
-			wire = append(wire, 2, 'c', 'l')
-			wire = zqic.AppendVarint(wire, uint64(retiredSize))
-			wire = append(wire, make([]byte, retiredSize)...)
+			wire = appendRetiredHandshake(wire, id, retiredSize)
 		}
 		wire = append(wire, packet...)
 		if _, err := peer.WriteToUDPAddrPort(wire, path.Local); err != nil {
@@ -960,5 +958,118 @@ func TestServiceCoalescedPeer(t *testing.T) {
 	p.pollUntil(t, func() bool { return len(handler.datagramData) > 0 })
 	if got := string(handler.datagramData); got != "payload" {
 		t.Fatalf("coalesced DATAGRAM %q", got)
+	}
+}
+
+func appendRetiredHandshake(b []byte, dcid string, payload int) []byte {
+	b = append(b, 0xe0, 0, 0, 0, 1, byte(len(dcid)))
+	b = append(b, dcid...)
+	b = append(b, 2, 'c', 'l')
+	b = zqic.AppendVarint(b, uint64(payload))
+	return append(b, make([]byte, payload)...)
+}
+
+func TestServiceCoalescedPortAllowance(t *testing.T) {
+	for _, tc := range []struct {
+		name, network        string
+		bytes, foreign, want int
+	}{
+		{"below", "udp4", 399, 0, 32},
+		{"full", "udp6", 400, 0, 1200},
+		{"other CID", "udp4", 399, 100, 32},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := newServicePair(t, tc.network, nil)
+			p.awaitIdle(t)
+			server := p.ends[1].LocalAddr()
+			peer, err := net.ListenUDP(tc.network, &net.UDPAddr{IP: server.Addr().AsSlice()})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			client := p.flights[0]
+			if err := client.QueueDatagram([]byte("port")); err != nil {
+				t.Fatal(err)
+			}
+			var buf [1200]byte
+			at := time.Now()
+			draft, packet := appPrepare(t, client, buf[:], at)
+			// Both CIDs are two bytes and the matching packet uses a two-byte Length.
+			const header = 1 + 4 + 1 + 2 + 1 + 2 + 2
+			wire := appendRetiredHandshake(nil, "sv", tc.bytes-header-len(packet))
+			if tc.foreign != 0 {
+				wire = appendRetiredHandshake(wire, "xx", tc.foreign)
+			}
+			wire = append(wire, packet...)
+			if _, err := peer.WriteToUDPAddrPort(wire, server); err != nil {
+				t.Fatal(err)
+			}
+			appSent(t, appPublish(t, draft, at), len(packet))
+			// The client has moved. Its old port must no longer send newer ACKs.
+			if err := p.refs[0].Abort(urex.ErrClosed); err != nil {
+				t.Fatal(err)
+			}
+			read := func(accept func([]byte) bool) {
+				t.Helper()
+				p.pollUntil(t, func() bool {
+					if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+						t.Fatal(err)
+					}
+					n, _, err := peer.ReadFromUDPAddrPort(buf[:])
+					if errors.Is(err, os.ErrDeadlineExceeded) {
+						return false
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+					return accept(buf[:n])
+				})
+			}
+			read(func(packet []byte) bool {
+				if len(packet) != tc.want || string(p.events[1].datagramData) != "port" {
+					t.Fatalf("received %d-byte probe and delivered %q, want %d and port", len(packet), p.events[1].datagramData, tc.want)
+				}
+				return true
+			})
+
+			// After the challenge, each case has at most 1,165 bytes left.
+			// Only a retired-space packet arrives to fund and wake this send.
+			message := bytes.Repeat([]byte{'q'}, 1170)
+			if err := p.flights[1].QueueDatagram(message); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool {
+				err := p.runtime.Poll()
+				if err != nil && !iox.IsWouldBlock(err) {
+					t.Fatal(err)
+				}
+				return iox.IsWouldBlock(err)
+			})
+			if _, err := peer.WriteToUDPAddrPort(appendRetiredHandshake(nil, "sv", 400), server); err != nil {
+				t.Fatal(err)
+			}
+			keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+			read(func(packet []byte) bool {
+				var scratch [1200]byte
+				body, _, err := keys.OpenTo(scratch[:], packet, 3, time.Now(), time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for len(body) != 0 {
+					frame, n, err := zqic.ParseFrame(body)
+					if err != nil {
+						t.Fatal(err)
+					}
+					if frame.Type == zqic.FrameDatagram || frame.Type == zqic.FrameDatagramLen {
+						if !bytes.Equal(frame.ParsedFrame().Data, message) {
+							t.Fatal("unexpected application datagram")
+						}
+						return true
+					}
+					body = body[n:]
+				}
+				return false
+			})
+		})
 	}
 }

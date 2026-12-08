@@ -297,7 +297,6 @@ func TestEndpointPortAllowanceAndDeadline(t *testing.T) {
 	}
 	ping := x.packet("aa", 1)
 	x.ingress(next, ping, x.ref)
-	x.ingress(next, ping, x.ref)
 	x.ingress(old, x.packet("aa", make([]byte, 600)...), x.ref)
 	var buf [1200]byte
 	sent := 0
@@ -323,9 +322,104 @@ func TestEndpointPortAllowanceAndDeadline(t *testing.T) {
 			t.Fatal("deadline at exhausted allowance", writable, at, ok)
 		}
 	}
-	x.ingress(next, x.packet("aa", make([]byte, 72)...), x.ref)
+	// A second UDP receipt replenishes the allowance even when its packet
+	// number was already accepted. The ACK and stream state need no replay.
+	x.ingress(next, ping, x.ref)
 	if p := x.outbound(); p.Path != next || !p.ordinary {
-		t.Fatal("new credit did not resume reliable output", p)
+		t.Fatal("duplicate datagram did not resume reliable output", p)
+	}
+}
+
+func (x *routedCIDTest) paddedDatagram(size int, value byte) []byte {
+	const overhead = 1 + 2 + 4 + 16 // first byte, CID, packet number and tag
+	body := make([]byte, size-overhead)
+	body[0], body[1], body[2] = byte(zqic.FrameDatagramLen), 1, value
+	return x.packet("aa", body...)
+}
+
+func TestEndpointPortReceiptDoesNotRepeatDatagram(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	next := portPath(4000)
+	wire := x.paddedDatagram(200, 'x')
+	x.ingress(next, wire, x.ref)
+	short := x.outbound()
+	if short.Path != next || short.Size >= 1200 || len(short.challenge) != 8 {
+		t.Fatal("first 200-byte receipt", short)
+	}
+	if ref, err := x.ep.OpenPacket(nil, wire, next, x.now); ref != x.ref || err != zqic.ErrPacketTruncated || !short.Eligible() {
+		t.Fatal("short scratch changed the allowance", ref, err)
+	}
+	x.ingress(next, wire, x.ref)
+	if short.Eligible() {
+		t.Fatal("two 200-byte receipts should fund a full-size challenge")
+	}
+	if err := short.Abandon(); err != nil {
+		t.Fatal(err)
+	}
+	full := x.outbound()
+	if full.Size != 1200 || full.Path != next || len(full.challenge) != 8 || string(x.handler.datagramData) != "x" {
+		t.Fatal("repeated UDP receipt", full, string(x.handler.datagramData))
+	}
+}
+
+func TestEndpointPortReceiptsPendingIdleExpiry(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		laterPort uint16
+		receipts  []int
+		wantProbe int // zero when the host reports an unsent datagram
+	}{
+		{"399 bytes", 4000, []int{199}, 32},
+		{"400 bytes", 4000, []int{200}, 1200},
+		{"three arrivals", 4000, []int{100, 100}, 1200},
+		{"other port", 4001, []int{200}, 32},
+		{"idle expiry", 4000, []int{200}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			x := &routedCIDTest{t: t, ep: ep, now: time.Unix(100, 0)}
+			x.flight = routedFlight(t, zqic.ServerRole, "aa", "pp", 5000, &x.handler)
+			x.peer = appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+			x.ref, err = ep.Adopt(endpointPath(), x.flight)
+			if err != nil {
+				t.Fatal(err)
+			}
+			x.flight.Service(x.now)
+			x.now = x.now.Add(4 * time.Second)
+			out := x.outbound()
+			target := appPublish(t, out.PreparedDatagram, x.now)
+			// At second six, only a successful send at second four can
+			// keep this connection open past its five-second idle period.
+			x.now = x.now.Add(2 * time.Second)
+			next := portPath(4000)
+			x.ingress(next, x.paddedDatagram(200, 'a'), x.ref)
+			for _, size := range tc.receipts {
+				x.ingress(portPath(tc.laterPort), x.paddedDatagram(size, 'b'), zqic.ConnRef{})
+			}
+			if len(x.handler.datagramData) != 0 {
+				t.Fatalf("delivered %q before the send result", x.handler.datagramData)
+			}
+			if tc.wantProbe == 0 {
+				if _, err := target.Release(zqic.DatagramUnsent, 0); err != zqic.ErrIdleTimeout || x.flight.State() != zqic.ConnClosed {
+					t.Fatal("idle expiry", err, x.flight.State())
+				}
+				var buf [1200]byte
+				if _, err := ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock || len(x.handler.datagramData) != 0 {
+					t.Fatal("output or delivery after idle expiry", err, x.handler.datagramData)
+				}
+				return
+			}
+			appSent(t, target, out.Size)
+			if got := string(x.handler.datagramData); got != "a" {
+				t.Fatalf("delivered %q after the send result", got)
+			}
+			if p := x.outbound(); p.Path != next || p.Size != tc.wantProbe || len(p.challenge) != 8 {
+				t.Fatalf("challenge on %v has %d bytes, want %v and %d", p.Path, p.Size, next, tc.wantProbe)
+			}
+		})
 	}
 }
 

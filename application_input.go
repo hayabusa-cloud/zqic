@@ -9,7 +9,7 @@ import "time"
 type packetOrigin struct {
 	localSeq uint64
 	addr     DatagramPath
-	bytes    int
+	credit   amplificationBalance
 }
 
 type applicationInput struct {
@@ -31,7 +31,7 @@ func (e *applicationInput) held() bool { return e.n != 0 || e.idleWait }
 // Endpoint.OpenPacket to supply the actual receiving address.
 // The input and scratch may be reused on return.
 func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.Time) error {
-	origin := packetOrigin{bytes: len(wire)}
+	origin := packetOrigin{credit: receivedAllowance(uint64(len(wire)))}
 	if ref := f.conn.route; ref.ep != nil {
 		ep := ref.ep
 		if pnOffset != 1+ep.cidLength || len(wire) < pnOffset {
@@ -98,7 +98,7 @@ func (f *ApplicationFlight) Receive(pn int64, payload []byte, now time.Time) err
 	if _, live := f.conn.LocalCIDs.Find(0); !live {
 		return nil
 	}
-	origin := packetOrigin{bytes: len(payload)}
+	origin := packetOrigin{credit: receivedAllowance(uint64(len(payload)))}
 	if r := f.conn.route; r.ep != nil {
 		origin.addr = r.ep.slots[r.slot].path
 	}
@@ -121,7 +121,7 @@ func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigi
 	}
 	if cl := f.closing; cl != nil {
 		if f.paths != nil {
-			f.paths.active.amp.RecordReceived(uint64(origin.bytes))
+			f.paths.active.amp.add(origin.credit)
 		}
 		if fr, ok := closingFrame(payload, true); ok {
 			c.receiveClose(&ParsedFrame{ErrorCode: fr.ErrorCode, Reason: fr.ReasonPhrase})

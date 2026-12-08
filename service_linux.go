@@ -7,7 +7,6 @@
 package zqic
 
 import (
-	"bytes"
 	"net/netip"
 	"time"
 
@@ -209,28 +208,7 @@ func (s *Service) input(v urex.PacketView) {
 		return
 	}
 	path := DatagramPath{Local: netip.AddrPortFrom(info.Local, s.LocalAddr().Port()), Peer: info.Peer, Interface: info.Interface}
-	wire := v.Bytes()
-	udpSize := len(wire)
-	var firstCID []byte
-	// A peer may coalesce a packet from a retired space before its 1-RTT packet.
-	for len(wire) != 0 && IsLongHeader(wire[0]) {
-		h, packet, err := ParseProtectedPacket(wire, s.endpoint.cidLength)
-		if err != nil {
-			return
-		}
-		if len(wire) == udpSize {
-			firstCID = h.DCID
-		}
-		wire = wire[len(packet):]
-	}
-	if len(wire) == 0 {
-		return
-	}
-	// RFC 9000 §12.2 uses the first packet's destination for the whole datagram.
-	if len(wire) != udpSize && (len(firstCID) != s.endpoint.cidLength || !bytes.HasPrefix(wire[1:], firstCID)) {
-		return
-	}
-	ref, err := s.endpoint.openPacket(s.scratch, wire, path, info.ObservedAt, udpSize)
+	ref, err := s.endpoint.openDatagram(s.scratch, v.Bytes(), path, info.ObservedAt)
 	if ref != (ConnRef{}) {
 		if err != nil {
 			s.report(ref, err)
