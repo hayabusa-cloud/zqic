@@ -5,6 +5,7 @@
 package zqic_test
 
 import (
+	"math"
 	"slices"
 	"testing"
 	"time"
@@ -410,5 +411,88 @@ func TestPathSelectionAllocations(t *testing.T) {
 		}); allocs != 0 {
 			t.Errorf("%T collection and selection allocated %g times per run", sched, allocs)
 		}
+	}
+}
+
+func TestPathManagerCongestionStats(t *testing.T) {
+	pm := zqic.NewPathManager(zqic.NewNewReno())
+	check := func(want int, wantRTT time.Duration) {
+		t.Helper()
+		if w, rtt := pm.CongestionStats(); w != want || rtt != wantRTT {
+			t.Fatalf("got (%d, %v), want (%d, %v)", w, rtt, want, wantRTT)
+		}
+	}
+	const id = 7
+	path := pm.Add(id, zqic.NewNewReno())
+	initial := zqic.InitialWindow()
+	at := time.Unix(100, 0)
+	challenge := [8]byte{id}
+	path.InitiateValidation(challenge, at)
+	check(initial, 0)
+	if !path.OnPathResponse(challenge, at.Add(15*time.Millisecond)) {
+		t.Fatal("path validation")
+	}
+	check(2*initial, 15*time.Millisecond)
+
+	// Fill one path's window and acknowledge its packets with a new RTT sample.
+	sent := at.Add(time.Second)
+	var last int64
+	for left := initial; left > 0; {
+		size := min(left, zqic.MaxDatagramSize)
+		pn, ok := path.RecordSent(size, true, sent)
+		if !ok {
+			t.Fatal("record send")
+		}
+		last = pn
+		left -= size
+	}
+	check(2*initial, 15*time.Millisecond)
+	ack := zqic.AckFrame{LargestAcked: last, Ranges: []zqic.ResolvedRange{{Smallest: 0, Largest: last}}}
+	path.OnACK(&ack, sent.Add(5*time.Millisecond))
+	check(3*initial, 5*time.Millisecond)
+	path.OnACK(&ack, sent.Add(10*time.Millisecond))
+	check(3*initial, 5*time.Millisecond)
+	path.SetStandby()
+	check(initial, 0)
+	path.SetAvailable()
+	check(3*initial, 5*time.Millisecond)
+	if !pm.Remove(id) {
+		t.Fatal("remove settled path")
+	}
+	check(initial, 0)
+	pm.Active().SetStandby()
+	check(0, 0)
+}
+
+type fixedCongestionWindow struct {
+	zqic.CongestionController
+	window int
+}
+
+func (c fixedCongestionWindow) CongestionWindow() int { return c.window }
+
+func TestPathManagerCongestionStatsBounds(t *testing.T) {
+	pm := zqic.NewPathManager(nil)
+	at := time.Unix(200, 0)
+	measure := func(p *zqic.Path, rtt time.Duration) {
+		t.Helper()
+		p.InitiateValidation([8]byte{1}, at)
+		if !p.OnPathResponse([8]byte{1}, at.Add(rtt)) {
+			t.Fatal("path validation")
+		}
+	}
+	measure(pm.Active(), time.Millisecond)
+	measure(pm.Add(9, fixedCongestionWindow{window: -1}), 2*time.Millisecond)
+	if w, rtt := pm.CongestionStats(); w != 0 || rtt != time.Millisecond {
+		t.Fatal("RTT from a path without a controller", w, rtt)
+	}
+	measure(pm.Add(2, fixedCongestionWindow{window: math.MaxInt - 1}), 3*time.Millisecond)
+	measure(pm.Add(5, fixedCongestionWindow{window: 4}), 5*time.Millisecond)
+	if allocs := testing.AllocsPerRun(1000, func() {
+		if w, rtt := pm.CongestionStats(); w != math.MaxInt || rtt != time.Millisecond {
+			t.Fatal("saturated window and minimum RTT", w, rtt)
+		}
+	}); allocs != 0 {
+		t.Fatalf("path congestion observation allocated %g times per call", allocs)
 	}
 }

@@ -162,6 +162,8 @@ On a `Conn` with negotiated multipath, the owner can choose where to build the n
 
 Allocate a slice with capacity `c.PathMgr.Len()` and reuse it with `paths = c.PathMgr.AppendValidatedPaths(paths[:0])`. The path handles reflect their current validation and availability. Both policies return `nil` when no candidate is eligible, and round-robin keeps its place. When `p := policy.SelectPath(paths)` returns a path, `c.TickPath(p.PathID, now)` checks that path's sending allowance and returns the plaintext and packet number if it builds a packet.
 
+On the connection owner, `window, rtt := c.PathMgr.CongestionStats()` reads the total congestion window in bytes and the lowest measured smoothed RTT across those same eligible paths. Standby paths drop out of both figures. An RTT of zero means none of the eligible paths has a positive sample. Use the selected path's own window when deciding what it can send. [Path manager](path.go)
+
 If a full congestion window holds up a queued data packet, omit that path from the caller's slice for this turn and try the next candidate. Try each path at most once per turn. Refresh the slice on the next send opportunity so that a path can carry data again as soon as its window opens. ACK-only packets can still use a path with a full window.
 
 ### Peer ACK ranges

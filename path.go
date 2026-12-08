@@ -5,6 +5,7 @@
 package zqic
 
 import (
+	"math"
 	"slices"
 	"time"
 )
@@ -407,6 +408,27 @@ func (pm *PathManager) SwitchActive(pathID uint64) bool {
 
 // Len returns the number of managed paths.
 func (pm *PathManager) Len() int { return len(pm.paths) }
+
+// CongestionStats reports the total congestion window in bytes and the lowest
+// positive smoothed RTT across the currently validated, available paths.
+// It skips missing and nonpositive measurements. Each result is zero if no
+// path supplies that measurement. The window sum saturates at math.MaxInt.
+// Each path's congestion controller still determines its own send allowance.
+func (pm *PathManager) CongestionStats() (totalWindow int, minRTT time.Duration) {
+	for _, p := range pm.paths {
+		if !p.validatedAndAvailable() {
+			continue
+		}
+		if cc := p.CC(); cc != nil {
+			window := max(0, cc.CongestionWindow())
+			totalWindow += min(window, math.MaxInt-totalWindow)
+		}
+		if rtt := p.SmoothedRTT(); rtt > 0 && (minRTT == 0 || rtt < minRTT) {
+			minRTT = rtt
+		}
+	}
+	return totalWindow, minRTT
+}
 
 // ValidatedPaths returns all validated, available paths in a new slice.
 func (pm *PathManager) ValidatedPaths() []*Path {
