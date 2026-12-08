@@ -1279,6 +1279,15 @@ func TestConsumeVarint8Byte(t *testing.T) {
 	}
 }
 
+// --- Coverage push: bounds-check paths in fixed encode functions ---
+
+func TestEncodeWTUniStreamHeaderTooSmall(t *testing.T) {
+	n := zqic.EncodeWTUniStreamHeader(make([]byte, 1), 0)
+	if n != 0 {
+		t.Errorf("expected 0 for undersized dst, got %d", n)
+	}
+}
+
 func TestEncodeAckFreqFrameTooSmall(t *testing.T) {
 	f := zqic.AckFreqFrame{
 		SequenceNumber:        1,

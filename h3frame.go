@@ -136,7 +136,7 @@ const (
 	H3SettingQpackMaxTableCapacity H3Setting = 0x01
 	H3SettingMaxFieldSectionSize   H3Setting = 0x06
 	H3SettingQpackBlockedStreams   H3Setting = 0x07
-	H3SettingEnableWebTransport    H3Setting = 0x2b603742
+	H3SettingEnableWebTransport    H3Setting = 0x2b603742 // ENABLE_WEBTRANSPORT from draft-ietf-webtrans-http3-02
 	H3SettingH3Datagram            H3Setting = 0x33
 )
 
@@ -271,7 +271,10 @@ func ParseH3Settings(data []byte) (H3Settings, error) {
 		case H3SettingQpackBlockedStreams:
 			s.QpackBlockedStreams = val
 		case H3SettingEnableWebTransport:
-			s.EnableWebTransport = val != 0
+			if val > 1 {
+				return s, ErrFrameEncoding
+			}
+			s.EnableWebTransport = val == 1
 		case H3SettingH3Datagram:
 			if val > 1 {
 				return s, ErrFrameEncoding

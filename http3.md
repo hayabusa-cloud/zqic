@@ -23,3 +23,11 @@ The four HTTP/2 frame types reserved by HTTP/3 produce `H3FrameUnexpected` on re
 A PRIORITY_UPDATE carries a Structured Fields dictionary. For example, `u=5, i` sets urgency 5 and enables incremental delivery. Unknown members and unusable values take no effect. A malformed dictionary leaves the exchange's current priority in place. [HTTP priorities](https://www.rfc-editor.org/rfc/rfc9218.html#section-4)
 
 `PushPriority` takes a push ID and `StreamPriority` takes a QUIC stream ID. The scheduler reads the current urgency when emitting queued stream data. For a zero maximum field-section size, set `HasMaxFieldSectionSize`. The zero-value settings struct omits the limit. [Priority updates](https://www.rfc-editor.org/rfc/rfc9218.html#section-7.2)
+
+## WebTransport streams and datagrams
+
+The HTTP/3 owner negotiates the WebTransport version and its required extensions. `H3Settings.EnableWebTransport` represents the earlier Boolean setting `0x2b603742`. A peer value above one produces `H3SettingsError` on the control stream. [Historical setting](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-02.html#section-3.1) · [Version negotiation](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-7.1)
+
+Create a `WTSession` with the extended CONNECT request's stream ID and call `Open` after the request succeeds. Route each data stream to its session and register it once with `AddBidiStream` or `AddUniStream`. Each positive constructor limit caps the number of active streams in that direction. `RemoveStream` frees its slot. `Drain` stops local admission while existing streams can finish, and `Close` clears the associations. [WebTransport stream association](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-4)
+
+`EncodeWTUniStreamHeader` writes the stream type and the full session ID. On input, consume the entire stream-type varint before calling `ParseWTUniStreamHeader`. For session 256 the header is `40 54 41 00` in hex. Its datagram prefix is `40 40`, the quarter-stream ID 64. Pass one complete QUIC DATAGRAM payload to `ParseWTDatagram`. The returned bytes borrow that payload through its end. [Unidirectional streams](https://www.ietf.org/archive/id/draft-ietf-webtrans-http3-17.html#section-4.2) · [HTTP/3 datagrams](https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1)
