@@ -48,7 +48,8 @@ type Path struct {
 	validated     time.Time
 
 	// Per-path congestion controller
-	cc CongestionController
+	cc   CongestionController
+	olia oliaHistory
 
 	// Per-path loss detector
 	loss *LossDetector
@@ -64,10 +65,8 @@ type Path struct {
 	statusSeq           uint64
 	hasStatusSeq        bool
 
-	// Round-trip statistics
-	smoothedRTT time.Duration
-	minRTT      time.Duration
-	olia        oliaHistory
+	// Validation timing supplies an estimate until the first ACK sample.
+	validationRTT, minValidationRTT time.Duration
 }
 
 // NewPath creates a new path in the Unknown state with independent
@@ -114,10 +113,11 @@ func (p *Path) OnPathResponse(data [8]byte, now time.Time) bool {
 	}
 	p.State = PathValidated
 	p.validated = now
-	rtt := now.Sub(p.challengeSent)
-	if rtt > 0 {
-		p.smoothedRTT = rtt
-		p.minRTT = rtt
+	if rtt := now.Sub(p.challengeSent); rtt > 0 && !p.hasACKRTT() {
+		p.validationRTT = rtt
+		if p.minValidationRTT == 0 || rtt < p.minValidationRTT {
+			p.minValidationRTT = rtt
+		}
 	}
 	return true
 }
@@ -131,8 +131,8 @@ func (p *Path) CheckTimeout(now time.Time, initialPTO time.Duration) bool {
 		return false
 	}
 	interval := initialPTO
-	if p.smoothedRTT > 0 {
-		interval = p.smoothedRTT
+	if rtt := p.SmoothedRTT(); rtt > 0 {
+		interval = rtt
 	}
 	if now.Before(threePTOsAfter(p.challengeSent, interval)) {
 		return false
@@ -183,11 +183,25 @@ func (p *Path) Abandon() {
 	p.State = PathFailed
 }
 
-// SmoothedRTT returns the smoothed round-trip time for this path.
-func (p *Path) SmoothedRTT() time.Duration { return p.smoothedRTT }
+func (p *Path) hasACKRTT() bool { return p.loss != nil && !p.loss.firstRTT }
 
-// MinRTT returns the minimum observed RTT for this path.
-func (p *Path) MinRTT() time.Duration { return p.minRTT }
+// SmoothedRTT returns the path's smoothed ACK-based RTT. Before the first
+// ACK sample it returns the latest positive validation RTT, or zero if unknown.
+func (p *Path) SmoothedRTT() time.Duration {
+	if p.hasACKRTT() {
+		return p.loss.SmoothedRTT()
+	}
+	return p.validationRTT
+}
+
+// MinRTT returns the path's minimum ACK-based RTT. Before the first ACK
+// sample it returns the smallest positive validation RTT, or zero if unknown.
+func (p *Path) MinRTT() time.Duration {
+	if p.hasACKRTT() {
+		return p.loss.MinRTT()
+	}
+	return p.minValidationRTT
+}
 
 // CC returns the per-path congestion controller.
 func (p *Path) CC() CongestionController { return p.cc }
@@ -276,8 +290,7 @@ func (p *Path) onACK(af *AckFrame, now time.Time, delay time.Duration) {
 	ack := p.sent.settleACK(af, 0, now, p.cc, nil, p)
 	if ack.largest && ack.eliciting {
 		p.loss.UpdateRTT(delay, now.Sub(ack.at))
-		p.smoothedRTT, p.minRTT = p.loss.SmoothedRTT(), p.loss.MinRTT()
-		p.cc.OnRTTUpdate(p.smoothedRTT, p.minRTT)
+		p.cc.OnRTTUpdate(p.loss.SmoothedRTT(), p.loss.MinRTT())
 	}
 	p.detectLoss(now)
 }

@@ -34,12 +34,10 @@ func (c *Conn) onACK(af *AckFrame, now time.Time, p *Path) bool {
 	// Update RTT from the largest newly-acked packet (RFC 9002 §5.3)
 	if ack.largest && ack.eliciting && !now.Before(ack.at) {
 		c.Loss.UpdateRTT(c.peerACKDelay(af.AckDelay), now.Sub(ack.at))
-		c.Congestion.OnRTTUpdate(c.Loss.SmoothedRTT(), c.Loss.MinRTT())
-		if p != nil {
-			p.smoothedRTT, p.minRTT = c.Loss.SmoothedRTT(), c.Loss.MinRTT()
-			if p.cc != nil && p.cc != c.Congestion {
-				p.cc.OnRTTUpdate(p.smoothedRTT, p.minRTT)
-			}
+		smoothed, minimum := c.Loss.SmoothedRTT(), c.Loss.MinRTT()
+		c.Congestion.OnRTTUpdate(smoothed, minimum)
+		if p != nil && p.cc != nil && p.cc != c.Congestion {
+			p.cc.OnRTTUpdate(smoothed, minimum)
 		}
 	}
 

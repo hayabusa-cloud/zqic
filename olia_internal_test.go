@@ -21,7 +21,7 @@ func TestOLIAScoreOrdering(t *testing.T) {
 		for _, rtt := range []time.Duration{1, 4, 9, 1<<53 - 1, 1 << 53, 1<<53 + 1, time.Duration(math.MaxInt64)} {
 			num := new(big.Int).SetUint64(n)
 			score := new(big.Rat).SetFrac(num.Mul(num, num), big.NewInt(int64(rtt)))
-			samples = append(samples, sample{Path{olia: oliaHistory{previous: n}, smoothedRTT: rtt}, score})
+			samples = append(samples, sample{Path{olia: oliaHistory{previous: n}, validationRTT: rtt}, score})
 		}
 	}
 	for i := range samples {

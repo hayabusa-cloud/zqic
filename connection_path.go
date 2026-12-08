@@ -319,7 +319,7 @@ func (c *Conn) validatePathResponse(data []byte) {
 				if p.sent != nil {
 					c.freezePathDeadlines(p.sent)
 				}
-				p.smoothedRTT, p.minRTT = 0, 0
+				p.validationRTT, p.minValidationRTT = 0, 0
 				p.olia = oliaHistory{}
 				if cc, ok := p.cc.(*NewReno); ok && cc != c.Congestion {
 					cc.Reset()

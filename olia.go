@@ -105,7 +105,7 @@ func (pm *PathManager) bestOLIAPath() *Path {
 		if !p.validatedAndAvailable() {
 			continue
 		}
-		if p.smoothedRTT <= 0 {
+		if p.SmoothedRTT() <= 0 {
 			return nil
 		}
 		if best == nil || p.compareOLIAScore(best) > 0 {
@@ -119,11 +119,12 @@ func (pm *PathManager) bestOLIAPath() *Path {
 func (p *Path) compareOLIAScore(q *Path) int {
 	a := max(p.olia.previous, p.olia.current)
 	b := max(q.olia.previous, q.olia.current)
-	if p.smoothedRTT == q.smoothedRTT {
+	rttA, rttB := p.SmoothedRTT(), q.SmoothedRTT()
+	if rttA == rttB {
 		return cmp.Compare(a, b)
 	}
-	ah, am, al := oliaScoreProduct(a, uint64(q.smoothedRTT))
-	bh, bm, bl := oliaScoreProduct(b, uint64(p.smoothedRTT))
+	ah, am, al := oliaScoreProduct(a, uint64(rttB))
+	bh, bm, bl := oliaScoreProduct(b, uint64(rttA))
 	return cmp.Or(cmp.Compare(ah, bh), cmp.Compare(am, bm), cmp.Compare(al, bl))
 }
 
