@@ -142,6 +142,10 @@ func (p *Path) CheckTimeout(now time.Time, initialPTO time.Duration) bool {
 // IsValidated returns true if the path has been successfully validated.
 func (p *Path) IsValidated() bool { return p.State == PathValidated }
 
+func (p *Path) validatedAndAvailable() bool {
+	return p != nil && p.IsValidated() && p.Status == PathAvailable
+}
+
 // IsFailed returns true if path validation failed.
 func (p *Path) IsFailed() bool { return p.State == PathFailed }
 
@@ -404,13 +408,19 @@ func (pm *PathManager) SwitchActive(pathID uint64) bool {
 // Len returns the number of managed paths.
 func (pm *PathManager) Len() int { return len(pm.paths) }
 
-// ValidatedPaths returns all validated, available paths.
+// ValidatedPaths returns all validated, available paths in a new slice.
 func (pm *PathManager) ValidatedPaths() []*Path {
-	var result []*Path
+	return pm.AppendValidatedPaths(nil)
+}
+
+// AppendValidatedPaths appends validated, available paths to dst in manager
+// order. The caller can reuse the slice across owner turns. The path handles
+// refer to live paths and can change status between calls.
+func (pm *PathManager) AppendValidatedPaths(dst []*Path) []*Path {
 	for _, p := range pm.paths {
-		if p.IsValidated() && p.Status == PathAvailable {
-			result = append(result, p)
+		if p.validatedAndAvailable() {
+			dst = append(dst, p)
 		}
 	}
-	return result
+	return dst
 }

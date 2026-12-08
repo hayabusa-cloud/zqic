@@ -150,6 +150,14 @@ The parameter constructor installs an ACK manager for Application packets on pat
 
 To advertise replacement local CIDs, assign a `CIDIssuer` to `Conn.CIDGen`. The built-in generators use the owner's cryptographic random source. A replacement keeps its sequence, CID and reset token across retransmission. `Scheduler.Reset` preserves admitted reliable resets, their queued prefix, pending path responses and CID issuance. [Connection ID issuance](https://www.rfc-editor.org/rfc/rfc9000.html#section-5.1.1)
 
+### Choosing a sending path
+
+On a `Conn` with negotiated multipath, the owner can choose where to build the next plaintext packet. `MinRTTScheduler` prefers the smallest positive smoothed RTT. Ties go to the lowest path ID, which also wins when all RTTs are unmeasured. A zero-value `RoundRobinScheduler` starts at the lowest eligible ID and visits eligible IDs in ascending order, wrapping after the highest. Keep one round-robin scheduler per connection. Reordering the candidates or removing the previous choice preserves the rotation. [Multipath scheduling](https://www.ietf.org/archive/id/draft-ietf-quic-multipath-21.html#section-5.5)
+
+Allocate a slice with capacity `c.PathMgr.Len()` and reuse it with `paths = c.PathMgr.AppendValidatedPaths(paths[:0])`. The path handles reflect their current validation and availability. Both policies return `nil` when no candidate is eligible, and round-robin keeps its place. When `p := policy.SelectPath(paths)` returns a path, `c.TickPath(p.PathID, now)` checks that path's sending allowance and returns the plaintext and packet number if it builds a packet.
+
+If a full congestion window holds up a queued data packet, omit that path from the caller's slice for this turn and try the next candidate. Try each path at most once per turn. Refresh the slice on the next send opportunity so that a path can carry data again as soon as its window opens. ACK-only packets can still use a path with a full window.
+
 ### Peer ACK ranges
 
 `ParseFrame` accepts every complete set of range pairs that fits in the packet. Use `for r := range f.RawAckRanges` to inspect the raw pairs while the packet buffer is available. `f.ParsedFrameChecked()` resolves them into descending packet-number intervals and rejects any interval that would extend below zero. Its resolved ranges can outlive the packet. `ParseAckFrame(f.Data, ecn)` also returns owned intervals. The local ACK manager retains 32 ranges when preparing its own reports. [ACK ranges](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.3.1)
