@@ -2,4 +2,4 @@
 
 The Go implementation and its tests live at the repository root. The `agents/` directory contains contributor guidance, and `rules/` provides the package rules index. The [caller guide](../../transport.md) documents ownership and use of the exported operations.
 
-Use the implementation for statements about present behavior and the applicable protocol document for wire requirements. When a change depends on a feature still under design, identify who would supply it and how to verify it. For example, the caller supplies an authenticated flight before handing it to the Linux service. [Handoff contract](../../protection.md#integration-boundary)
+Document what callers supply, what the package guarantees and which limits affect a call. For example, the caller authenticates the peer through TLS before handing the flight to the Linux service. Use the Go source and tests for API behavior and the applicable protocol document for wire requirements. [Handoff contract](../../protection.md#integration-boundary)

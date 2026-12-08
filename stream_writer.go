@@ -15,12 +15,13 @@ import (
 type StreamWriter struct{ state *streamWrite }
 
 type streamWrite struct {
-	flight   *ApplicationFlight
-	stream   *Stream
-	source   sendSource
-	end      uint64 // admitted end; Stream.SendCredit is the numbered end
-	finished bool
-	waiting  bool
+	flight        *ApplicationFlight
+	stream        *Stream
+	source        sendSource
+	end           uint64 // admitted end; Stream.SendCredit is the numbered end
+	finished      bool
+	waiting       bool
+	appendPending bool // a Service.Append request holds this writer
 
 	prev, next *streamWrite // streams with unnumbered bytes or FIN
 	afterACK   *streamWrite // writers whose first retained byte was just acknowledged

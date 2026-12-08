@@ -4,7 +4,7 @@ Start with the caller operation you want to change. Find the exported function, 
 
 Keep each change focused and preserve exported APIs unless the change calls for a new or revised contract. Describe what input the caller supplies, who owns it, and what the caller can observe after success, refusal or a retry. If a change affects both directions of a connection, trace each direction separately. Use the normal package import when a regression concerns an exported contract.
 
-Keep the caller guide, the relevant topic page and its tests consistent with the implementation. Record a dated note when the reason for a decision or the scope of a verification result would otherwise be lost. Keep downstream application decisions with the application that made them. Use the [verification instructions](../verification.md) to check the result.
+When a change affects a caller, update the relevant guide and add a test or executable example that shows the new behavior. Include the command another contributor can run from the module root. [Verification instructions](../verification.md)
 
 ## Change and review guides
 

@@ -34,7 +34,7 @@ func appFlight(t *testing.T, role zqic.Role, local, peer zqic.TransportParams, h
 	return f
 }
 
-func appConfig(t *testing.T, role zqic.Role, local, peer zqic.TransportParams, h zqic.Handler) zqic.ApplicationConfig {
+func appConfig(t testing.TB, role zqic.Role, local, peer zqic.TransportParams, h zqic.Handler) zqic.ApplicationConfig {
 	t.Helper()
 	client, server := bytes.Repeat([]byte{1}, 32), bytes.Repeat([]byte{2}, 32)
 	read, write := client, server

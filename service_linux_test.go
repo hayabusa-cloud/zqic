@@ -25,6 +25,8 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
+const serviceTestMaxPacket = 1500
+
 type servicePair struct {
 	runtime *urex.Runtime
 	ends    [2]*zqic.Service
@@ -49,18 +51,19 @@ func newServicePair(t *testing.T, network string, read func(zqic.StreamReader)) 
 
 func newServicePairWithParams(t *testing.T, network string, params zqic.TransportParams, read func(zqic.StreamReader)) *servicePair {
 	t.Helper()
-	return newServicePairWithWindow(t, network, params, read, 4)
+	return newServicePairWithLimits(t, network, params, read, 4, 0)
 }
 
-func newServicePairWithWindow(t *testing.T, network string, params zqic.TransportParams, read func(zqic.StreamReader), window int) *servicePair {
+func newServicePairWithLimits(t testing.TB, network string, params zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int) *servicePair {
 	t.Helper()
 	p := new(servicePair)
 	for i := range p.ends {
 		var err error
 		p.ends[i], err = zqic.NewService(zqic.ServiceConfig{
 			EndpointConfig: zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2},
-			MaxPacket:      1500, Receives: 1,
-			OnError: func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) },
+			MaxPacket:      serviceTestMaxPacket, Receives: 1,
+			PendingAppends: pendingAppends,
+			OnError:        func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) },
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -146,7 +149,7 @@ func (p *servicePair) awaitIdle(t *testing.T) {
 	})
 }
 
-func (p *servicePair) writer(t *testing.T) zqic.StreamWriter {
+func (p *servicePair) writer(t testing.TB) zqic.StreamWriter {
 	t.Helper()
 	stream, err := p.flights[0].OpenUniStream()
 	if err != nil {
@@ -213,11 +216,97 @@ func TestServiceGuardedAppend(t *testing.T) {
 	}
 }
 
+func TestServiceAppendIndependentWriters(t *testing.T) {
+	readers := make(map[zqic.StreamID]zqic.StreamReader)
+	p := newServicePairWithLimits(t, "udp4", appParams(), func(r zqic.StreamReader) {
+		readers[r.ID()] = r
+	}, 4, 2)
+	s := p.ends[0]
+	a, b, c := p.writer(t), p.writer(t), p.writer(t)
+	alias, err := p.flights[0].StreamWriter(a.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	replies := 0
+	done := func(want int) func(int, error) {
+		return func(n int, err error) {
+			if n != want || err != nil {
+				t.Fatalf("accepted %d, error %v, want %d bytes", n, err, want)
+			}
+			replies++
+		}
+	}
+	offers := 0
+	grant := func(zqic.StreamWriter) bool {
+		offers++
+		return offers == 1
+	}
+	if err := s.Append(a, []byte("abcdef"), grant, func(n int, err error) {
+		if n != 4 || err != zqic.ErrAppendDenied {
+			t.Fatalf("withdrawn append accepted %d, error %v", n, err)
+		}
+		replies++
+		if err := s.Append(alias, []byte("!"), nil, done(1)); err != nil {
+			t.Fatal("reuse writer in completion", err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	refused := func(int, error) { t.Error("refused append received a callback") }
+	if err := s.Append(alias, nil, nil, refused); err != iox.ErrWouldBlock {
+		t.Fatal("second handle with a spare socket slot", err)
+	}
+	if err := s.Append(b, []byte("UVWXYZ"), nil, done(6)); err != nil {
+		t.Fatal("independent writer", err)
+	}
+	if err := s.Append(c, nil, nil, refused); err != iox.ErrWouldBlock {
+		t.Fatal("full socket", err)
+	}
+	p.pollUntil(t, func() bool { return replies == 3 })
+	if err := s.Append(c, []byte("3"), nil, done(1)); err != nil {
+		t.Fatal("retry after a socket slot opened", err)
+	}
+	p.pollUntil(t, func() bool { return replies == 4 && len(readers) == 3 })
+	p.awaitIdle(t)
+	for w, want := range map[zqic.StreamWriter]string{a: "abcd!", b: "UVWXYZ", c: "3"} {
+		first, second, err := readers[w.ID()].Peek()
+		if got := string(first) + string(second); err != nil || got != want {
+			t.Errorf("peer stream %d read %q, error %v, want %q", w.ID(), got, err, want)
+		}
+	}
+}
+
+func BenchmarkServiceAppendBusyWriter(b *testing.B) {
+	for _, pending := range []int{1, 64, 1024} {
+		b.Run(fmt.Sprintf("pending=%d", pending), func(b *testing.B) {
+			params := appParams()
+			params.InitialMaxStreamsUni = uint64(pending)
+			p := newServicePairWithLimits(b, "udp4", params, nil, 4, pending+1)
+			s := p.ends[0]
+			done := func(int, error) {}
+			var w zqic.StreamWriter
+			for range pending {
+				w = p.writer(b)
+				if err := s.Append(w, nil, nil, done); err != nil {
+					b.Fatal(err)
+				}
+			}
+			// A free socket slot makes the retry depend on this writer alone.
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := s.Append(w, nil, nil, done); err != iox.ErrWouldBlock {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func TestServiceBlockedAppendAllocations(t *testing.T) {
 	const window = 512
 	params := appParams()
 	params.InitialMaxData = 0
-	p := newServicePairWithWindow(t, "udp4", params, nil, window)
+	p := newServicePairWithLimits(t, "udp4", params, nil, window, 2)
 	p.awaitIdle(t)
 	s, w := p.ends[0], p.writer(t)
 	grant := true
@@ -236,6 +325,9 @@ func TestServiceBlockedAppendAllocations(t *testing.T) {
 	p.pollUntil(t, func() bool { return checks != 0 })
 	if err := w.Writable(); err != iox.ErrWouldBlock {
 		t.Fatal("expected a full writer", err)
+	}
+	if err := s.Append(w, nil, nil, func(int, error) { t.Error("parked writer accepted a second request") }); err != iox.ErrWouldBlock {
+		t.Fatal("retry while the suffix is parked", err)
 	}
 	// Recheck the grant on the owner while the same suffix is still parked.
 	until := time.Now().Add(4 * time.Second)
@@ -263,6 +355,34 @@ func TestServiceBlockedAppendAllocations(t *testing.T) {
 	}
 	if allocs != 0 {
 		t.Fatalf("blocked owner wake and retry: %g allocations", allocs)
+	}
+}
+
+func TestServiceFreshAppendAllocations(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithLimits(t, "udp4", params, nil, 512, 0)
+	p.awaitIdle(t)
+	s, w := p.ends[0], p.writer(t)
+	data := []byte{'x'}
+	complete := false
+	done := func(n int, err error) {
+		if n != len(data) || err != nil {
+			t.Fatal(n, err)
+		}
+		complete = true
+	}
+	ready := func() bool { return complete }
+	// Every byte fits in the writer. Zero peer credit keeps network I/O idle.
+	allocs := testing.AllocsPerRun(100, func() {
+		complete = false
+		if err := s.Append(w, data, nil, done); err != nil {
+			t.Fatal(err)
+		}
+		p.pollUntil(t, ready)
+	})
+	if allocs > 2 {
+		t.Fatalf("one-byte append and completion: %g allocations", allocs)
 	}
 }
 
@@ -864,6 +984,48 @@ func TestServiceHandoffRefusesLiveReservation(t *testing.T) {
 	}
 	if _, err := p.ends[0].Adopt(path, f); err != iox.ErrWouldBlock {
 		t.Fatal("occupied slot", err)
+	}
+}
+
+func TestServiceHandoffReceiveCapacity(t *testing.T) {
+	p := newServicePair(t, "udp4", nil)
+	if err := p.refs[0].Abort(urex.ErrClosed); err != nil {
+		t.Fatal(err)
+	}
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: p.ends[1].LocalAddr()}
+	flight := func(cid string, localMax, peerMax uint64) *zqic.ApplicationFlight {
+		t.Helper()
+		local, peer := appParams(), appParams()
+		local.InitialSourceCID, peer.InitialSourceCID = []byte(cid), []byte("sv")
+		local.MaxUDPPayloadSize, peer.MaxUDPPayloadSize = localMax, peerMax
+		cfg := appConfig(t, zqic.ClientRole, local, peer, nil)
+		cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
+		f, err := zqic.NewApplicationFlight(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+
+	large := flight("lg", serviceTestMaxPacket+1, serviceTestMaxPacket)
+	if ref, err := p.ends[0].Adopt(path, large); err != zqic.ErrTransportParam || ref != (zqic.ConnRef{}) {
+		t.Fatalf("one byte short: got reference %v and error %v", ref, err)
+	}
+	owner, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := owner.Adopt(path, large); err != nil {
+		t.Fatal("caller could not register its flight after refusal", err)
+	}
+
+	exact := flight("eq", serviceTestMaxPacket, serviceTestMaxPacket+1)
+	ref, err := p.ends[0].Adopt(path, exact)
+	if err != nil {
+		t.Fatal("exact local receive capacity and larger peer limit", err)
+	}
+	if got, ok := ref.Flight(); !ok || got != exact {
+		t.Fatal("service did not register the supplied flight")
 	}
 }
 

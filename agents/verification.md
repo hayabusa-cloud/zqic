@@ -20,6 +20,12 @@ To check coalesced service input, withdrawal of a blocked write grant, plaintext
 GOWORK=off go test -run '^Test(ServiceCoalescedPeer|ServiceBlockedAppendWaitsForGrantWake|PathSchedulerTickPath|H3WebTransportSettingDomain)$' .
 ```
 
+Run `GOWORK=off go test -run '^TestServiceAppendIndependentWriters$' .` to check admission through two handles to one writer and delivery on independent streams. To measure a busy writer, leave one socket slot free and vary the number of outstanding requests. The benchmark times only the retry.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAppendBusyWriter$' -benchmem -benchtime=200ms -count=10 .
+```
+
 For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. Use the published Initial packets to check protection in both directions, and the packet protection guide for fuzzing. [Interoperability checks](clients/interoperability.md) · [Packet protection](../protection.md)
 
 For documentation changes, check relative links, heading fragments and exported identifiers against the module. An optional dependency check with a compatible scanner uses `GOWORK=off govulncheck .` and the scanner's current vulnerability database.

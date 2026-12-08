@@ -26,8 +26,9 @@ var ErrAppendDenied = errors.New("zqic: stream append denied")
 // Aborting the connection wakes parked appends and supplies their terminal
 // cause. A service that stops before completion supplies its own error.
 // A refusal to enqueue returns immediately without taking data or calling done.
-// Only one request may be outstanding per writer. Serialize other writes to
-// that stream if the application requires this append to remain contiguous.
+// If the service has reached its append limit or any copy of w has a pending
+// request, Append returns iox.ErrWouldBlock. The callback can append to w again.
+// Serialize other writes to that stream if this append must remain contiguous.
 func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWriter], done func(int, error)) error {
 	if err := s.Err(); err != nil {
 		return err
@@ -38,29 +39,24 @@ func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWrite
 	if err := w.state.checkWrite(len(data)); err != nil {
 		return err
 	}
-	if len(s.appends) >= s.limit {
+	if len(s.appends) >= s.limit || w.state.appendPending {
 		return iox.ErrWouldBlock
-	}
-	for _, a := range s.appends {
-		if a.writer == w {
-			return iox.ErrWouldBlock
-		}
 	}
 	if err := s.driver.Wake(); err != nil {
 		return err
 	}
-	_, pending := takt.Step(kont.ExprPerform(appendBytes{data: data}))
-	s.appends = append(s.appends, &serviceAppend{writer: w, ref: w.state.flight.conn.route, grant: grant, pending: pending, done: done})
+	_, pending := takt.Step(kont.ExprPerform(appendBytes{}))
+	s.appends = append(s.appends, &serviceAppend{
+		writer: w, ref: w.state.flight.conn.route, data: data,
+		grant: grant, pending: pending, done: done,
+	})
+	w.state.appendPending = true
 	return nil
 }
 
-type appendBytes struct {
-	kont.Phantom[struct{}]
-	data []byte
-}
+type appendBytes struct{ kont.Phantom[struct{}] }
 
 // The accepted count is the only write history needed to locate the suffix.
-// The suspension owns the payload separately from this copyable observation.
 type appendOffset int
 
 func (o appendOffset) Step(n int) appendOffset { return o + appendOffset(n) }
@@ -71,16 +67,16 @@ var _ tempo.Residual[appendOffset, int, int] = appendOffset(0)
 type serviceAppend struct {
 	writer  StreamWriter
 	ref     ConnRef
+	data    []byte
 	grant   cove.Req[StreamWriter]
 	pending *kont.Suspension[struct{}]
 	offset  appendOffset
 	done    func(int, error)
 }
 
-func (a *serviceAppend) Dispatch(op kont.Operation) (kont.Resumed, error) {
-	data := op.(appendBytes).data
+func (a *serviceAppend) Dispatch(kont.Operation) (kont.Resumed, error) {
 	// This owner turn already services output after dispatching appends.
-	n, err := a.writer.state.write(data[a.offset.Observe():])
+	n, err := a.writer.state.write(a.data[a.offset.Observe():])
 	a.offset = a.offset.Step(n)
 	return struct{}{}, err
 }
@@ -131,6 +127,7 @@ func (s *Service) advanceAppends() {
 		last := len(s.appends) - 1
 		s.appends[i], s.appends[last] = s.appends[last], nil
 		s.appends = s.appends[:last]
+		a.writer.state.appendPending = false
 		a.done(n, err)
 	}
 }
