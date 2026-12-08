@@ -1,0 +1,7 @@
+# Middleware and connection ownership
+
+The root `Service` runs an addressed UDP host and a driver on one urex runtime owner. It receives the whole datagram with its local address, peer address and observation time. The endpoint checks the flight's receive limit against the complete UDP payload. For coalesced input, it routes by the first destination connection ID and can open a trailing 1-RTT packet with that ID. Only bytes attributed to that destination contribute to path validation. The host can reuse the received bytes when the callback returns. [Running on urex](../../transport.md#running-on-urex) · [Native receive tests](../../service_linux_test.go)
+
+For output, `iox.ErrWouldBlock` from `urex.Datagrams.TrySubmit` leaves the sealed packet with the service. It waits for host capacity and rechecks `EligibleAt(now)` before submission. After a successful submission, `Published` associates the original QUIC send with the host attempt. Cancellation can finish before the kernel releases the buffer. On release, the service settles the original attempt using the physical byte count and error, even if another connection now occupies the slot. [UDP send lifecycle](../../transport.md#established-connections)
+
+The driver advances connection deadlines before dispatching appends. While waiting for host capacity it arms one capacity notification and keeps servicing the protocol timers. [Native driver](../../service_linux.go)

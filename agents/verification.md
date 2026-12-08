@@ -1,0 +1,23 @@
+# Verification
+
+With Go 1.27 or later, run these commands from the repository root. `GOWORK=off` selects that module even when a parent directory contains a different Go workspace.
+
+```sh
+GOWORK=off go list ./...
+GOWORK=off go test ./...
+GOWORK=off go vet ./...
+GOWORK=off go test -cover ./...
+GOWORK=off go test -race ./...
+```
+
+The native service tests use local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. On Linux, the race run also needs a supported architecture, cgo and a C compiler. Use a writable `GOCACHE` if necessary.
+
+To check coalesced service input, withdrawal of a blocked write grant, plaintext path selection and the WebTransport Boolean setting, run the corresponding public tests.
+
+```sh
+GOWORK=off go test -run '^Test(ServiceCoalescedPeer|ServiceBlockedAppendWaitsForGrantWake|PathSchedulerTickPath|H3WebTransportSettingDomain)$' .
+```
+
+For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. The packet protection guide gives the vector and fuzz commands. [Packet protection](../protection.md)
+
+For documentation changes, check relative links, heading fragments and exported identifiers against the module. An optional dependency check with a compatible scanner uses `GOWORK=off govulncheck .` and the scanner's current vulnerability database.
