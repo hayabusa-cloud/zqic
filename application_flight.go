@@ -305,6 +305,8 @@ func (f *ApplicationFlight) QueueDatagram(data []byte) error {
 }
 
 // Close starts local closing with an application error code and optional reason.
+// If the reason exceeds the capacity of a full 1-RTT packet, the close frame
+// carries the code with an empty reason.
 func (f *ApplicationFlight) Close(code uint64, reason []byte, now time.Time) error {
 	if err := f.checkActive(now); err != nil {
 		return err

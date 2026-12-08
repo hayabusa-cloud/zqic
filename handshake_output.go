@@ -117,7 +117,7 @@ func (o *handshakeOutput) levels() uint8 {
 func (f *HandshakeFlight) planClose(room int) handshakeOutput {
 	o := handshakeOutput{peer: f.peerCID}
 	c := f.closing
-	body := connectionCloseHeaderSize(uint64(c.cause.Code), c.trigger, 0)
+	body := closeFrameHeaderSize(uint64(c.cause.Code), VarintLen(c.trigger), 0)
 	// Give the strongest available level first claim on the budget.
 	for _, space := range [...]PacketNumberSpace{PNSpaceHandshake, PNSpaceInitial} {
 		if c.due&(1<<space) == 0 {

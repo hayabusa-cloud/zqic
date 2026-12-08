@@ -472,7 +472,7 @@ func (s *Scheduler) buildConnectionClose(pb *PacketBuilder) int {
 		return 0
 	}
 	reason := s.close.reason
-	if d := pb.draft; d != nil && !connectionCloseFits(s.close.errorCode, len(reason), MaxDatagramSize-applicationOverhead(d.peer)) {
+	if d := pb.draft; d != nil && !s.close.reasonFits(len(reason), MaxDatagramSize-applicationOverhead(d.peer)) {
 		reason = nil
 	}
 	if !pb.writeClose(s.close, reason) {

@@ -243,6 +243,45 @@ func TestUnconfirmedCloseProjection(t *testing.T) {
 	}
 }
 
+func TestApplicationCloseReasonCapacity(t *testing.T) {
+	const peerCID = "sv"
+	const pnOffset = 1 + len(peerCID)
+	// The packet needs four bytes for its number and 16 for its tag.
+	// The close frame needs one for its type and two each for code 64 and the reason length.
+	const limit = zqic.MaxDatagramSize - pnOffset - 4 - 16 - (1 + 2 + 2)
+	now := time.Unix(100, 0)
+	for _, n := range []int{limit - 1, limit, limit + 1} {
+		reason := bytes.Repeat([]byte{'r'}, n)
+		want := reason
+		if n > limit {
+			want = nil
+		}
+		calls := 0
+		handler := &closeObserver{notify: func(state zqic.ConnState, code uint64, got []byte) {
+			calls++
+			if state != zqic.ConnDraining || code != 64 || !bytes.Equal(got, want) {
+				t.Errorf("closing with %d bytes: peer state %v, code %d, reason length %d, want %d", n, state, code, len(got), len(want))
+			}
+		}}
+		sender := routedFlight(t, zqic.ClientRole, "cl", peerCID, 0, nil)
+		peer := routedFlight(t, zqic.ServerRole, peerCID, "cl", 0, handler)
+		if err := sender.Close(64, reason, now); err != nil {
+			t.Fatal(err)
+		}
+		var wire, scratch [zqic.MaxDatagramSize]byte
+		if n == limit {
+			if _, _, err := sender.Prepare(wire[:len(wire)-1], now); err != iox.ErrWouldBlock {
+				t.Fatalf("one-byte-short draft returned %v", err)
+			}
+		}
+		draft, packet := appPrepare(t, sender, wire[:], now)
+		appSent(t, appPublish(t, draft, now), len(packet))
+		if err := peer.OpenPacket(scratch[:], packet, pnOffset, now); err != nil || calls != 1 {
+			t.Fatalf("closing with %d bytes: %d peer callbacks, error %v", n, calls, err)
+		}
+	}
+}
+
 func TestEndpointCloseAfterPublication(t *testing.T) {
 	c, s := handshakePeers(t, 64)
 	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil)

@@ -128,7 +128,7 @@ func (pb *PacketBuilder) WriteConnectionClose(errCode uint64, reasonPhrase []byt
 }
 
 func (pb *PacketBuilder) writeTransportClose(errCode, trigger uint64, reasonPhrase []byte) bool {
-	header := connectionCloseHeaderSize(errCode, trigger, len(reasonPhrase))
+	header := closeFrameHeaderSize(errCode, VarintLen(trigger), len(reasonPhrase))
 	if header == 0 || len(reasonPhrase) > pb.Remaining()-header {
 		return false
 	}
@@ -142,17 +142,22 @@ func (pb *PacketBuilder) writeTransportClose(errCode, trigger uint64, reasonPhra
 	return true
 }
 
-func connectionCloseFits(code uint64, reasonLen, room int) bool {
-	header := connectionCloseHeaderSize(code, 0, reasonLen)
+func (c *schedClose) reasonFits(reasonLen, room int) bool {
+	triggerLen := 0
+	if !c.application {
+		triggerLen = VarintLen(c.trigger)
+	}
+	header := closeFrameHeaderSize(c.errorCode, triggerLen, reasonLen)
 	return header != 0 && reasonLen <= room-header
 }
 
-func connectionCloseHeaderSize(code, trigger uint64, reasonLen int) int {
-	codeLen, frameLen, lengthLen := VarintLen(code), VarintLen(trigger), VarintLen(uint64(reasonLen))
-	if codeLen < 0 || frameLen < 0 || lengthLen < 0 {
+// An application close omits the triggering frame type and uses zero trigger bytes.
+func closeFrameHeaderSize(code uint64, triggerLen, reasonLen int) int {
+	codeLen, lengthLen := VarintLen(code), VarintLen(uint64(reasonLen))
+	if codeLen < 0 || triggerLen < 0 || lengthLen < 0 {
 		return 0
 	}
-	return 1 + codeLen + frameLen + lengthLen
+	return 1 + codeLen + triggerLen + lengthLen
 }
 
 // The stream ID, application error and final size have already been validated.
@@ -437,7 +442,7 @@ func (pb *PacketBuilder) writeClose(c *schedClose, reason []byte) bool {
 	if !c.application {
 		return pb.writeTransportClose(c.errorCode, c.trigger, reason)
 	}
-	if !connectionCloseFits(c.errorCode, len(reason), pb.Remaining()+1) {
+	if !c.reasonFits(len(reason), pb.Remaining()) {
 		return false
 	}
 	pb.buf[pb.off] = byte(FrameApplicationClose)

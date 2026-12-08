@@ -62,7 +62,7 @@ func (o *RetryOpening) WriteRefusal(dst []byte, now time.Time) ([]byte, error) {
 		o.RetryAt = now.Add(time.Duration(first.until - l.tick))
 		return nil, iox.ErrWouldBlock
 	}
-	size := openingOverhead(PNSpaceInitial, r.client, r.retry, 0) + connectionCloseHeaderSize(uint64(r.code), r.trigger, 0)
+	size := openingOverhead(PNSpaceInitial, r.client, r.retry, 0) + closeFrameHeaderSize(uint64(r.code), VarintLen(r.trigger), 0)
 	if len(dst) < size {
 		return nil, io.ErrShortBuffer
 	}

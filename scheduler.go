@@ -296,11 +296,10 @@ func (s *Scheduler) enqueueClose(errorCode uint64, reason []byte, application bo
 	if errorCode > MaxVarint || s.conn != nil && s.conn.closing() {
 		return
 	}
-	wireReason := reason
-	if s.conn != nil && !connectionCloseFits(errorCode, len(reason), MaxDatagramSize) {
-		wireReason = nil
+	closeFrame := &schedClose{application: application, errorCode: errorCode}
+	if s.conn == nil || closeFrame.reasonFits(len(reason), MaxDatagramSize) {
+		closeFrame.reason = slices.Clone(reason)
 	}
-	closeFrame := &schedClose{application: application, errorCode: errorCode, reason: slices.Clone(wireReason)}
 	s.discardOutput()
 	s.close = closeFrame
 	if c := s.conn; c != nil {
