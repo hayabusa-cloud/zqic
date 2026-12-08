@@ -49,6 +49,11 @@ func newServicePair(t *testing.T, network string, read func(zqic.StreamReader)) 
 
 func newServicePairWithParams(t *testing.T, network string, params zqic.TransportParams, read func(zqic.StreamReader)) *servicePair {
 	t.Helper()
+	return newServicePairWithWindow(t, network, params, read, 4)
+}
+
+func newServicePairWithWindow(t *testing.T, network string, params zqic.TransportParams, read func(zqic.StreamReader), window int) *servicePair {
+	t.Helper()
 	p := new(servicePair)
 	for i := range p.ends {
 		var err error
@@ -91,7 +96,7 @@ func newServicePairWithParams(t *testing.T, network string, params zqic.Transpor
 		local.InitialSourceCID, peer.InitialSourceCID = []byte(ids[i]), []byte(ids[1-i])
 		cfg := appConfig(t, role, local, peer, &p.events[i])
 		cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
-		cfg.StreamSendBufferSize = 4
+		cfg.StreamSendBufferSize = window
 		if i == 1 {
 			cfg.OnReadable = read
 		}
@@ -205,6 +210,59 @@ func TestServiceGuardedAppend(t *testing.T) {
 				t.Fatalf("received %q, completions %d", got, completed)
 			}
 		})
+	}
+}
+
+func TestServiceBlockedAppendAllocations(t *testing.T) {
+	const window = 512
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithWindow(t, "udp4", params, nil, window)
+	p.awaitIdle(t)
+	s, w := p.ends[0], p.writer(t)
+	grant := true
+	var checks, completions, accepted int
+	var cause error
+	err := s.Append(w, make([]byte, window+1), func(zqic.StreamWriter) bool {
+		checks++
+		return grant
+	}, func(n int, err error) {
+		completions++
+		accepted, cause = n, err
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return checks != 0 })
+	if err := w.Writable(); err != iox.ErrWouldBlock {
+		t.Fatal("expected a full writer", err)
+	}
+	// Recheck the grant on the owner while the same suffix is still parked.
+	until := time.Now().Add(4 * time.Second)
+	allocs := testing.AllocsPerRun(100, func() {
+		before := checks
+		if err := s.Wake(); err != nil {
+			t.Fatal(err)
+		}
+		for checks == before {
+			if time.Now().After(until) {
+				t.Fatal("timed out waiting for the grant check")
+			}
+			if err := p.runtime.Poll(); err != nil && err != iox.ErrWouldBlock {
+				t.Fatal(err)
+			}
+		}
+	})
+	grant = false
+	if err := s.Wake(); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return completions != 0 })
+	if accepted != window || cause != zqic.ErrAppendDenied || completions != 1 {
+		t.Fatal("withdrawal after retries", accepted, cause, completions)
+	}
+	if allocs != 0 {
+		t.Fatalf("blocked owner wake and retry: %g allocations", allocs)
 	}
 }
 

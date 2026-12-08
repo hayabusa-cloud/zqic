@@ -55,7 +55,7 @@ func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWrite
 }
 
 type appendBytes struct {
-	kont.Phantom[int]
+	kont.Phantom[struct{}]
 	data []byte
 }
 
@@ -72,7 +72,7 @@ type serviceAppend struct {
 	writer  StreamWriter
 	ref     ConnRef
 	grant   cove.Req[StreamWriter]
-	pending *kont.Suspension[int]
+	pending *kont.Suspension[struct{}]
 	offset  appendOffset
 	done    func(int, error)
 }
@@ -82,7 +82,7 @@ func (a *serviceAppend) Dispatch(op kont.Operation) (kont.Resumed, error) {
 	// This owner turn already services output after dispatching appends.
 	n, err := a.writer.state.write(data[a.offset.Observe():])
 	a.offset = a.offset.Step(n)
-	return a.offset.Observe(), err
+	return struct{}{}, err
 }
 
 func (s *Service) appendCause(a *serviceAppend) error {
@@ -111,12 +111,9 @@ func (s *Service) advanceAppend(a *serviceAppend) (accepted int, err error, park
 	if !allowed {
 		return a.offset.Observe(), ErrAppendDenied, false
 	}
-	n, next, err := takt.AdvanceSuspension(a, view)
+	_, next, err := takt.AdvanceSuspension(a, view)
 	a.pending = next.Suspension
-	if err != nil {
-		return a.offset.Observe(), err, iox.IsWouldBlock(err)
-	}
-	return n, nil, false
+	return a.offset.Observe(), err, iox.IsWouldBlock(err)
 }
 
 func (s *Service) advanceAppends() {
