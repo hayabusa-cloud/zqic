@@ -18,7 +18,7 @@ func TestTrackerSeveralProbesAcrossWrap(t *testing.T) {
 	}
 	ack := func(low, high int64) {
 		af := AckFrame{LargestAcked: high, Ranges: []ResolvedRange{{Smallest: low, Largest: high}}}
-		tr.settleACK(&af, 0, time.Unix(6, 0), cc, nil)
+		tr.settleACK(&af, 0, time.Unix(6, 0), cc, nil, nil)
 	}
 	if tr.Track(packet(-1)) {
 		t.Fatal("stored a negative packet number")

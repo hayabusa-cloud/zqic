@@ -209,7 +209,7 @@ func (c *Conn) retirePathFlight(p *Path, now time.Time) {
 		for _, sp := range t.Pending() {
 			lost = append(lost, sp.PacketNumber)
 		}
-		t.settleLost(lost, first, now, cc, old)
+		t.settleLost(lost, first, now, cc, old, nil)
 		if len(lost) != 0 {
 			c.lostInformation(p.PathID, lost)
 		}
@@ -320,6 +320,7 @@ func (c *Conn) validatePathResponse(data []byte) {
 					c.freezePathDeadlines(p.sent)
 				}
 				p.smoothedRTT, p.minRTT = 0, 0
+				p.olia = oliaHistory{}
 				if cc, ok := p.cc.(*NewReno); ok && cc != c.Congestion {
 					cc.Reset()
 				}

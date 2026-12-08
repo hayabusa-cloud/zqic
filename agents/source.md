@@ -17,7 +17,7 @@ The [module manifest](../go.mod) declares the root import `code.hybscloud.com/zq
 | Open a stream, append reliable bytes, finish, reset or retire it | [Stream writer](../stream_writer.go), [connection stream operations](../connection_stream.go), [stream state and collection](../stream.go) |
 | Accept incoming offsets, consume data or stop reading | [Connection receive handling](../connection_stream_receive.go), [stream reader](../stream_reader.go), [read cancellation](../stream_stop.go), [receive ring](../ringbuf.go), [CRYPTO reassembly](../crypto.go) |
 | Queue frames, choose what fits or encode a packet | [Scheduling queues](../scheduler.go), [packet scheduling](../scheduler_packet.go), [packet builder](../builder.go) |
-| Collect validated paths and select one for plaintext output | [Path manager](../path.go), [minimum RTT and round robin](../path_scheduler.go), [numbered output](../connection_output.go) |
+| Collect validated paths and select one for plaintext output | [Path manager](../path.go), [minimum RTT and round robin](../path_scheduler.go), [OLIA path adjustment](../olia.go), [numbered output](../connection_output.go) |
 | Process feedback or retry reliable data | [Connection ACK and loss handling](../connection_recovery.go), [reliable ranges](../stream_recovery.go), [loss detector](../loss.go), [sent packets](../tracker.go) |
 | Service a path deadline, validate a path or rotate a CID | [Connection paths](../connection_path.go), [migration](../migration.go), [connection ID handling](../connection_cid.go) |
 | Process HTTP/3 control, requests or pushes | [Connection and control](../h3conn.go), [requests and response headers](../h3request.go), [push lifetime](../h3push.go), [frame codecs](../h3frame.go) |

@@ -79,7 +79,7 @@ type ackObservation struct {
 
 // Each carrier discharges its own flight charge. The largest packet's send
 // time and the eliciting packet can come from different sends on this path.
-func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time) ackObservation {
+func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time, path *Path) ackObservation {
 	var ack ackObservation
 	keep := 0
 	for _, stamp := range t.ackTimes {
@@ -104,6 +104,9 @@ func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time
 			delete(oldPath, sp.PacketNumber)
 			continue
 		}
+		if path != nil {
+			path.olia.acknowledge(sp.Size)
+		}
 		if t.bbr != nil {
 			// Pending visits live packets in send order.
 			delivered += sp.Size
@@ -124,7 +127,7 @@ func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time
 	return ack
 }
 
-func (t *SentPacketTracker) settleLost(packets []int64, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time) {
+func (t *SentPacketTracker) settleLost(packets []int64, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time, path *Path) {
 	batch, grouped := cc.(interface {
 		OnPacketsLost(int, time.Time, time.Time)
 	})
@@ -138,6 +141,9 @@ func (t *SentPacketTracker) settleLost(packets []int64, firstPN int64, now time.
 		if pn < firstPN {
 			delete(oldPath, pn)
 			continue
+		}
+		if path != nil {
+			path.olia.lose(sp.TimeSent, now)
 		}
 		if !grouped {
 			cc.OnPacketLost(sp.Size, now)

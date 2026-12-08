@@ -164,6 +164,10 @@ Allocate a slice with capacity `c.PathMgr.Len()` and reuse it with `paths = c.Pa
 
 On the connection owner, `window, rtt := c.PathMgr.CongestionStats()` reads the total congestion window in bytes and the lowest measured smoothed RTT across those same eligible paths. Standby paths drop out of both figures. An RTT of zero means none of the eligible paths has a positive sample. Use the selected path's own window when deciding what it can send. [Path manager](path.go)
 
+`alpha, ok := c.PathMgr.OLIAAdjustment(pathID)` reads the signed OLIA coefficient for one eligible path. A single path or equal positive windows give zero. With unequal windows, every eligible path also needs a positive smoothed RTT. An absent path or a missing required measurement gives `ok == false`. Each controller sets its own window. [Path adjustment](olia.go)
+
+Each path counts bytes when an ACK settles an outstanding packet. A new loss recovery period starts the next interval. OLIA scores each path by squaring the larger of its current and previous interval counts and dividing by smoothed RTT. For two paths with equal RTT, if the narrower window delivers more bytes by this measure, its coefficient is +½ and the wider window's is −½. [OLIA path sets and coefficient](https://datatracker.ietf.org/doc/html/draft-khalili-mptcp-congestion-control-05#section-2)
+
 If a full congestion window holds up a queued data packet, omit that path from the caller's slice for this turn and try the next candidate. Try each path at most once per turn. Refresh the slice on the next send opportunity so that a path can carry data again as soon as its window opens. ACK-only packets can still use a path with a full window.
 
 ### Peer ACK ranges

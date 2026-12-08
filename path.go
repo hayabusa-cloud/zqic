@@ -67,6 +67,7 @@ type Path struct {
 	// Round-trip statistics
 	smoothedRTT time.Duration
 	minRTT      time.Duration
+	olia        oliaHistory
 }
 
 // NewPath creates a new path in the Unknown state with independent
@@ -272,7 +273,7 @@ func (p *Path) onACK(af *AckFrame, now time.Time, delay time.Duration) {
 	if p.sent == nil {
 		return
 	}
-	ack := p.sent.settleACK(af, 0, now, p.cc, nil)
+	ack := p.sent.settleACK(af, 0, now, p.cc, nil, p)
 	if ack.largest && ack.eliciting {
 		p.loss.UpdateRTT(delay, now.Sub(ack.at))
 		p.smoothedRTT, p.minRTT = p.loss.SmoothedRTT(), p.loss.MinRTT()
@@ -288,7 +289,7 @@ func (p *Path) detectLoss(now time.Time) {
 	lost, deadline, armed := p.loss.detectLoss(p.sent.Pending(), p.pn.LargestAcked, now, nil)
 	p.lossAt, p.lossArmed = deadline, armed
 	if len(lost) != 0 {
-		p.sent.settleLost(lost, 0, now, p.cc, nil)
+		p.sent.settleLost(lost, 0, now, p.cc, nil, p)
 		if c := p.attachedConn(); c != nil {
 			c.lostInformation(p.PathID, lost)
 		}

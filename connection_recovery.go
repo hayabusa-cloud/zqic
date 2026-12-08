@@ -17,9 +17,9 @@ func (c *Conn) onACK(af *AckFrame, now time.Time, p *Path) bool {
 		return false
 	}
 	writers := c.Scheduler.recovery.acknowledge(0, af, c)
-	ack := c.Tracker.settleACK(af, c.pathFirstPN, now, c.Congestion, c.oldPathLoss)
+	ack := c.Tracker.settleACK(af, c.pathFirstPN, now, c.Congestion, c.oldPathLoss, p)
 	if p != nil && p.sent != nil {
-		extra := p.sent.settleACK(af, c.pathFirstPN, now, p.cc, c.oldPathLoss)
+		extra := p.sent.settleACK(af, c.pathFirstPN, now, p.cc, c.oldPathLoss, p)
 		if extra.largest {
 			ack.at, ack.largest = extra.at, true
 		}
@@ -67,15 +67,16 @@ func decodeACKDelay(encoded int64, exponent uint8, limit time.Duration) time.Dur
 }
 
 func (c *Conn) detectLoss(now time.Time) {
+	p := c.initialPath()
 	lostPNs, deadline, armed := c.Loss.detectLoss(c.Tracker.Pending(), c.largestAckedPN, now, c.oldPathLoss)
 	c.nextLoss, c.lossArmed = deadline, armed
 	if len(lostPNs) > 0 {
-		c.Tracker.settleLost(lostPNs, c.pathFirstPN, now, c.Congestion, c.oldPathLoss)
+		c.Tracker.settleLost(lostPNs, c.pathFirstPN, now, c.Congestion, c.oldPathLoss, p)
 		c.lostInformation(0, lostPNs)
 	}
-	if p := c.initialPath(); p != nil && p.sent != nil && p.sent.Len() > 0 {
+	if p != nil && p.sent != nil && p.sent.Len() > 0 {
 		lost, deadline, armed := c.Loss.detectLoss(p.sent.Pending(), c.largestAckedPN, now, c.oldPathLoss)
-		p.sent.settleLost(lost, c.pathFirstPN, now, p.cc, c.oldPathLoss)
+		p.sent.settleLost(lost, c.pathFirstPN, now, p.cc, c.oldPathLoss, p)
 		if armed && (!c.lossArmed || deadline.Before(c.nextLoss)) {
 			c.nextLoss, c.lossArmed = deadline, true
 		}
