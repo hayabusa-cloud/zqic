@@ -78,7 +78,7 @@ Pass the remaining plaintext of one packet to `ParseFrame` and advance by the re
 
 On Linux the root `Service` uses urex's addressed `Datagrams` host. It seals directly into a writable host draft and opens received ciphertext into service-owned scratch. Once the target releases, an exact full send commits the packet. A zero-byte `EAGAIN` or `EINTR` permits an eligible retry of the sealed bytes. An ambiguous or short send fails the flight. The original target owns its buffer through cancellation and route retirement. [Running on urex](transport.md#running-on-urex)
 
-The current package accepts externally supplied keys. `HandshakeFlight` produces protected Initial and Handshake output. Once TLS authenticates the peer, `ApplicationFlight` drives protected 1-RTT traffic on the validated path. Both use `PreparedDatagram` and `DatagramAttempt`. The production TLS endpoint and native adapter are planned. [Established connections](transport.md#established-connections)
+`HandshakeFlight` takes its keys and CRYPTO data from the opening owner. After TLS authenticates the peer, `ApplicationFlight` drives protected 1-RTT traffic on the validated path. To hand that flight to the Linux service, retire the opening spaces, settle the last host send and stop reading on the old owner. Bind an owned descriptor for the same UDP socket to the service and call `Service.Adopt` with the unregistered flight. Its existing stream writers keep their offsets, and the service can receive packets already queued on the socket. The production TLS provider is still open. [Established connections](transport.md#established-connections) · [Running on urex](transport.md#running-on-urex)
 
 ## Sending handshake packets
 
