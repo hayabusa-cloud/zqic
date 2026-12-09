@@ -200,8 +200,9 @@ func (s *Service) Dial(path DatagramPath, p *PreparedOpening) (ConnRef, error) {
 }
 
 // Accept arms a prepared server for one incoming connection on this bound
-// socket. Each outstanding accept reserves one capacity slot. The first
-// successfully opened client Initial binds it to the observed path.
+// socket. Each outstanding accept reserves one capacity slot. An opened
+// client Initial binds the earliest accept whose UDP limit covers the datagram.
+// The opening timeout starts when that accept binds to its peer.
 // Cancel a waiting accept with ConnRef.Abort or arm another with Accept.
 func (s *Service) Accept(p *PreparedOpening) (ConnRef, error) {
 	if err := s.Err(); err != nil {
@@ -239,8 +240,9 @@ func (s *Service) admitOpening(role Role, path DatagramPath, p *PreparedOpening)
 			s.endpoint.initials = make(map[initialRoute]*tlsOpening)
 		}
 		s.endpoint.waiting = append(s.endpoint.waiting, o)
+	} else {
+		ref.wake()
 	}
-	ref.wake()
 	return ref, nil
 }
 
@@ -352,7 +354,12 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 		s.send(now)
 	}
 	if err := s.Err(); err != nil {
-		for i := range s.endpoint.registered {
+		// Shutdown owes every waiting accept a result in physical slot order.
+		for _, o := range s.endpoint.waiting {
+			s.endpoint.activate(o.ref.slot)
+		}
+		s.endpoint.waiting = nil
+		for i := range s.endpoint.activeSlots {
 			slot := &s.endpoint.slots[i]
 			if slot.flight == nil {
 				slot.opening.retire(err)
@@ -394,6 +401,9 @@ func (s *Service) sendError(ref ConnRef, err error) {
 
 func (s *Service) send(now time.Time) {
 	if s.packet == (urex.Packet{}) {
+		if len(s.endpoint.active) == 0 && s.version.size == 0 {
+			return
+		}
 		d, err := s.host.Borrow(MaxDatagramSize)
 		if iox.IsWouldBlock(err) {
 			s.park(urex.PacketWaitStorage)

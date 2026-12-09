@@ -7,14 +7,17 @@
 package zqic_test
 
 import (
+	"bytes"
 	"crypto/tls"
 	"crypto/x509"
 	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
+	"fmt"
 	"math/big"
 	"net"
 	"os"
+	"slices"
 	"testing"
 	"time"
 
@@ -428,6 +431,169 @@ func TestServiceOpeningAdmission(t *testing.T) {
 	p.pollUntil(t, func() bool { return expired == r })
 	if err := r.Abort(urex.ErrClosed); err != zqic.ErrInvalidTransition {
 		t.Fatal("expired route", err)
+	}
+}
+
+func TestServiceOpeningArmedAccepts(t *testing.T) {
+	const capacity = 65
+	var expired, closed []zqic.ConnRef
+	var cancelOnShutdown zqic.ConnRef
+	p := boundServicePairWithConfig(t, "udp4", zqic.ServiceConfig{
+		EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 8},
+		MaxPacket:      1500, Receives: 1,
+		OnError: func(ref zqic.ConnRef, err error) {
+			switch err {
+			case zqic.ErrIdleTimeout:
+				expired = append(expired, ref)
+			case urex.ErrClosed:
+				closed = append(closed, ref)
+				if len(closed) == 1 && cancelOnShutdown != (zqic.ConnRef{}) {
+					if err := cancelOnShutdown.Abort(urex.ErrClosed); err != nil {
+						t.Error(err)
+					}
+				}
+			default:
+				t.Errorf("opening returned %v", err)
+			}
+		},
+	})
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return iox.IsWouldBlock(p.runtime.Poll()) })
+
+	server := p.ends[1]
+	creds := openingCredentials(t)
+	arm := func(limit uint64) zqic.ConnRef {
+		t.Helper()
+		params := appParams()
+		params.MaxUDPPayloadSize = limit
+		o, err := zqic.PrepareOpening(zqic.OpeningConfig{
+			Role: zqic.ServerRole, TLS: creds, Params: &params, Timeout: 150 * time.Millisecond,
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		r, err := server.Accept(o)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	var refs [capacity]zqic.ConnRef
+	for i := range refs[:capacity-1] {
+		refs[i] = arm(1200)
+	}
+	refs[capacity-1] = arm(1500)
+	if err := p.runtime.Poll(); !iox.IsWouldBlock(err) {
+		t.Errorf("arming accepts on an idle socket made Poll return %v", err)
+	}
+	if err := refs[1].Abort(urex.ErrClosed); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Poll(); !iox.IsWouldBlock(err) {
+		t.Errorf("cancelling an unbound accept made Poll return %v", err)
+	}
+	replacement := arm(1500)
+	if err := refs[1].Abort(urex.ErrClosed); err != zqic.ErrInvalidTransition {
+		t.Fatalf("cancelled reference affected its replacement: %v", err)
+	}
+
+	peer := openingPeer(t)
+	// A listening socket can answer version negotiation before any accept binds.
+	dest, src := []byte("original"), []byte("client")
+	var offer [zqic.MaxDatagramSize]byte
+	copy(offer[:], versionHeader(0xc0, zqic.Version2, dest, src))
+	if _, err := peer.WriteToUDPAddrPort(offer[:], server.LocalAddr()); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool {
+		var reply [128]byte
+		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, from, err := peer.ReadFromUDPAddrPort(reply[:])
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false
+		}
+		want := versionHeader(0xc0, 0, src, dest)
+		if err != nil || from != server.LocalAddr() || n != len(want)+8 ||
+			!bytes.Equal(reply[1:len(want)], want[1:]) || binary.BigEndian.Uint32(reply[len(want):]) != zqic.Version1 {
+			t.Fatalf("version reply from %v: %x, %v", from, reply[:n], err)
+		}
+		return true
+	})
+	probe := func(id string, size int, want zqic.ConnRef) {
+		t.Helper()
+		original := retryCID(id)
+		wire := serverTestInitial(t, original, retryCID("client"), nil, []byte{byte(zqic.FramePing)}, 0, size)
+		if _, err := peer.WriteToUDPAddrPort(wire, server.LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+		_, readKey, err := zqic.InitialPacketKeys(original.Bytes())
+		if err != nil {
+			t.Fatal(err)
+		}
+		readOpeningInitial(t, p, peer, readKey)
+		p.pollUntil(t, func() bool { return len(expired) != 0 })
+		if len(expired) != 1 || expired[0] != want {
+			t.Fatalf("%d-byte Initial expired %v, want %v", size, expired, want)
+		}
+		expired = expired[:0]
+	}
+	// The older large accept is beyond the first bitmap word. Its successor
+	// reused a lower slot. Either can take a big Initial ahead of a small accept.
+	probe("original1", 1500, refs[capacity-1])
+	probe("original2", 1500, replacement)
+	probe("original3", 1200, refs[0])
+	// The newest accept now occupies the first physical slot. Cancel two
+	// others before and during the first shutdown callback.
+	first := arm(1200)
+	cancelOnShutdown = refs[capacity-3]
+	server.Close()
+	if err := refs[capacity-2].Abort(urex.ErrClosed); err != nil {
+		t.Fatal(err)
+	}
+	want := append([]zqic.ConnRef{first}, refs[2:capacity-3]...)
+	p.pollUntil(t, func() bool { return len(closed) >= len(want) })
+	if !slices.Equal(closed, want) {
+		t.Fatalf("shutdown reported %v, want %v", closed, want)
+	}
+}
+
+func BenchmarkServiceArmedAccepts(b *testing.B) {
+	const capacity = 1024
+	creds := openingCredentials(b)
+	for _, pending := range []int{0, 64, capacity} {
+		b.Run(fmt.Sprintf("pending=%d", pending), func(b *testing.B) {
+			p := boundServicePairWithConfig(b, "udp4", zqic.ServiceConfig{
+				EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 8},
+				MaxPacket:      1200, Receives: 1,
+			})
+			server := p.ends[1]
+			for range pending {
+				o, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ServerRole, TLS: creds})
+				if err != nil {
+					b.Fatal(err)
+				}
+				if _, err := server.Accept(o); err != nil {
+					b.Fatal(err)
+				}
+			}
+			if err := p.runtime.Start(b.Context()); err != nil {
+				b.Fatal(err)
+			}
+			p.pollUntil(b, func() bool { return iox.IsWouldBlock(p.runtime.Poll()) })
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := server.Wake(); err != nil {
+					b.Fatal(err)
+				}
+				if err := p.runtime.Poll(); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
 	}
 }
 

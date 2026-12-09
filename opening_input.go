@@ -187,6 +187,7 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 		accept.original = dest
 		accept.peer, _ = NewConnID(h.SCID)
 		e.slots[accept.ref.slot].path = path
+		e.activate(accept.ref.slot)
 		e.initials[key] = accept
 		e.waiting = slices.Delete(e.waiting, i, i+1)
 		err = accept.start(client, server, now)

@@ -16,12 +16,12 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
-func openingCredentials(t *testing.T) *tls.Config {
+func openingCredentials(t testing.TB) *tls.Config {
 	t.Helper()
 	return openingCredentialsFrom(t, nil)
 }
 
-func openingCredentialsFrom(t *testing.T, issuer *tls.Certificate) *tls.Config {
+func openingCredentialsFrom(t testing.TB, issuer *tls.Certificate) *tls.Config {
 	t.Helper()
 	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"peer.test"},
 		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
@@ -35,7 +35,7 @@ func openingCredentialsFrom(t *testing.T, issuer *tls.Certificate) *tls.Config {
 		ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "peer.test", NextProtos: []string{"zqic-test"}}
 }
 
-func openingCertificate(t *testing.T, template *x509.Certificate, issuer *tls.Certificate) tls.Certificate {
+func openingCertificate(t testing.TB, template *x509.Certificate, issuer *tls.Certificate) tls.Certificate {
 	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {

@@ -44,7 +44,7 @@ type EndpointConfig struct {
 // Construct it with NewEndpoint and do not copy it.
 type Endpoint struct {
 	slots      []endpointSlot
-	occupied   []uint64 // one bit per live slot, ending at the highest occupied word
+	active     []uint64 // slots to service, ending at the highest active word
 	routes     map[ConnID]endpointRoute
 	resetPeers map[netip.AddrPort][]*resetPath
 	cidLength  int
@@ -96,7 +96,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	}
 	return &Endpoint{
 		slots:     make([]endpointSlot, cfg.Capacity),
-		occupied:  make([]uint64, 0, 1+(cfg.Capacity-1)/64),
+		active:    make([]uint64, 0, 1+(cfg.Capacity-1)/64),
 		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
 		cidLength: cfg.LocalCIDLength,
 	}, nil
@@ -151,17 +151,24 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 		s := &e.slots[i]
 		if s.flight == nil && s.opening == nil && s.gen < math.MaxUint64 {
 			*s = endpointSlot{path: path, gen: s.gen + 1}
-			word := i / 64
-			if word >= len(e.occupied) {
-				e.occupied = e.occupied[:word+1]
+			if path.Local.IsValid() {
+				e.activate(i)
 			}
-			e.occupied[word] |= uint64(1) << (i % 64)
 			ref := ConnRef{e, i, s.gen}
 			e.routes[cid] = endpointRoute{slot: i}
 			return ref, nil
 		}
 	}
 	return ConnRef{}, iox.ErrWouldBlock
+}
+
+// A server accept needs service once an Initial binds it, or shutdown retires it.
+func (e *Endpoint) activate(i int) {
+	word := i / 64
+	if word >= len(e.active) {
+		e.active = e.active[:word+1]
+	}
+	e.active[word] |= uint64(1) << (i % 64)
 }
 
 // Flight returns the original flight while the connection is registered.
@@ -213,11 +220,14 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 func (e *Endpoint) remove(i int) {
 	s := &e.slots[i]
 	ref := ConnRef{e, i, s.gen}
+	bound := s.path.Local.IsValid()
+	// The shutdown turn detaches the wait queue before invoking callbacks.
+	waiting := !bound && len(e.waiting) != 0
 	if o := s.opening; o != nil {
-		if o.cfg.Role == ServerRole && !s.path.Local.IsValid() {
+		if waiting {
 			i := slices.Index(e.waiting, o)
 			e.waiting = slices.Delete(e.waiting, i, i+1)
-		} else if o.cfg.Role == ServerRole {
+		} else if bound && o.cfg.Role == ServerRole {
 			delete(e.initials, initialRoute{s.path, o.original})
 		}
 		if s.flight == nil {
@@ -242,19 +252,22 @@ func (e *Endpoint) remove(i int) {
 		f.conn.route = ConnRef{}
 	}
 	*s = endpointSlot{gen: s.gen}
-	e.occupied[i/64] &^= uint64(1) << (i % 64)
-	for n := len(e.occupied); n > 0 && e.occupied[n-1] == 0; n-- {
-		e.occupied = e.occupied[:n-1]
+	if waiting {
+		return
+	}
+	e.active[i/64] &^= uint64(1) << (i % 64)
+	for n := len(e.active); n > 0 && e.active[n-1] == 0; n-- {
+		e.active = e.active[:n-1]
 	}
 	ref.wake()
 }
 
-// nextOccupied returns the first occupied slot in [start, end), or end.
+// nextActive returns the first slot needing service in [start, end), or end.
 // A service callback can change any slot, so look again after each visit.
-func (e *Endpoint) nextOccupied(start, end int) int {
-	for start < end && start/64 < len(e.occupied) {
+func (e *Endpoint) nextActive(start, end int) int {
+	for start < end && start/64 < len(e.active) {
 		base := start - start%64
-		word := e.occupied[start/64] & (^uint64(0) << (start % 64))
+		word := e.active[start/64] & (^uint64(0) << (start % 64))
 		if word != 0 {
 			return min(end, base+bits.TrailingZeros64(word))
 		}
@@ -263,8 +276,8 @@ func (e *Endpoint) nextOccupied(start, end int) int {
 	return end
 }
 
-func (e *Endpoint) registered(yield func(int) bool) {
-	for i := e.nextOccupied(0, len(e.slots)); i < len(e.slots); i = e.nextOccupied(i+1, len(e.slots)) {
+func (e *Endpoint) activeSlots(yield func(int) bool) {
+	for i := e.nextActive(0, len(e.slots)); i < len(e.slots); i = e.nextActive(i+1, len(e.slots)) {
 		if !yield(i) {
 			return
 		}
@@ -433,10 +446,10 @@ func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) 
 		s := &e.slots[i]
 		f := s.flight
 		next := i + 1
-		if f == nil && s.opening == nil {
-			// Skip only the empty part of this turn, up to the wrap point.
+		if f == nil && !s.path.Local.IsValid() {
+			// Vacancies and unbound accepts consume positions up to the wrap point.
 			end := i + min(left, len(e.slots)-i)
-			next = e.nextOccupied(next, end)
+			next = e.nextActive(next, end)
 		}
 		left -= next - i
 		e.next = next
@@ -494,7 +507,7 @@ func (e *Endpoint) Service(now time.Time, writable bool) (time.Time, bool) {
 }
 
 func (e *Endpoint) advance(now time.Time) {
-	for i := range e.registered {
+	for i := range e.activeSlots {
 		s := &e.slots[i]
 		if o := s.opening; o != nil {
 			o.advance(now)
@@ -515,7 +528,7 @@ func (e *Endpoint) nextDeadline(now time.Time, writable bool) (time.Time, bool) 
 	// earlier flight. Choose the wake from the connections that remain.
 	var deadline time.Time
 	var armed bool
-	for i := range e.registered {
+	for i := range e.activeSlots {
 		s := &e.slots[i]
 		f := s.flight
 		if f == nil {

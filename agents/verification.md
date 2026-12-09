@@ -16,6 +16,12 @@ For a TLS or service-admission change, run the opening tests on Linux. They exer
 GOWORK=off go test -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpening)' .
 ```
 
+To measure the cost of a urex owner turn on a listening socket, run the same wake and poll with zero, 64 and 1,024 pending accepts. Socket capacity is fixed. TLS preparation, registration and shutdown are outside the timed loop.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceArmedAccepts$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job uploads its statement coverage profile as `zqic-coverage-<arch>-<go-version>`. The test binaries embed the RFC 9001 client and server Initial packet vectors. [CI matrix](../.github/workflows/ci.yml)
 
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)

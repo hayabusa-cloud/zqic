@@ -29,7 +29,7 @@ if err != nil {
 return err
 ```
 
-On the server, pass a prepared opening to `Accept` for each client you are ready to take. The urex event loop drives the handshake on the bound socket.
+On the server, pass a prepared opening to `Accept` for each client you are ready to take. Arming or cancelling a waiting accept leaves an otherwise idle urex driver parked. When the service opens an Initial for a new connection, it binds the first pending accept whose UDP limit covers the datagram. That accept's opening timeout starts then.
 
 ```go
 server, err := zqic.PrepareOpening(zqic.OpeningConfig{
