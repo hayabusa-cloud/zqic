@@ -119,6 +119,94 @@ func matchesOpeningPath(bound, incoming DatagramPath) bool {
 	return bound.Local == incoming.Local && bound.Peer == incoming.Peer && (bound.Interface == 0 || bound.Interface == incoming.Interface)
 }
 
+// acceptQueue links endpoint slots in server registration order. Link zero
+// anchors both ends. Slot i always uses link i+1, even when the slice grows.
+type acceptQueue struct {
+	links     []acceptLink
+	candidate int    // first link after the prefix already scanned, or zero at the end
+	prefixMax uint64 // upper bound on the receive limits in that prefix
+	match     int    // earlier match within the prefix
+	before    uint64 // upper bound on limits before that match
+}
+
+type acceptLink struct {
+	prev, next int
+	limit      uint64 // the opening's fixed receive limit while armed
+}
+
+func (q *acceptQueue) push(slot int, limit uint64) {
+	i := slot + 1
+	if i >= len(q.links) {
+		q.links = slices.Grow(q.links, i+1-len(q.links))[:i+1]
+	}
+	last := q.links[0].prev
+	q.links[i] = acceptLink{prev: last, limit: limit}
+	q.links[last].next = i
+	q.links[0].prev = i
+	if q.candidate == 0 {
+		q.candidate = i
+	}
+}
+
+func (q *acceptQueue) remove(slot int) {
+	i := slot + 1
+	link := q.links[i]
+	q.links[link.prev].next = link.next
+	q.links[link.next].prev = link.prev
+	q.links[i] = acceptLink{}
+	if q.candidate == i {
+		q.candidate = link.next
+	}
+	if q.match == i {
+		q.match = 0
+	}
+}
+
+func (q *acceptQueue) firstLink() int {
+	if len(q.links) == 0 {
+		return 0
+	}
+	return q.links[0].next
+}
+
+func (q *acceptQueue) slots(yield func(int) bool) {
+	for i := q.firstLink(); i != 0; i = q.links[i].next {
+		if !yield(i - 1) {
+			return
+		}
+	}
+}
+
+// scan returns the first fit in [i, end) and the largest limit passed,
+// including the incoming bound.
+func (q *acceptQueue) scan(i, end int, size, bound uint64) (int, uint64) {
+	for i != end && size > q.links[i].limit {
+		bound = max(bound, q.links[i].limit)
+		i = q.links[i].next
+	}
+	return i, bound
+}
+
+// Larger datagrams can skip the scanned prefix. Within it, a saved match
+// stays first while every predecessor is too small. Withdrawing a predecessor
+// preserves both bounds, and new accepts always join at the tail.
+func (q *acceptQueue) firstFit(size int) int {
+	n := uint64(size)
+	if n <= q.prefixMax {
+		if q.match != 0 && q.before < n && n <= q.links[q.match].limit {
+			return q.match - 1
+		}
+		i, bound := q.scan(q.firstLink(), q.candidate, n, 0)
+		if i != q.candidate {
+			q.match, q.before = i, bound
+			return i - 1
+		}
+		q.prefixMax = bound
+	}
+	q.candidate, q.prefixMax = q.scan(q.candidate, 0, n, q.prefixMax)
+	return q.candidate - 1
+}
+
 // openingDatagram handles long headers on active openings and assigns the
 // first authenticated client Initial to an armed accept. Established short
 // headers continue through the endpoint's ordinary CID and path checks.
@@ -165,8 +253,8 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 	if len(wire) < MaxDatagramSize {
 		return false
 	}
-	i := slices.IndexFunc(e.waiting, func(o *tlsOpening) bool { return len(wire) <= int(o.localParams.MaxUDPPayloadSize) })
-	if i < 0 {
+	slot := e.waiting.firstFit(len(wire))
+	if slot < 0 {
 		return false
 	}
 	d := coalescedDatagram{remaining: wire, shortCIDLen: e.cidLength}
@@ -183,13 +271,13 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 		if err != nil {
 			continue
 		}
-		accept := e.waiting[i]
+		accept := e.slots[slot].opening
+		e.waiting.remove(slot)
 		accept.original = dest
 		accept.peer, _ = NewConnID(h.SCID)
-		e.slots[accept.ref.slot].path = path
-		e.activate(accept.ref.slot)
+		e.slots[slot].path = path
+		e.activate(slot)
 		e.initials[key] = accept
-		e.waiting = slices.Delete(e.waiting, i, i+1)
 		err = accept.start(client, server, now)
 		if err == nil || err == iox.ErrWouldBlock {
 			accept.creditDatagram(wire)

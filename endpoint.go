@@ -8,7 +8,6 @@ import (
 	"math"
 	"math/bits"
 	"net/netip"
-	"slices"
 	"time"
 
 	"code.hybscloud.com/iox"
@@ -53,7 +52,7 @@ type Endpoint struct {
 	next       int
 	wakeOwner  func() error
 	openError  func(ConnRef, error)
-	waiting    []*tlsOpening
+	waiting    acceptQueue
 	initials   map[initialRoute]*tlsOpening
 	stopErr    error // closes native admission before published sends settle
 }
@@ -228,14 +227,10 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 func (e *Endpoint) remove(i int) {
 	s := &e.slots[i]
 	ref := ConnRef{e, i, s.gen}
-	bound := s.path.Local.IsValid()
-	// The shutdown turn detaches the wait queue before invoking callbacks.
-	waiting := !bound && len(e.waiting) != 0
 	if o := s.opening; o != nil {
-		if waiting {
-			i := slices.Index(e.waiting, o)
-			e.waiting = slices.Delete(e.waiting, i, i+1)
-		} else if bound && o.cfg.Role == ServerRole {
+		if !s.path.Local.IsValid() {
+			e.waiting.remove(i)
+		} else if o.cfg.Role == ServerRole {
 			delete(e.initials, initialRoute{s.path, o.original})
 		}
 		if s.flight == nil {
@@ -264,10 +259,11 @@ func (e *Endpoint) remove(i int) {
 		e.freeSlots++
 		e.firstFree = min(e.firstFree, i)
 	}
-	if waiting {
+	word, bit := i/64, uint64(1)<<(i%64)
+	if word >= len(e.active) || e.active[word]&bit == 0 {
 		return
 	}
-	e.active[i/64] &^= uint64(1) << (i % 64)
+	e.active[word] &^= bit
 	for n := len(e.active); n > 0 && e.active[n-1] == 0; n-- {
 		e.active = e.active[:n-1]
 	}

@@ -8,6 +8,7 @@ import (
 	"fmt"
 	"math"
 	"net/netip"
+	"slices"
 	"testing"
 
 	"code.hybscloud.com/iox"
@@ -67,6 +68,90 @@ func TestEndpointSlotReuse(t *testing.T) {
 			t.Fatalf("release mask %05b: exhausted endpoint returned %v", released, err)
 		}
 	}
+}
+
+func TestAcceptQueueOrder(t *testing.T) {
+	// A high slot makes the link table grow while a lower slot is waiting.
+	initial := []int{1, 64, 3, 0}
+	for mask := 0; mask < 1<<len(initial); mask++ {
+		limits := [65]uint64{0: 1500, 1: 1200, 3: 1300, 64: 1400}
+		var q acceptQueue
+		for _, slot := range initial {
+			q.push(slot, limits[slot])
+		}
+		waiting := slices.Clone(initial)
+		check := func() {
+			t.Helper()
+			var got []int
+			for slot := range q.slots {
+				got = append(got, slot)
+				if len(got) > len(waiting) {
+					t.Fatalf("mask %04b: unexpected queue %v", mask, got)
+				}
+			}
+			if !slices.Equal(got, waiting) {
+				t.Fatalf("mask %04b: queue %v, want %v", mask, got, waiting)
+			}
+			for _, size := range []int{1601, 1500, 1200, 1401, 1300, 1201, 1400, 1501, 1600} {
+				want := -1
+				for _, slot := range waiting {
+					if uint64(size) <= limits[slot] {
+						want = slot
+						break
+					}
+				}
+				if got := q.firstFit(size); got != want {
+					t.Fatalf("mask %04b, size %d: got slot %d, want %d", mask, size, got, want)
+				}
+			}
+		}
+		check()
+		var withdrawn []int
+		for j, slot := range initial {
+			if mask&(1<<j) == 0 {
+				continue
+			}
+			q.firstFit(int(limits[slot]))
+			q.remove(slot)
+			i := slices.Index(waiting, slot)
+			waiting = slices.Delete(waiting, i, i+1)
+			withdrawn = append(withdrawn, slot)
+			check()
+		}
+		for _, slot := range slices.Backward(withdrawn) {
+			q.firstFit(1600) // a new arm can satisfy a previously exhausted search
+			limits[slot] = 1600
+			q.push(slot, limits[slot])
+			waiting = append(waiting, slot)
+			check()
+		}
+	}
+}
+
+func TestAcceptQueueMatchAfterReuse(t *testing.T) {
+	var q acceptQueue
+	for slot, limit := range []uint64{1200, 1350, 1450, 1500} {
+		q.push(slot, limit)
+	}
+	pick := func(size, want int) {
+		t.Helper()
+		if got := q.firstFit(size); got != want {
+			t.Fatalf("datagram of size %d got slot %d, want %d", size, got, want)
+		}
+	}
+	pick(1500, 3)
+	pick(1300, 1)
+	pick(1350, 1)
+	pick(1200, 0) // the earlier reservation still owns the lower boundary
+	pick(1400, 2)
+	pick(1450, 2)
+	q.remove(2)
+	q.push(2, 1600) // the same slot now follows slot 3 in receive order
+	pick(1400, 3)
+	pick(1600, 2)
+	pick(1350, 1)
+	q.remove(0)
+	pick(1200, 1)
 }
 
 func BenchmarkEndpointAdmission(b *testing.B) {

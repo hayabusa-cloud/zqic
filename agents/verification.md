@@ -22,6 +22,12 @@ To measure the cost of a urex owner turn on a listening socket, run the same wak
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceArmedAccepts$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
+To measure listener turnover, the benchmark cancels the oldest or newest reservation and registers a replacement using preallocated opening state. The selection cases route a 1,500-byte 0-RTT datagram with the first eligible reservation at either end of the queue, or alternate 1,500 and 1,300 bytes to change which reservation is eligible. These datagrams leave the accepts armed. TLS setup, teardown and socket I/O are outside the timed loop.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAcceptQueue$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 To measure connection admission, run the slot benchmarks at capacities 1, 64 and 1,024. They time filling and retiring the entire table, retrying a fresh connection ID at capacity, and retrying after the lowest slot has been released and claimed again. The timed paths use the shared endpoint registry and exclude socket setup and TLS.
 
 ```sh

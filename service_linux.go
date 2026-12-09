@@ -239,7 +239,7 @@ func (s *Service) admitOpening(role Role, path DatagramPath, p *PreparedOpening)
 		if s.endpoint.initials == nil {
 			s.endpoint.initials = make(map[initialRoute]*tlsOpening)
 		}
-		s.endpoint.waiting = append(s.endpoint.waiting, o)
+		s.endpoint.waiting.push(ref.slot, o.localParams.MaxUDPPayloadSize)
 	} else {
 		ref.wake()
 	}
@@ -305,7 +305,7 @@ func (s *Service) input(v urex.PacketView) {
 	if s.endpoint.openingDatagram(s.scratch, wire, path, info.ObservedAt) {
 		return
 	}
-	if len(s.endpoint.waiting) > 0 && s.version.size == 0 {
+	if s.endpoint.waiting.firstLink() != 0 && s.version.size == 0 {
 		if reply, _ := WriteVersionNegotiation(s.version.wire[:], wire); len(reply) > 0 {
 			s.version.size, s.version.path = len(reply), path
 			_ = s.driver.Wake()
@@ -355,10 +355,9 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 	}
 	if err := s.Err(); err != nil {
 		// Shutdown owes every waiting accept a result in physical slot order.
-		for _, o := range s.endpoint.waiting {
-			s.endpoint.activate(o.ref.slot)
+		for i := range s.endpoint.waiting.slots {
+			s.endpoint.activate(i)
 		}
-		s.endpoint.waiting = nil
 		for i := range s.endpoint.activeSlots {
 			slot := &s.endpoint.slots[i]
 			if slot.flight == nil {
@@ -367,6 +366,7 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 				_ = (ConnRef{s.endpoint, i, slot.gen}).Abort(err)
 			}
 		}
+		s.endpoint.waiting = acceptQueue{}
 		// Returning a published target can resume input. Retire the flights first.
 		s.reap(now)
 		if s.wait != (urex.PacketWait{}) {
