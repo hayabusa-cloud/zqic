@@ -61,6 +61,10 @@ Closing or resetting a writer settles a parked append with its accepted count an
 
 You can call `svc.Close()` from a receive callback. The current callback can finish. Shutdown discards undelivered stream bytes, later frames in the same packet and input waiting for a send result. Further calls to `flight.Receive` or `flight.OpenPacket` return the service error. The owner calls `OnConnectionClose` once for each connection that was still open. A connection that had already terminated keeps its original cause.
 
+When the service or runtime stops during a pending `Dial` or `Accept`, the owner retires its reference and reports the shutdown cause through `OnError`. Each failed opening reports once. Calling `ref.Abort(cause)` yourself cancels that opening without a separate error callback.
+
+If the peer acknowledges your Initial and closes the connection in the same packet, `OnError` receives the peer's close. The owner can finish processing that packet when the socket reports the send result. Closing the service from `OnError` preserves the peer's cause.
+
 ## Established connections
 
 After TLS authenticates the peer and its transport parameters, call `NewApplicationFlight` with the role, peer destination CID, fresh `ApplicationKeys`, both parameter sets, a stream receive capacity and the handler. Set `ApplicationConfig.Handshake` when continuing a `HandshakeFlight`. Both then share the path's congestion window, RTT estimate, probe backoff and one outstanding output. Each space has its own packet numbers. The server queues HANDSHAKE_DONE on establishment. A client retires its handshake flight when that frame arrives. [Handshake confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.2)

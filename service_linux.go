@@ -25,8 +25,9 @@ type ServiceConfig struct {
 	EndpointConfig
 	Receives, MaxPacket, PendingAppends int
 	// OnError receives a connection reference for a protocol or send error.
-	// A direct opening reports its terminal cause once. A zero reference
-	// reports a terminal host error. The callback runs on the owner.
+	// A pending direct opening reports its failure or the service's shutdown
+	// cause once. Explicit cancellation by ConnRef.Abort is silent. A zero
+	// reference reports a terminal host error. The callback runs on the owner.
 	OnError func(ConnRef, error)
 }
 
@@ -347,8 +348,12 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 	}
 	if err := s.Err(); err != nil {
 		for i := range s.endpoint.registered {
-			ref := ConnRef{s.endpoint, i, s.endpoint.slots[i].gen}
-			_ = ref.Abort(err)
+			slot := &s.endpoint.slots[i]
+			if slot.flight == nil {
+				slot.opening.retire(err)
+			} else {
+				_ = (ConnRef{s.endpoint, i, slot.gen}).Abort(err)
+			}
 		}
 		// Returning a published target can resume input. Retire the flights first.
 		s.reap(now)
@@ -493,10 +498,13 @@ func (s *Service) reap(now time.Time) {
 		s.out = OutboundDatagram{}
 	}
 	if err != nil && s.Err() == nil {
-		// The opening reports its terminal cause when it retires. A send
-		// can establish that cause or return it again after slot reuse.
-		h, opening := attempt.tx.owner.(*HandshakeFlight)
-		if !opening || h.application != nil || h.err == nil {
+		if h, ok := attempt.tx.owner.(*HandshakeFlight); ok && h.application == nil {
+			// An ACK can defer the rest of its packet until this send settles.
+			// Dispatch its result to the same opening, even while it drains.
+			if o := ref.ep.slots[ref.slot].opening; o != nil && o.ref == ref {
+				o.handle(err, now)
+			}
+		} else {
 			s.report(ref, err)
 		}
 	}

@@ -134,6 +134,66 @@ func TestServiceOpeningAdmission(t *testing.T) {
 	}
 }
 
+func TestServiceOpeningShutdown(t *testing.T) {
+	if !hasOwnerTLS(t) {
+		t.Skip("direct opening requires the prepared TLS compiler")
+	}
+	for _, stop := range []string{"service", "runtime", "before first poll"} {
+		t.Run(stop, func(t *testing.T) {
+			reports := make(map[zqic.ConnRef]int)
+			p := boundServicePair(t, "udp4", 2, 0, func(ref zqic.ConnRef, err error) {
+				reports[ref]++
+				if err != urex.ErrClosed || ref.Abort(err) != zqic.ErrInvalidTransition {
+					t.Errorf("opening still live or unexpected shutdown cause: %v", err)
+				}
+			})
+			s := p.ends[0]
+			tlsConfig := openingCredentials(t)
+			prepare := func(role zqic.Role) *zqic.PreparedOpening {
+				open, err := zqic.PrepareOpening(zqic.OpeningConfig{
+					Role: role, TLS: tlsConfig, LocalCIDLength: 2,
+					OnEstablished: func(zqic.ConnRef, tls.ConnectionState) { t.Error("unexpected authentication") },
+				})
+				if err != nil {
+					t.Fatal(err)
+				}
+				return open
+			}
+			accept, err := s.Accept(prepare(zqic.ServerRole))
+			if err != nil {
+				t.Fatal(err)
+			}
+			dial, err := s.Dial(zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}, prepare(zqic.ClientRole))
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if stop != "before first poll" {
+				if err := p.runtime.Poll(); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if stop == "service" {
+				s.Close()
+				if err := p.runtime.Poll(); err != nil && !iox.IsWouldBlock(err) {
+					t.Fatal(err)
+				}
+				if reports[accept] != 1 || reports[dial] != 1 {
+					t.Errorf("service close reported %d accepts and %d dials", reports[accept], reports[dial])
+				}
+			}
+			if err := p.runtime.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			if len(reports) != 2 || reports[accept] != 1 || reports[dial] != 1 {
+				t.Fatalf("shutdown reported %d accepts and %d dials across %d references", reports[accept], reports[dial], len(reports))
+			}
+		})
+	}
+}
+
 func TestServiceOpeningDeadlineOnInput(t *testing.T) {
 	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
@@ -190,6 +250,10 @@ func TestServiceOpeningDeadlineOnInput(t *testing.T) {
 				time.Sleep(timeout)
 			}
 			p.pollUntil(t, func() bool { return established[tc.side] || cause != nil })
+			// The relay stops at this observation. Cancel the other role explicitly.
+			if err := p.refs[1-tc.side].Abort(urex.ErrClosed); err != nil {
+				t.Fatal(err)
+			}
 			if !tc.late {
 				if !established[tc.side] || cause != nil {
 					t.Fatalf("timely Handshake: established %v, error %v", established[tc.side], cause)
@@ -253,20 +317,43 @@ func forwardOpeningHandshake(t *testing.T, p *servicePair, relay *net.UDPConn, r
 	})
 }
 
+func openingPeerClose(t *testing.T, initial zqic.PacketHeader) []byte {
+	t.Helper()
+	_, key, err := zqic.InitialPacketKeys(initial.DCID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	body := append(handshakeACK(0, 0), byte(zqic.FrameConnectionClose), byte(zqic.NoError), 0, 0)
+	packet := make([]byte, 0, zqic.MaxDatagramSize)
+	packet = append(packet, versionHeader(0xc3, zqic.Version1, initial.SCID, []byte("peer"))...)
+	packet = append(packet, 0) // empty token
+	packet = zqic.AppendVarint(packet, uint64(4+len(body)+16))
+	offset := len(packet)
+	packet = binary.BigEndian.AppendUint32(packet, 0)
+	sealed, err := key.Seal(append(packet, body...), offset, 0)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return sealed
+}
+
 func TestServiceOpeningSendCompletion(t *testing.T) {
 	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
 	}
 	const timeout = 300 * time.Millisecond
 	for _, tc := range []struct {
-		name    string
-		settled bool
-		delay   time.Duration
-		want    error
+		name      string
+		settled   bool
+		peerClose bool
+		delay     time.Duration
+		want      error
 	}{
-		{"pending", false, 0, zqic.ErrNoCompatibleVersion},
-		{"settled", true, 0, zqic.ErrNoCompatibleVersion},
-		{"expired", false, timeout, zqic.ErrIdleTimeout},
+		{name: "pending", want: zqic.ErrNoCompatibleVersion},
+		{name: "settled", settled: true, want: zqic.ErrNoCompatibleVersion},
+		{name: "expired", delay: timeout, want: zqic.ErrIdleTimeout},
+		{name: "peer close pending", peerClose: true, want: zqic.TransportCloseError{Code: zqic.NoError, Remote: true}},
+		{name: "peer close settled", settled: true, peerClose: true, want: zqic.TransportCloseError{Code: zqic.NoError, Remote: true}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			cfg := openingCredentials(t)
@@ -274,6 +361,7 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			defer spare.Close()
 			var svc *zqic.Service
 			var client, replacement zqic.ConnRef
 			var reports int
@@ -283,7 +371,9 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 					t.Errorf("opening error %d for %v: %v, want one %v for %v", reports, ref, err, tc.want, client)
 					return
 				}
-				if replacement, err = svc.Accept(spare); err != nil {
+				if tc.peerClose {
+					svc.Close()
+				} else if replacement, err = svc.Accept(spare); err != nil {
 					t.Errorf("reuse opening slot in OnError: %v", err)
 				}
 			})
@@ -304,7 +394,7 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 				t.Fatal(err)
 			}
 			// Submit the Initial to the kernel while leaving its completion
-			// for the same owner turn that receives the version reply.
+			// for the same owner turn that receives the peer's reply.
 			if _, err := p.runtime.Ring().WaitExtended(nil); err != nil {
 				t.Fatal(err)
 			}
@@ -326,12 +416,19 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 				}
 			}
 			reply := binary.BigEndian.AppendUint32(versionHeader(0x80, 0, h.SCID, h.DCID), zqic.Version2)
+			if tc.peerClose {
+				reply = openingPeerClose(t, h)
+			}
 			if _, err := peer.WriteToUDPAddrPort(reply, from); err != nil {
 				t.Fatal(err)
 			}
 			time.Sleep(tc.delay)
 			p.pollUntil(t, func() bool { return reports != 0 })
-			if err := replacement.Abort(urex.ErrClosed); err != nil {
+			if tc.peerClose {
+				if err := p.runtime.Shutdown(); err != nil {
+					t.Fatal(err)
+				}
+			} else if err := replacement.Abort(urex.ErrClosed); err != nil {
 				t.Fatalf("replacement after send completion: %v", err)
 			}
 		})
