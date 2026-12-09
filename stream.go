@@ -99,8 +99,8 @@ type Stream struct {
 	h3Rejected                 bool
 	unannounced                bool
 	resetDelivered             bool
-	readNotified               bool
 	creditPending              bool
+	readNotifyAt               uint64 // zero for first readability, an absolute end, or readPaused
 	readStop                   uint64 // application code plus one, zero while reading
 	readStopPrev, readStopNext *Stream
 	recvWindow                 uint64

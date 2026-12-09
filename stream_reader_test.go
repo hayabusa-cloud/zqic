@@ -191,6 +191,187 @@ func TestStreamReaderGapAndReset(t *testing.T) {
 	}
 }
 
+func TestStreamReaderReadableAcrossGapAndConsumption(t *testing.T) {
+	p := appParams()
+	cfg := appConfig(t, zqic.ServerRole, p, p, nil)
+	var seen []string
+	cfg.OnReadable = func(r zqic.StreamReader) {
+		a, b, err := r.Peek()
+		if err != nil {
+			t.Fatal(err)
+		}
+		seen = append(seen, string(a)+string(b))
+		if len(seen) == 1 && r.Readable(5) != iox.ErrWouldBlock {
+			t.Fatal("second wait should include two more bytes")
+		}
+	}
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s, err := f.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	r, err := f.StreamReader(s.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var pn int64
+	put := func(off uint64, data string) {
+		t.Helper()
+		if err := f.Receive(pn, appStream(uint64(s.ID), off, data, false), time.Unix(1, 0)); err != nil {
+			t.Fatal(err)
+		}
+		pn++
+	}
+	if err := r.Readable(4); err != iox.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	put(0, "ab")
+	alias := r
+	if alias.Readable(5) != iox.ErrWouldBlock || r.Consume(2) != nil {
+		t.Fatal("replace wait and drain via the shared cursor")
+	}
+	for _, n := range []int{-1, 0, cfg.StreamBufferSize + 1} {
+		if err := r.Readable(n); err != zqic.ErrOutOfWindow {
+			t.Fatal(n, err)
+		}
+	}
+	put(4, "e")
+	put(2, "c")
+	put(2, "c")
+	if len(seen) != 0 {
+		t.Fatal("woke before the gap closed", seen)
+	}
+	put(3, "d")
+	put(5, "f")
+	if len(seen) != 1 || seen[0] != "cde" {
+		t.Fatal("wait moved when the cursor advanced", seen)
+	}
+	put(6, "g")
+	put(6, "g")
+	if len(seen) != 2 || seen[1] != "cdefg" {
+		t.Fatal("wait registered from the callback", seen)
+	}
+	if r.Readable(7) != iox.ErrWouldBlock || alias.Readable(5) != nil {
+		t.Fatal("replace a pending wait with an already readable prefix")
+	}
+	put(7, "hi")
+	if len(seen) != 2 || r.Consume(7) != nil {
+		t.Fatal("settled wait fired again", seen)
+	}
+	put(9, "j")
+	if len(seen) != 3 || seen[2] != "j" {
+		t.Fatal("draining failed to rearm ordinary readability", seen)
+	}
+	if err := r.StopRead(3); err != nil || r.Readable(1) != io.ErrClosedPipe {
+		t.Fatal("stopped reader", err)
+	}
+	if err := f.Close(0, nil, time.Unix(2, 0)); err != nil || r.Readable(1) != zqic.ErrInvalidTransition {
+		t.Fatal("closed connection", err)
+	}
+	if err := (zqic.StreamReader{}).Readable(1); err != zqic.ErrInvalidTransition {
+		t.Fatal("zero reader", err)
+	}
+}
+
+func TestStreamReaderReadableAtIntroduction(t *testing.T) {
+	p := appParams()
+	h := new(closingStreamHandler)
+	cfg := appConfig(t, zqic.ServerRole, p, p, h)
+	wakes := 0
+	cfg.OnReadable = func(zqic.StreamReader) { wakes++ }
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	h.onOpen = func() {
+		r, err := f.StreamReader(2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if r.Readable(1) != nil || r.Readable(2) != io.EOF {
+			t.Fatal("first frame already contains the entire stream")
+		}
+	}
+	if err := f.Receive(0, appStream(2, 0, "x", true), time.Unix(1, 0)); err != nil || wakes != 1 {
+		t.Fatal("first readable notification", err, wakes)
+	}
+}
+
+func TestStreamReaderReadableShortEnd(t *testing.T) {
+	for _, end := range []string{"FIN", "reset", "reliable reset"} {
+		t.Run(end, func(t *testing.T) {
+			p := appParams()
+			p.ReliableResetEnabled = true
+			cfg := appConfig(t, zqic.ClientRole, p, p, nil)
+			wakes := 0
+			cfg.OnReadable = func(zqic.StreamReader) { wakes++ }
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			s, err := f.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			r, err := f.StreamReader(s.ID)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pn int64
+			put := func(frame []byte) {
+				t.Helper()
+				if err := f.Receive(pn, frame, time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
+				}
+				pn++
+			}
+			if err := r.Readable(6); err != iox.ErrWouldBlock {
+				t.Fatal(err)
+			}
+			id := uint64(s.ID)
+			put(appStream(id, 0, "ab", false))
+			put(appStream(id, 3, "d", end == "FIN"))
+			switch end {
+			case "reset":
+				put([]byte{byte(zqic.FrameResetStream), byte(id), 37, 5})
+			case "reliable reset":
+				var buf [32]byte
+				reset := zqic.NewPacketBuilder(buf[:], len(buf))
+				if !reset.WriteResetStreamAt(zqic.ResetStreamAtFrame{StreamID: id, ErrorCode: 37, FinalSize: 5, ReliableSize: 4}) {
+					t.Fatal("reliable reset fixture")
+				}
+				put(reset.Bytes())
+			}
+			if end != "reset" {
+				if wakes != 0 || r.Readable(6) != iox.ErrWouldBlock {
+					t.Fatal("terminal offset still has a gap", wakes)
+				}
+				put(appStream(id, 2, "c", false))
+				put(appStream(id, 2, "c", false))
+			}
+			want := error(zqic.StreamResetError{Code: 37})
+			if end == "FIN" {
+				want = io.EOF
+			}
+			if got := r.Readable(6); wakes != 1 || got != want {
+				t.Fatalf("short end: %v, want %v, callbacks %d", got, want, wakes)
+			}
+			if end != "reset" {
+				a, b, err := r.Peek()
+				if err != nil || string(a)+string(b) != "abcd" || r.Readable(4) != nil || r.Consume(4) != nil {
+					t.Fatal("terminal prefix", string(a), string(b), err)
+				}
+			}
+			if a, b, err := r.Peek(); len(a)+len(b) != 0 || err != want || r.Readable(1) != want {
+				t.Fatal("end after consumption", a, b, err)
+			}
+		})
+	}
+}
+
 func TestStreamReaderTerminalWakeAndSibling(t *testing.T) {
 	now := time.Unix(3, 0)
 	p := appParams()

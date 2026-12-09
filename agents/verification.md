@@ -34,6 +34,14 @@ Run `GOWORK=off go test -run '^TestServiceAppendIndependentWriters$' .` to check
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAppendBusyWriter$' -benchmem -benchtime=200ms -count=10 .
 ```
 
+To compare an admitted guarded write with a direct write, run the benchmark below. A urex driver schedules the direct write. Both paths check the grant on the owner turn, write one byte, and wait for the peer to consume it and acknowledge the one-byte window before continuing.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAppendAndACK$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. Use the published Initial packets to check protection in both directions, and the packet protection guide for fuzzing. [Interoperability checks](clients/interoperability.md) · [Packet protection](../protection.md)
+
+`TestServiceGuardedAppendsShareReceiveCredit` fills one connection window with two incomplete records. It checks that returning one byte lets both records finish on the urex owner. The `TestStreamReaderReadable` tests cover replacing a pending wait, consuming through another reader handle and receiving a short FIN or reset.
 
 For documentation changes, check relative links, heading fragments and exported identifiers against the module. An optional dependency check with a compatible scanner uses `GOWORK=off govulncheck .` and the scanner's current vulnerability database.

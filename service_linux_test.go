@@ -54,7 +54,7 @@ func newServicePairWithParams(t *testing.T, network string, params zqic.Transpor
 	return newServicePairWithLimits(t, network, params, params, read, 4, 0)
 }
 
-func boundServicePair(t testing.TB, network string, capacity, pendingAppends int, onError func(zqic.ConnRef, error)) *servicePair {
+func boundServicePair(t testing.TB, network string, capacity, pendingAppends int, onError func(zqic.ConnRef, error), middleware ...urex.Middleware) *servicePair {
 	t.Helper()
 	return boundServicePairWithConfig(t, network, zqic.ServiceConfig{
 		EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
@@ -62,10 +62,10 @@ func boundServicePair(t testing.TB, network string, capacity, pendingAppends int
 		Receives:       1,
 		PendingAppends: pendingAppends,
 		OnError:        onError,
-	})
+	}, middleware...)
 }
 
-func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceConfig) *servicePair {
+func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceConfig, middleware ...urex.Middleware) *servicePair {
 	t.Helper()
 	p := new(servicePair)
 	for i := range p.ends {
@@ -75,7 +75,8 @@ func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceCo
 			t.Fatal(err)
 		}
 	}
-	rt, err := urex.NewRuntime(urex.Apply(urex.NoopHandler{}, p.ends[0].Middleware(), p.ends[1].Middleware()), serviceRuntimeOptions())
+	h := urex.Apply(urex.NoopHandler{}, middleware...)
+	rt, err := urex.NewRuntime(urex.Apply(h, p.ends[0].Middleware(), p.ends[1].Middleware()), serviceRuntimeOptions())
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -102,9 +103,9 @@ func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceCo
 	return p
 }
 
-func newServicePairWithLimits(t testing.TB, network string, client, server zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int) *servicePair {
+func newServicePairWithLimits(t testing.TB, network string, client, server zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int, middleware ...urex.Middleware) *servicePair {
 	t.Helper()
-	p := boundServicePair(t, network, 1, pendingAppends, func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) })
+	p := boundServicePair(t, network, 1, pendingAppends, func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) }, middleware...)
 	var err error
 	for i, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 		local, peer := client, server
@@ -134,7 +135,7 @@ func newServicePairWithLimits(t testing.TB, network string, client, server zqic.
 	return p
 }
 
-func (p *servicePair) pollUntil(t *testing.T, done func() bool) {
+func (p *servicePair) pollUntil(t testing.TB, done func() bool) {
 	t.Helper()
 	until := time.Now().Add(4 * time.Second)
 	for !done() {
@@ -149,7 +150,7 @@ func (p *servicePair) pollUntil(t *testing.T, done func() bool) {
 
 // Drain confirmation, acknowledgments and host completions before testing a
 // local operation as the only source of another owner turn.
-func (p *servicePair) awaitIdle(t *testing.T) {
+func (p *servicePair) awaitIdle(t testing.TB) {
 	t.Helper()
 	p.pollUntil(t, func() bool {
 		for _, f := range p.flights {
@@ -308,6 +309,123 @@ func TestServiceAppendIndependentWriters(t *testing.T) {
 	}
 }
 
+func TestServiceAppendFromGrant(t *testing.T) {
+	params := appParams()
+	readers := make(map[zqic.StreamID]zqic.StreamReader)
+	p := newServicePairWithLimits(t, "udp4", params, params, func(r zqic.StreamReader) {
+		readers[r.ID()] = r
+	}, 4, 4)
+	s, first := p.ends[0], p.writer(t)
+	others := [...]zqic.StreamWriter{p.writer(t), p.writer(t), p.writer(t)}
+	checks, completed := 0, 0
+	grant := func(zqic.StreamWriter) bool {
+		checks++
+		if checks != 1 {
+			return false
+		}
+		for _, w := range others {
+			err := s.Append(w, []byte("x"), nil, func(n int, err error) {
+				if n != 1 || err != nil {
+					t.Fatalf("independent append returned (%d, %v)", n, err)
+				}
+				completed++
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		return true
+	}
+	err := s.Append(first, []byte("abcdef"), grant, func(n int, err error) {
+		if n != 4 || err != zqic.ErrAppendDenied {
+			t.Fatalf("withdrawn append returned (%d, %v), want (4, ErrAppendDenied)", n, err)
+		}
+		completed++
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return completed == 4 && len(readers) == 4 })
+	p.awaitIdle(t)
+	for id, r := range readers {
+		want := "x"
+		if id == first.ID() {
+			want = "abcd"
+		}
+		a, b, err := r.Peek()
+		if got := string(a) + string(b); got != want || err != nil {
+			t.Fatalf("stream %d delivered %q, error %v, want %q", id, got, err, want)
+		}
+	}
+}
+
+func BenchmarkServiceAppendAndACK(b *testing.B) {
+	for _, method := range []string{"direct", "guarded"} {
+		b.Run(method, func(b *testing.B) {
+			params := appParams()
+			params.MaxAckDelay = 0
+			data := []byte{'x'}
+			received, completed := 0, 0
+			var pending func()
+			driver, err := urex.NewDriver(urex.DriverOptions{Step: func(_ time.Time, stopping bool) urex.DriverState {
+				if pending != nil && !stopping {
+					run := pending
+					pending = nil
+					run()
+				}
+				return urex.DriverState{Retired: stopping}
+			}})
+			if err != nil {
+				b.Fatal(err)
+			}
+			p := newServicePairWithLimits(b, "udp4", params, params, func(r zqic.StreamReader) {
+				a, rest, err := r.Peek()
+				if err != nil || !bytes.Equal(a, data) || len(rest) != 0 {
+					b.Fatal("peer read", a, rest, err)
+				}
+				if err := r.Consume(1); err != nil {
+					b.Fatal(err)
+				}
+				received++
+			}, 1, 1, driver.Middleware())
+			w := p.writer(b)
+			p.awaitIdle(b)
+			grant := func(writer zqic.StreamWriter) bool { return writer == w }
+			done := func(n int, err error) {
+				if n != 1 || err != nil {
+					b.Fatal(n, err)
+				}
+				completed++
+			}
+			direct := func() {
+				if !grant(w) {
+					done(0, zqic.ErrAppendDenied)
+					return
+				}
+				done(w.Write(data))
+			}
+			b.ReportAllocs()
+			b.SetBytes(1)
+			for b.Loop() {
+				want := completed + 1
+				if method == "guarded" {
+					if err := p.ends[0].Append(w, data, grant, done); err != nil {
+						b.Fatal(err)
+					}
+				} else {
+					pending = direct
+					if err := driver.Wake(); err != nil {
+						b.Fatal(err)
+					}
+				}
+				p.pollUntil(b, func() bool {
+					return completed == want && received == want && w.Writable() == nil
+				})
+			}
+		})
+	}
+}
+
 func BenchmarkServiceAppendBusyWriter(b *testing.B) {
 	for _, pending := range []int{1, 64, 1024} {
 		b.Run(fmt.Sprintf("pending=%d", pending), func(b *testing.B) {
@@ -413,9 +531,48 @@ func TestServiceFreshAppendAllocations(t *testing.T) {
 		}
 		p.pollUntil(t, ready)
 	})
-	if allocs > 2 {
+	if allocs != 0 {
 		t.Fatalf("one-byte append and completion: %g allocations", allocs)
 	}
+}
+
+func TestServiceFirstAppendAllocations(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithParams(t, "udp4", params, nil)
+	p.awaitIdle(t)
+	var writers [2]zqic.StreamWriter
+	for i, f := range p.flights {
+		stream, err := f.OpenUniStream()
+		if err != nil {
+			t.Fatal(err)
+		}
+		writers[i], err = f.StreamWriter(stream.ID)
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	accepted := 0
+	done := func(n int, err error) {
+		if n != 1 || err != nil {
+			t.Fatal(n, err)
+		}
+		accepted++
+	}
+	data := []byte{'x'}
+	i := 0
+	// AllocsPerRun warms up on the first service and measures the first
+	// admission on the other, before either owner has serviced a write.
+	allocs := testing.AllocsPerRun(1, func() {
+		if err := p.ends[i].Append(writers[i], data, nil, done); err != nil {
+			t.Fatal(err)
+		}
+		i++
+	})
+	if allocs != 0 {
+		t.Fatalf("first append in a provisioned slot: %g allocations", allocs)
+	}
+	p.pollUntil(t, func() bool { return accepted == 2 })
 }
 
 func TestServiceAppendAfterACK(t *testing.T) {
@@ -481,6 +638,90 @@ func TestServiceRetainedReaderReturnsCredit(t *testing.T) {
 	t.Run("stream", func(t *testing.T) { testRetainedReaderCredit(t, params) })
 	params.InitialMaxData = 8
 	t.Run("connection", func(t *testing.T) { testRetainedReaderCredit(t, params) })
+}
+
+func TestServiceGuardedAppendsShareReceiveCredit(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData, params.InitialMaxStreamDataUni = 6, 4
+	params.MaxAckDelay = 0
+	type message struct {
+		reader zqic.StreamReader
+		saved  string
+		value  string
+	}
+	messages := make(map[zqic.StreamID]*message)
+	p := newServicePairWithLimits(t, "udp4", params, params, func(r zqic.StreamReader) {
+		m := messages[r.ID()]
+		m.reader = r
+		if err := r.Readable(4 - len(m.saved)); err == iox.ErrWouldBlock {
+			return
+		} else if err != nil {
+			t.Fatal(err)
+		}
+		a, b, err := r.Peek()
+		if err != nil {
+			t.Fatal(err)
+		}
+		if m.value != "" {
+			t.Fatal("duplicate message on stream", r.ID())
+		}
+		m.value = m.saved + string(a) + string(b)
+		if err := r.Consume(len(a) + len(b)); err != nil {
+			t.Fatal(err)
+		}
+	}, 4, 2)
+	writers := [...]zqic.StreamWriter{p.writer(t), p.writer(t)}
+	bodies := [...]string{"abcd", "WXYZ"}
+	accepted := 0
+	send := func(w zqic.StreamWriter, part string) {
+		t.Helper()
+		if err := p.ends[0].Append(w, []byte(part), nil, func(n int, err error) {
+			if n != len(part) || err != nil {
+				t.Fatalf("append on %d accepted %d, error %v", w.ID(), n, err)
+			}
+			accepted++
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	for i, w := range writers {
+		messages[w.ID()] = new(message)
+		send(w, bodies[i][:3])
+	}
+	p.pollUntil(t, func() bool {
+		return accepted == 2 && messages[writers[0].ID()].reader != (zqic.StreamReader{}) &&
+			messages[writers[1].ID()].reader != (zqic.StreamReader{})
+	})
+	p.awaitIdle(t)
+	for i, w := range writers {
+		send(w, bodies[i][3:])
+	}
+	p.pollUntil(t, func() bool { return accepted == 4 })
+	p.awaitIdle(t)
+	for i, w := range writers {
+		m := messages[w.ID()]
+		a, b, err := m.reader.Peek()
+		if got := string(a) + string(b); got != bodies[i][:3] || err != nil || m.value != "" {
+			t.Fatalf("stream %d at full connection window: %q, %v, message %q", w.ID(), got, err, m.value)
+		}
+	}
+	// Both final bytes are queued. Returning one byte of shared credit lets
+	// either message finish, releasing enough space to finish the other.
+	first := messages[writers[0].ID()]
+	a, _, err := first.reader.Peek()
+	if err != nil {
+		t.Fatal(err)
+	}
+	first.saved = string(a[:1])
+	if err := first.reader.Consume(1); err != nil {
+		t.Fatal(err)
+	}
+	p.awaitIdle(t)
+	for i, w := range writers {
+		if got := messages[w.ID()].value; got != bodies[i] {
+			t.Fatalf("stream %d delivered %q after one byte was returned, want %q", w.ID(), got, bodies[i])
+		}
+	}
 }
 
 func TestServiceRetainedReaderReturnsStreamSlot(t *testing.T) {

@@ -32,7 +32,8 @@ type ApplicationConfig struct {
 	Handler              Handler
 	// OnReadable selects application-controlled stream consumption for this
 	// flight. It replaces Handler.OnStreamData and Handler.OnStreamReset.
-	// Drain the reader to would-block, EOF or reset, or retain it to resume.
+	// Drain the reader, retain it to resume, or use StreamReader.Readable to
+	// wait for a longer prefix on this owner.
 	OnReadable func(StreamReader)
 	// OnWritable runs when an acknowledgment frees space after Write or
 	// Writable returned iox.ErrWouldBlock. The callback can write or finish

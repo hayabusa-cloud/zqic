@@ -6,9 +6,9 @@ The root Linux service runs on the urex owner. A guarded stream append can accep
 | --- | --- |
 | `urex` | Addressed UDP, buffer loans, physical send results and owner deadlines. |
 | `iox` | A stream write can return an accepted byte count together with `iox.ErrWouldBlock`. |
-| `kont` | Keeps the append suspended while the writer waits. |
+| `kont` | Expresses one attempt to write the remaining bytes into the stream ring. |
 | `cove` | Checks the writer's current grant before each attempt, including retries. |
-| `takt` | Dispatches the checked suspension on the owner turn. |
+| `takt` | Runs that attempt on the owner. If the ring fills, the service keeps the request for a later turn. |
 | `tempo` | Tracks the cumulative accepted count so the next attempt starts at the first unwritten byte. |
 | `uring` | Submission and completion of Linux I/O. |
 | `sock` and `iofd` | Identify the bound socket's address family and scope before handoff. |

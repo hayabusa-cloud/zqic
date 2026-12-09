@@ -236,7 +236,7 @@ func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
 	off := st.RecvRing.ReadOffset()
 	end := off + uint64(n)
 	if c.onReadable != nil && !st.h3Rejected {
-		if st.RecvState == StreamRecvSizeKnown && (end == st.FinalSize || st.ReliableSizeKnown && end >= st.ReliableSize) {
+		if st.completeReadPrefix(end) {
 			st.RecvState = StreamRecvDataRecvd
 		}
 		c.advanceStreamRead(st, 0)

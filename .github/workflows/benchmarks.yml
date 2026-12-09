@@ -39,7 +39,7 @@ jobs:
             echo "$SOURCE_SHA"
             uname -srmo
             cat tests/go-version.txt
-            "$binary" -test.run='^$' -test.bench='^(BenchmarkProtectedDatagramSendAndACK|BenchmarkSchedulerBuildPacketStreamFragment|BenchmarkServiceAppendBusyWriter)$' -test.benchmem -test.benchtime=200ms -test.count=10 -test.cpu=1
+            "$binary" -test.run='^$' -test.bench='^(BenchmarkProtectedDatagramSendAndACK|BenchmarkSchedulerBuildPacketStreamFragment|BenchmarkServiceAppendBusyWriter|BenchmarkServiceAppendAndACK)$' -test.benchmem -test.benchtime=200ms -test.count=10 -test.cpu=1
           } | tee measurements.txt
           {
             echo '### Linux amd64, single CPU'

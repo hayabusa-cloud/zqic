@@ -21,6 +21,8 @@ import (
 // MaxPacket is the receive capacity per slot and defaults to 65527 bytes.
 // Receives defaults to the urex receive count. PendingAppends limits outstanding
 // guarded writes across the socket and defaults to the connection capacity.
+// The service reserves one append slot per connection up to that limit.
+// Additional concurrent writes grow the table, and later writes reuse its slots.
 type ServiceConfig struct {
 	EndpointConfig
 	Receives, MaxPacket, PendingAppends int
@@ -55,7 +57,7 @@ type Service struct {
 		path DatagramPath
 	}
 
-	appends []*serviceAppend
+	appends []serviceAppend
 	limit   int
 }
 
@@ -75,7 +77,10 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	if cfg.PendingAppends == 0 {
 		cfg.PendingAppends = cfg.Capacity
 	}
-	s := &Service{endpoint: ep, onError: cfg.OnError, limit: cfg.PendingAppends}
+	s := &Service{
+		endpoint: ep, onError: cfg.OnError, limit: cfg.PendingAppends,
+		appends: make([]serviceAppend, 0, min(cfg.Capacity, cfg.PendingAppends)),
+	}
 	s.host, err = urex.NewDatagrams(urex.DatagramOptions{
 		Attempts: true, Receives: cfg.Receives, Records: 1, MaxPacket: cfg.MaxPacket,
 		OnPacket: s.input, OnError: s.fail,
