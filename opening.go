@@ -36,7 +36,8 @@ var ErrOwnerTLS = errors.New("zqic: crypto/tls.QUICConn.PrepareOwner is unavaila
 // streams in each direction and grants 64 KiB of connection credit. Supply
 // Params to select other limits or enable DATAGRAM. The opening supplies the
 // handshake connection IDs. OnEstablished runs after the reference owns the
-// flight and exposes the negotiated ALPN and TLS peer identity.
+// flight and exposes the negotiated ALPN and TLS peer identity. The service
+// releases this callback after notification or when the opening fails.
 type OpeningConfig struct {
 	Role                                                                     Role
 	TLS                                                                      *tls.Config
@@ -204,6 +205,7 @@ func (o *tlsOpening) closeTLS() error {
 	}
 	err := o.q.Close()
 	o.q, o.out = nil, nil
+	o.cfg = OpeningConfig{Role: o.cfg.Role}
 	for i := range o.secrets {
 		clear(o.secrets[i])
 		o.secrets[i] = nil
@@ -348,10 +350,13 @@ func (o *tlsOpening) install(now time.Time) error {
 	ref.ep.attach(ref, f)
 	o.until = time.Time{}
 	f.conn.handler = o.cfg.Handler
+	ready := o.cfg.OnEstablished
+	// The flight owns its handlers. Only the role is needed for later packets.
+	o.cfg = OpeningConfig{Role: o.cfg.Role}
 	if f.conn.handler != nil {
 		f.conn.handler.OnConnection(&f.conn.State)
 	}
-	if ready := o.cfg.OnEstablished; ready != nil && ref.ep.slots[ref.slot].opening == o && ref.ep.stopErr == nil && f.State() == ConnEstablished {
+	if ready != nil && ref.ep.slots[ref.slot].opening == o && ref.ep.stopErr == nil && f.State() == ConnEstablished {
 		ready(ref, state)
 	}
 	return nil

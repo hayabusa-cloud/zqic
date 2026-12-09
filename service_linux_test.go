@@ -836,9 +836,124 @@ func TestServiceCloseRevokesLocalWork(t *testing.T) {
 	check("key update", f.InitiateKeyUpdate(time.Now()))
 	check("application close", f.Close(0, nil, time.Now()))
 	check("transport close", f.CloseTransport(zqic.NoError, time.Now()))
+	body := []byte{byte(zqic.FrameDatagram), 'x'}
+	keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+	packet := sealApplicationPacket(t, keys, "sv", 100, body)
+	var scratch [1200]byte
+	if err := f.OpenPacket(scratch[:], packet, 3, time.Now()); err != urex.ErrClosed {
+		t.Errorf("protected input after shutdown returned %v", err)
+	}
+	if err := f.Receive(101, body, time.Now()); err != urex.ErrClosed || len(p.events[1].datagramData) != 0 {
+		t.Errorf("authenticated input after shutdown returned %v, datagram %q", err, p.events[1].datagramData)
+	}
 	p.pollUntil(t, func() bool { return f.State() == zqic.ConnClosed })
 	if f.Err() != urex.ErrClosed || !p.events[1].connClosed {
 		t.Fatalf("retirement returned %v, close callback %v", f.Err(), p.events[1].connClosed)
+	}
+}
+
+func TestServiceCloseDuringStreamDelivery(t *testing.T) {
+	for _, tc := range []struct {
+		name, data, want string
+		offset, reliable uint64
+	}{
+		{"stream introduction", "abc", "", 0, 0},
+		{"first of two spans", "ghij", "abcdefgh", 6, 0},
+		{"end of reliable prefix", "gh", "abcdefgh", 6, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := boundServicePair(t, "udp4", 1, 0, nil)
+			s := p.ends[0]
+			h := new(closingStreamHandler)
+			f := smallReceiveFlight(t, h)
+			now := time.Now()
+			if tc.offset > 0 {
+				if err := f.Receive(0, appStream(1, 0, "abcdef", false), now); err != nil {
+					t.Fatal(err)
+				}
+				var buf [1200]byte
+				draft, wire := appPrepare(t, f, buf[:], now)
+				appSent(t, appPublish(t, draft, now), len(wire))
+				if tc.reliable != 0 {
+					n := zqic.EncodeResetStreamAtFrame(buf[:], zqic.ResetStreamAtFrame{StreamID: 1, ErrorCode: 7, FinalSize: tc.reliable, ReliableSize: tc.reliable})
+					if err := f.Receive(1, buf[:n], now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				h.onData = s.Close
+			} else {
+				h.onOpen = s.Close
+			}
+			peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+			if err != nil {
+				t.Fatal(err)
+			}
+			defer peer.Close()
+			path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+			if _, err := s.Adopt(path, f); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			body := appStream(1, tc.offset, tc.data, tc.reliable == 0)
+			body = append(body, byte(zqic.FrameDatagramLen), 1, 'x', byte(zqic.FrameApplicationClose), 17, 0)
+			keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			wire := sealApplicationPacket(t, keys, "rx", 2, body)
+			if _, err := peer.WriteToUDPAddrPort(wire, path.Local); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return f.State() == zqic.ConnClosed })
+			if string(h.streamData) != tc.want || h.streamFin || h.resetCode != 0 || len(h.datagramData) != 0 {
+				t.Errorf("got data %q, FIN %t, reset %d, datagram %q", h.streamData, h.streamFin, h.resetCode, h.datagramData)
+			}
+			if h.closeCalls != 1 || h.closeCode != uint64(zqic.InternalError) || f.Err() != urex.ErrClosed {
+				t.Fatalf("connection close: %d callbacks, code %d, cause %v", h.closeCalls, h.closeCode, f.Err())
+			}
+		})
+	}
+}
+
+func TestServiceCloseWithHeldInput(t *testing.T) {
+	for _, stop := range []bool{false, true} {
+		t.Run(fmt.Sprintf("close=%t", stop), func(t *testing.T) {
+			p := boundServicePair(t, "udp4", 1, 0, nil)
+			s := p.ends[0]
+			h := new(testHandler)
+			f := routedFlight(t, zqic.ClientRole, "cl", "sv", 0, h)
+			path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}
+			if _, err := s.Adopt(path, f); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.QueueDatagram([]byte("out")); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.runtime.Poll(); err != nil {
+				t.Fatal(err)
+			}
+			// Packet zero is published. Its ACK and the following DATAGRAM
+			// must both wait for the host to report the send.
+			var ack [32]byte
+			body := append(appSingleACK(ack[:], 0), byte(zqic.FrameDatagram), 'x')
+			if err := f.Receive(0, body, time.Now()); err != nil || len(h.datagramData) != 0 {
+				t.Fatalf("input before host completion: %q, %v", h.datagramData, err)
+			}
+			if stop {
+				s.Close()
+				p.pollUntil(t, func() bool { return f.State() == zqic.ConnClosed })
+				if len(h.datagramData) != 0 || !h.connClosed || f.Err() != urex.ErrClosed {
+					t.Fatalf("input after shutdown: %q, close %t, cause %v", h.datagramData, h.connClosed, f.Err())
+				}
+			} else {
+				p.pollUntil(t, func() bool { return len(h.datagramData) != 0 })
+				if string(h.datagramData) != "x" || f.BytesInFlight() != 0 {
+					t.Fatalf("live service: datagram %q, %d bytes in flight", h.datagramData, f.BytesInFlight())
+				}
+			}
+		})
 	}
 }
 
@@ -1095,6 +1210,35 @@ func TestServiceHandoffAfterOpening(t *testing.T) {
 	}
 	if _, err := p.ends[0].Adopt(path, f); err != nil {
 		t.Fatal("retired opening", err)
+	}
+}
+
+func TestServiceCloseDuringDeadline(t *testing.T) {
+	p := boundServicePair(t, "udp4", 2, 0, nil)
+	s := p.ends[0]
+	path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}
+	var causes []error
+	for _, id := range []string{"aa", "bb"} {
+		var f *zqic.ApplicationFlight
+		h := &closeObserver{notify: func(_ zqic.ConnState, _ uint64, _ []byte) {
+			causes = append(causes, f.Err())
+			s.Close()
+			if err := f.Receive(0, []byte{byte(zqic.FramePing)}, time.Now()); err != f.Err() {
+				t.Errorf("input on terminated flight returned %v, want %v", err, f.Err())
+			}
+		}}
+		f = routedFlight(t, zqic.ClientRole, id, "sv", 1000, h)
+		f.Service(time.Now().Add(-time.Minute))
+		if _, err := s.Adopt(path, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return len(causes) >= 2 })
+	if len(causes) != 2 || causes[0] != zqic.ErrIdleTimeout || causes[1] != urex.ErrClosed {
+		t.Fatalf("close causes in delivery order: %v", causes)
 	}
 }
 

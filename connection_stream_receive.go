@@ -249,14 +249,14 @@ func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
 		if len(first) > 0 {
 			c.handler.OnStreamData(&c.State, sid, first, finalDelivered && len(second) == 0)
 		}
-		if len(second) > 0 && st.readStop == 0 && !c.closing() {
+		if len(second) > 0 && st.readStop == 0 && !c.applicationClosed() {
 			c.handler.OnStreamData(&c.State, sid, second, finalDelivered)
 		}
 		if n == 0 && finalDelivered {
 			c.handler.OnStreamData(&c.State, sid, nil, true)
 		}
 	}
-	if st.readStop == 0 && !c.closing() {
+	if st.readStop == 0 && !c.applicationClosed() {
 		c.advanceStreamRead(st, n)
 	}
 }

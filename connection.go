@@ -207,5 +207,12 @@ func (c *Conn) closing() bool {
 
 // Service shutdown ends application access before the owner settles a physical send.
 func (c *Conn) applicationClosed() bool {
-	return c.closing() || c.route.ep != nil && c.route.ep.stopErr != nil
+	return c.closing() || c.serviceErr() != nil
+}
+
+func (c *Conn) serviceErr() error {
+	if c.route.ep != nil {
+		return c.route.ep.stopErr
+	}
+	return nil
 }

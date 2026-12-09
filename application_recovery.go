@@ -162,6 +162,9 @@ func (f *ApplicationFlight) canSendACK(at time.Time) bool {
 // Service advances the deadlines reported by NextDeadline.
 func (f *ApplicationFlight) Service(now time.Time) {
 	c := f.conn
+	if c.serviceErr() != nil {
+		return
+	}
 	if f.tx.phase == datagramPrepared {
 		f.tx.at = now
 	}

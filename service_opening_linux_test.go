@@ -21,7 +21,7 @@ import (
 )
 
 func TestServiceDirectOpening(t *testing.T) {
-	if !hasOwnerTLS() {
+	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
 	}
 	for _, network := range []string{"udp4", "udp6"} {
@@ -81,7 +81,7 @@ func TestServiceDirectOpening(t *testing.T) {
 }
 
 func TestServiceOpeningAdmission(t *testing.T) {
-	if !hasOwnerTLS() {
+	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
 	}
 	var expired zqic.ConnRef
@@ -135,7 +135,7 @@ func TestServiceOpeningAdmission(t *testing.T) {
 }
 
 func TestServiceOpeningDeadlineOnInput(t *testing.T) {
-	if !hasOwnerTLS() {
+	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
 	}
 	for _, tc := range []struct {
@@ -254,7 +254,7 @@ func forwardOpeningHandshake(t *testing.T, p *servicePair, relay *net.UDPConn, r
 }
 
 func TestServiceOpeningSendCompletion(t *testing.T) {
-	if !hasOwnerTLS() {
+	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")
 	}
 	const timeout = 300 * time.Millisecond

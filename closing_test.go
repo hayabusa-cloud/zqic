@@ -24,8 +24,9 @@ func (h *closeObserver) OnConnectionClose(state *zqic.ConnState, code uint64, re
 
 type closingStreamHandler struct {
 	testHandler
-	onOpen func()
-	onData func()
+	onOpen     func()
+	onData     func()
+	closeCalls int
 }
 
 func (h *closingStreamHandler) OnStream(_ *zqic.ConnState, _ zqic.StreamID) {
@@ -39,6 +40,11 @@ func (h *closingStreamHandler) OnStreamData(state *zqic.ConnState, id zqic.Strea
 	if h.onData != nil {
 		h.onData()
 	}
+}
+
+func (h *closingStreamHandler) OnConnectionClose(state *zqic.ConnState, code uint64, reason []byte) {
+	h.closeCalls++
+	h.testHandler.OnConnectionClose(state, code, reason)
 }
 
 func TestCloseDuringStreamIntroduction(t *testing.T) {
@@ -97,20 +103,26 @@ func TestStreamCreditCrossesOwnerClose(t *testing.T) {
 	}
 }
 
-func TestAbortDuringWrappedStreamDelivery(t *testing.T) {
-	now := time.Unix(41, 0)
+func smallReceiveFlight(t *testing.T, h zqic.Handler) *zqic.ApplicationFlight {
+	t.Helper()
 	local := appParams()
 	local.InitialSourceCID = []byte("rx")
 	local.InitialMaxData = 8
 	local.InitialMaxStreamDataBL, local.InitialMaxStreamDataBR, local.InitialMaxStreamDataUni = 8, 8, 8
 	local.ReliableResetEnabled = true
-	h := new(closingStreamHandler)
 	cfg := appConfig(t, zqic.ClientRole, local, appParams(), h)
 	cfg.StreamBufferSize = 8
 	f, err := zqic.NewApplicationFlight(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
+	return f
+}
+
+func TestAbortDuringWrappedStreamDelivery(t *testing.T) {
+	now := time.Unix(41, 0)
+	h := new(closingStreamHandler)
+	f := smallReceiveFlight(t, h)
 	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
 	if err != nil {
 		t.Fatal(err)

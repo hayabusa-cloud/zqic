@@ -25,12 +25,22 @@ type applicationInput struct {
 
 func (e *applicationInput) held() bool { return e.n != 0 || e.idleWait }
 
+func (f *ApplicationFlight) inputErr() error {
+	if f.err != nil {
+		return f.err
+	}
+	return f.conn.serviceErr()
+}
+
 // OpenPacket authenticates one short-header packet routed to this connection.
 // The owner checks its path and destination CID and supplies writable scratch.
 // On a registered flight this call uses the original path. Use
 // Endpoint.OpenPacket to supply the actual receiving address.
 // The input and scratch may be reused on return.
 func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.Time) error {
+	if err := f.inputErr(); err != nil {
+		return err
+	}
 	origin := packetOrigin{credit: receivedAllowance(uint64(len(wire)))}
 	if ref := f.conn.route; ref.ep != nil {
 		ep := ref.ep
@@ -101,8 +111,8 @@ func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin pa
 // It retains the suffix beginning at the first ACK or stream operation that
 // needs the pending UDP result. Later packets are dropped until settlement.
 func (f *ApplicationFlight) Receive(pn int64, payload []byte, now time.Time) error {
-	if f.err != nil {
-		return f.err
+	if err := f.inputErr(); err != nil {
+		return err
 	}
 	if f.expireIdle(now) {
 		return f.err
@@ -194,7 +204,7 @@ func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) error {
 func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin, path *endpointPath, now time.Time, eliciting bool) error {
 	c := f.conn
 	var localErr error
-	for len(payload) > 0 {
+	for len(payload) > 0 && c.serviceErr() == nil {
 		if payload[0] == 0 {
 			payload = payload[1:]
 			continue
@@ -291,7 +301,7 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 		}
 		payload = payload[n:]
 	}
-	if !c.closing() {
+	if !c.applicationClosed() {
 		c.AckMgr.OnPacketReceived(pn, eliciting, now)
 		f.tx.idle.received(now)
 	}

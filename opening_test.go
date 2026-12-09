@@ -40,8 +40,12 @@ func openingCredentials(t *testing.T) *tls.Config {
 		ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "peer.test", NextProtos: []string{"zqic-test"}}
 }
 
-func hasOwnerTLS() bool {
+func hasOwnerTLS(t *testing.T) bool {
+	t.Helper()
 	_, ok := any(new(tls.QUICConn)).(interface{ PrepareOwner() error })
+	if !ok && os.Getenv("ZQIC_REQUIRE_OWNER_TLS") == "1" {
+		t.Fatal(zqic.ErrOwnerTLS)
+	}
 	return ok
 }
 
@@ -50,12 +54,9 @@ func TestPrepareOpening(t *testing.T) {
 	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 		cfg.Role = role
 		p, err := zqic.PrepareOpening(cfg)
-		if !hasOwnerTLS() {
+		if !hasOwnerTLS(t) {
 			if p != nil || err != zqic.ErrOwnerTLS {
 				t.Fatal("compiler without prepared TLS", p, err)
-			}
-			if os.Getenv("ZQIC_REQUIRE_OWNER_TLS") == "1" {
-				t.Fatal("the selected stack compiler must provide crypto/tls.QUICConn.PrepareOwner")
 			}
 			continue
 		}

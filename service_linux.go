@@ -255,8 +255,9 @@ func (s *Service) Err() error {
 	return s.endpoint.stopErr
 }
 
-// Close stops application admission on every adopted connection immediately.
-// The owner completes pending appends and reaps sends already published to the host.
+// Close stops new application work and delivery of peer data on every connection.
+// The current callback can finish. The owner reports connection closure,
+// completes pending appends and reaps sends already published to the host.
 func (s *Service) Close() { s.stop(urex.ErrClosed) }
 
 func (s *Service) stop(err error) {
@@ -336,8 +337,8 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 	if stopping {
 		s.Close()
 	}
-	s.reap(now)
 	if s.Err() == nil {
+		s.reap(now)
 		s.endpoint.advance(now)
 	}
 	s.advanceAppends()
@@ -349,6 +350,8 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 			ref := ConnRef{s.endpoint, i, s.endpoint.slots[i].gen}
 			_ = ref.Abort(err)
 		}
+		// Returning a published target can resume input. Retire the flights first.
+		s.reap(now)
 		if s.wait != (urex.PacketWait{}) {
 			_ = s.wait.Cancel()
 			s.wait = urex.PacketWait{}

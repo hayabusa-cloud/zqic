@@ -76,16 +76,22 @@ func (x *routedCIDTest) issue(id string, token byte, want uint64, wantErr error)
 
 func (x *routedCIDTest) packet(dst string, payload ...byte) []byte {
 	x.t.Helper()
+	wire := sealApplicationPacket(x.t, x.peer, dst, x.nextPN, payload)
+	x.nextPN++
+	return wire
+}
+
+func sealApplicationPacket(t *testing.T, keys *zqic.ApplicationKeys, dst string, pn uint64, payload []byte) []byte {
+	t.Helper()
 	offset := 1 + len(dst)
 	b := make([]byte, offset+4+len(payload), offset+4+len(payload)+16)
 	b[0] = 0x43
 	copy(b[1:], dst)
 	copy(b[offset+4:], payload)
-	wire, err := x.peer.Seal(b, offset, x.nextPN)
+	wire, err := keys.Seal(b, offset, pn)
 	if err != nil {
-		x.t.Fatal(err)
+		t.Fatal(err)
 	}
-	x.nextPN++
 	return wire
 }
 

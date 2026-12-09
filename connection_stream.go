@@ -69,7 +69,7 @@ func (c *Conn) introduceStream(st *Stream) bool {
 	}
 	if c.handler != nil {
 		c.handler.OnStream(&c.State, st.ID)
-		return !c.closing()
+		return !c.applicationClosed()
 	}
 	return true
 }
