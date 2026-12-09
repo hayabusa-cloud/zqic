@@ -737,6 +737,110 @@ func openingPeer(t *testing.T) *net.UDPConn {
 	return conn
 }
 
+func openingClientHello(t *testing.T, cfg *tls.Config, client zqic.ConnID) (*tls.QUICConn, []byte) {
+	t.Helper()
+	cfg = cfg.Clone()
+	cfg.MinVersion = tls.VersionTLS13
+	cfg.CurvePreferences = []tls.CurveID{tls.X25519}
+	q := tls.QUICClient(&tls.QUICConfig{TLSConfig: cfg})
+	t.Cleanup(func() { q.Close() })
+	q.SetTransportParameters(append([]byte{byte(zqic.ParamInitialSourceCID), byte(client.Len())}, client.Bytes()...))
+	if err := q.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	event := q.NextEvent()
+	if event.Kind != tls.QUICWriteData || event.Level != tls.QUICEncryptionLevelInitial {
+		t.Fatalf("first TLS event = %v at %v", event.Kind, event.Level)
+	}
+	return q, event.Data
+}
+
+func TestServiceOpeningSendFailure(t *testing.T) {
+	const noApplicationProtocol tls.AlertError = 120
+	for _, tc := range []struct {
+		name, protocol string
+		want, admitErr error
+	}{
+		{"server hello", "zqic-test", zqic.ErrKeyLimit, nil},
+		{"close after ALPN mismatch", "other", noApplicationProtocol, iox.ErrWouldBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			cfg := openingCredentials(t)
+			prepare := func() *zqic.PreparedOpening {
+				t.Helper()
+				o, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ServerRole, TLS: cfg, LocalCIDLength: 2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				t.Cleanup(func() { _ = o.Close() })
+				return o
+			}
+			spare := prepare()
+			var ref, replacement zqic.ConnRef
+			var server *zqic.Service
+			var reports int
+			p := boundServicePair(t, "udp4", 1, 0, func(failed zqic.ConnRef, err error) {
+				reports++
+				if reports != 1 || failed != ref || !errors.Is(err, tc.want) {
+					t.Errorf("OnError call %d for %v: %v, want one %v for %v", reports, failed, err, tc.want, ref)
+					return
+				}
+				replacement, err = server.Accept(spare)
+				if err != tc.admitErr {
+					t.Errorf("admission from OnError: %v, want %v", err, tc.admitErr)
+				}
+			})
+			server = p.ends[1]
+			var err error
+			if ref, err = server.Accept(prepare()); err != nil {
+				t.Fatal(err)
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			peer := openingPeer(t)
+			original, client := retryCID("original"), retryCID("cl")
+			send := func(pn uint64, frames []byte) {
+				t.Helper()
+				wire := serverTestInitial(t, original, client, nil, frames, pn, zqic.MaxDatagramSize)
+				if _, err := peer.WriteToUDPAddrPort(wire, server.LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			// Bind the accept and observe its ACK before exhausting the key
+			// that will seal either the ServerHello or the closing reply.
+			send(0, []byte{byte(zqic.FramePing)})
+			_, key, err := zqic.InitialPacketKeys(original.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			readOpeningInitial(t, p, peer, key)
+			zqic.ExhaustInitialWriteKeyForTest(ref)
+			clientCfg := cfg.Clone()
+			clientCfg.NextProtos = []string{tc.protocol}
+			_, hello := openingClientHello(t, clientCfg, client)
+			send(1, cryptoAt(0, string(hello)))
+
+			p.pollUntil(t, func() bool { return reports != 0 })
+			if replacement == (zqic.ConnRef{}) {
+				p.pollUntil(t, func() bool {
+					replacement, err = server.Accept(spare)
+					if err != nil && !iox.IsWouldBlock(err) {
+						t.Fatal(err)
+					}
+					return err == nil
+				})
+			}
+			if err := ref.Abort(urex.ErrClosed); err != zqic.ErrInvalidTransition {
+				t.Errorf("retired opening: %v", err)
+			}
+			if err := replacement.Abort(urex.ErrClosed); err != nil {
+				t.Fatal(err)
+			}
+		})
+	}
+}
+
 func TestServiceOpeningDatagramCredit(t *testing.T) {
 	type packetOrder uint8
 	const (
@@ -770,19 +874,8 @@ func TestServiceOpeningDatagramCredit(t *testing.T) {
 			}
 
 			original, client := retryCID("original"), retryCID("cl")
-			creds.MinVersion = tls.VersionTLS13
-			creds.CurvePreferences = []tls.CurveID{tls.X25519}
-			q := tls.QUICClient(&tls.QUICConfig{TLSConfig: creds})
-			defer q.Close()
-			q.SetTransportParameters(append([]byte{byte(zqic.ParamInitialSourceCID), byte(client.Len())}, client.Bytes()...))
-			if err := q.Start(t.Context()); err != nil {
-				t.Fatal(err)
-			}
-			event := q.NextEvent()
-			if event.Kind != tls.QUICWriteData || event.Level != tls.QUICEncryptionLevelInitial {
-				t.Fatalf("first TLS event = %v at %v", event.Kind, event.Level)
-			}
-			wire := serverTestInitial(t, original, client, nil, cryptoAt(0, string(event.Data)), 0, 350)
+			q, hello := openingClientHello(t, creds, client)
+			wire := serverTestInitial(t, original, client, nil, cryptoAt(0, string(hello)), 0, 350)
 			// Section 14.1 permits padding a UDP datagram with a packet the
 			// receiver will discard. Use a two-byte Length even for short padding.
 			padding := func(dcid []byte, size int) []byte {

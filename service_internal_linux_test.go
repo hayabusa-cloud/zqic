@@ -18,6 +18,11 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
+// ExhaustInitialWriteKeyForTest advances a live opening to the AES sealing limit.
+func ExhaustInitialWriteKeyForTest(ref ConnRef) {
+	ref.ep.slots[ref.slot].opening.h.space[PNSpaceInitial].key.sealed = aesSealLimit
+}
+
 func TestServicePhysicalSendResult(t *testing.T) {
 	for _, tc := range []struct {
 		written int

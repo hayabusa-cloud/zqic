@@ -392,7 +392,9 @@ func (s *Service) abandon() {
 
 // A non-retryable local send error belongs to the connection that prepared it.
 func (s *Service) sendError(ref ConnRef, err error) {
-	if ref.ep != nil {
+	if o := ref.pendingOpening(); o != nil {
+		o.retire(err)
+	} else if ref.ep != nil {
 		_ = ref.Abort(err)
 		s.report(ref, err)
 	}
@@ -516,7 +518,7 @@ func (s *Service) reap(now time.Time) {
 		if h, ok := attempt.tx.owner.(*HandshakeFlight); ok && h.application == nil {
 			// An ACK can defer the rest of its packet until this send settles.
 			// Dispatch its result to the same opening, even while it drains.
-			if o := ref.ep.slots[ref.slot].opening; o != nil && o.ref == ref {
+			if o := ref.pendingOpening(); o != nil {
 				o.handle(err, now)
 			}
 		} else {

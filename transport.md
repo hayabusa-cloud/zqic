@@ -93,6 +93,8 @@ You can call `svc.Close()` from a receive callback. The current callback can fin
 
 When the service or runtime stops during a pending `Dial` or `Accept`, the owner retires its reference and reports the shutdown cause through `OnError`. Each failed opening reports once. Calling `ref.Abort(cause)` yourself cancels that opening without a separate error callback.
 
+A local TLS alert can reach `OnError` while the opening still holds its slot to send `CONNECTION_CLOSE`. A permanent failure to prepare or submit that close releases the slot silently. When a permanent send error is the opening's first failure, its callback can admit a replacement immediately.
+
 These rules also apply inside the certificate clock or an X.509 trust-pool constraint. If the callback aborts its opening, it can immediately use the freed slot for another connection. If it closes the service, the pending opening receives the service's shutdown cause even when the certificate check also fails.
 
 If the peer acknowledges your Initial and closes the connection in the same packet, `OnError` receives the peer's close. The owner can finish processing that packet when the socket reports the send result. Closing the service from `OnError` preserves the peer's cause.

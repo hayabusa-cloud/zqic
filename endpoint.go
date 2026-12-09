@@ -190,6 +190,18 @@ func (r ConnRef) Flight() (*ApplicationFlight, bool) {
 	return s.flight, true
 }
 
+// A direct opening keeps its TLS state after the application flight takes over.
+func (r ConnRef) pendingOpening() *tlsOpening {
+	if r.ep == nil {
+		return nil
+	}
+	s := &r.ep.slots[r.slot]
+	if s.gen != r.gen || s.flight != nil {
+		return nil
+	}
+	return s.opening
+}
+
 // IssueCID registers a fresh local connection ID and queues its reliable
 // NEW_CONNECTION_ID advertisement. Supply a unique, unpredictable reset token.
 // The peer can use any registered ID to address this connection.
