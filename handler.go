@@ -22,6 +22,8 @@ type Handler interface {
 	// OnConnectionClose reports the first close cause. The callback observes
 	// ConnClosing for an orderly local close, ConnDraining for a peer close,
 	// and ConnClosed for forced termination.
+	// The connection's CloseCause identifies the error code space and origin.
+	// An attached HandshakeFlight has already retired ordinary output.
 	// Closing from a stream callback ends stream delivery immediately.
 	// The reason is borrowed for this call with capacity equal to its length.
 	OnConnectionClose(conn *ConnState, errCode uint64, reason []byte)

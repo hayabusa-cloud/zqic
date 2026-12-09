@@ -289,25 +289,27 @@ func (s *Scheduler) keepDatagrams(n int) {
 // attached connection enters ConnClosing and notifies its handler once with
 // the original reason. Draining and closed connections stay silent.
 func (s *Scheduler) EnqueueConnectionClose(errorCode uint64, reason []byte) {
-	s.enqueueClose(errorCode, reason, false)
+	if s.enqueueClose(schedClose{errorCode: errorCode, reason: reason}) && s.conn != nil {
+		s.conn.notifyClose(TransportCloseError{Code: TransportError(errorCode)}, errorCode, reason)
+	}
 }
 
-func (s *Scheduler) enqueueClose(errorCode uint64, reason []byte, application bool) {
-	if errorCode > MaxVarint || s.conn != nil && s.conn.closing() {
-		return
+// The owner finishes retiring its packet spaces before it calls the handler.
+func (s *Scheduler) enqueueClose(frame schedClose) bool {
+	if frame.errorCode > MaxVarint || s.conn != nil && s.conn.closing() {
+		return false
 	}
-	closeFrame := &schedClose{application: application, errorCode: errorCode}
-	if s.conn == nil || closeFrame.reasonFits(len(reason), MaxDatagramSize) {
-		closeFrame.reason = slices.Clone(reason)
+	if s.conn != nil && !frame.reasonFits(len(frame.reason), MaxDatagramSize) {
+		frame.reason = nil
+	} else {
+		frame.reason = slices.Clone(frame.reason)
 	}
 	s.discardOutput()
-	s.close = closeFrame
+	s.close = new(frame)
 	if c := s.conn; c != nil {
 		c.State = ConnClosing
-		if c.handler != nil {
-			c.handler.OnConnectionClose(&c.State, errorCode, slices.Clip(reason))
-		}
 	}
+	return true
 }
 
 func (s *Scheduler) discardOutput() {

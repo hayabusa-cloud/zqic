@@ -31,9 +31,12 @@ if err != nil {
 }
 defer rt.Shutdown()
 
-addr := &sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4433}
-socket, err := sock.ListenUDP("udp4", addr)
+socket, err := sock.NewNetUDPSocket(false)
 if err != nil {
+	return err
+}
+if err := socket.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 4433)); err != nil {
+	_ = socket.Close()
 	return err
 }
 if err := svc.BindFD(socket.FD().Raw()); err != nil {
@@ -42,14 +45,14 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-After `BindFD` succeeds, the service owns the socket and the runtime closes it at shutdown. Prepare TLS before entering the event loop, then call `Accept` once for the next client. `PrepareOpening` requires a stack compiler with `crypto/tls.QUICConn.PrepareOwner`.
+After `BindFD` succeeds, the service owns the socket until the runtime shuts down. Call `PrepareOpening` before entering the event loop. `Accept` reserves a slot for the next client, and `rt.Run` drives the TLS handshake.
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
 	TLS:  serverTLS,
-	OnEstablished: func(_ zqic.ConnRef, state tls.ConnectionState) {
+	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
 	},
@@ -115,7 +118,7 @@ From a `zqic` checkout, the first command runs the socket example and both outco
 
 ```sh
 go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-ZQIC_REQUIRE_OWNER_TLS=1 go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
 [Verification](agents/verification.md) · [Packet protection](protection.md) · [MIT](LICENSE)

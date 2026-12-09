@@ -89,7 +89,7 @@ func (o *tlsOpening) notify(err error) {
 }
 
 func (o *tlsOpening) handle(err error, now time.Time) {
-	if err == nil || err == iox.ErrWouldBlock {
+	if err == nil || err == iox.ErrWouldBlock || err == errOpeningWithdrawn {
 		return
 	}
 	h := o.h
@@ -143,69 +143,84 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 		}
 		if s.path.Local.IsValid() {
 			if matchesOpeningPath(s.path, path) && len(wire) <= int(o.localParams.MaxUDPPayloadSize) {
-				o.input(dst, wire, path, now, dest, len(wire))
+				o.input(dst, wire, path, now)
 				o.ref.wake()
 			}
 			return true
 		}
 	}
-	if binary.BigEndian.Uint32(wire[1:5]) != Version1 || wire[0]&0xf0 != 0xc0 || len(wire) < MaxDatagramSize || dest.Len() < 8 {
+	if binary.BigEndian.Uint32(wire[1:5]) != Version1 || dest.Len() < 8 {
 		return false
 	}
-	// A server's first Initials can use the client's original destination
-	// until the peer has received its first reply. Scope that ID to its path.
+	// Before receiving the server's reply, a client can also send 0-RTT
+	// packets to the original destination. Scope that ID to the bound path.
 	key := initialRoute{path, dest}
 	if o := e.initials[key]; o != nil {
 		if !o.h.SpaceDiscarded(PNSpaceInitial) && len(wire) <= int(o.localParams.MaxUDPPayloadSize) {
-			o.input(dst, wire, path, now, dest, len(wire))
+			o.input(dst, wire, path, now)
 			o.ref.wake()
 		}
 		return true
+	}
+	if len(wire) < MaxDatagramSize {
+		return false
 	}
 	i := slices.IndexFunc(e.waiting, func(o *tlsOpening) bool { return len(wire) <= int(o.localParams.MaxUDPPayloadSize) })
 	if i < 0 {
 		return false
 	}
-	accept := e.waiting[i]
-	h, part, err := ParseProtectedPacket(wire, e.cidLength)
-	if err != nil {
-		return true
-	}
-	client, server, err := InitialPacketKeys(h.DCID)
-	if err != nil {
-		return true
-	}
-	payload, pn, err := client.OpenTo(dst, part, h.PacketNumOff, -1)
-	if err != nil {
-		return true
-	}
-	accept.original = dest
-	accept.peer, _ = NewConnID(h.SCID)
-	e.slots[accept.ref.slot].path = path
-	e.initials[key] = accept
-	e.waiting = slices.Delete(e.waiting, i, i+1)
-	err = accept.start(client, server, now)
-	if err == nil || err == iox.ErrWouldBlock {
-		accept.h.RecordReceived(uint64(len(part)))
-		accept.largest[0] = pn
-		err = accept.h.Receive(PNSpaceInitial, pn, payload, now)
-		if err == nil {
-			err = accept.drive(now)
+	d := coalescedDatagram{remaining: wire, shortCIDLen: e.cidLength}
+	var client, server *PacketKeys
+	for h, part := range d.clientInitials {
+		if client == nil {
+			var err error
+			client, server, err = InitialPacketKeys(h.DCID)
+			if err != nil {
+				return true
+			}
 		}
+		payload, pn, err := client.OpenTo(dst, part, h.PacketNumOff, -1)
+		if err != nil {
+			continue
+		}
+		accept := e.waiting[i]
+		accept.original = dest
+		accept.peer, _ = NewConnID(h.SCID)
+		e.slots[accept.ref.slot].path = path
+		e.initials[key] = accept
+		e.waiting = slices.Delete(e.waiting, i, i+1)
+		err = accept.start(client, server, now)
+		if err == nil || err == iox.ErrWouldBlock {
+			accept.creditDatagram(wire)
+			accept.largest[0] = pn
+			err = accept.h.Receive(PNSpaceInitial, pn, payload, now)
+			if err == nil {
+				err = accept.drive(now)
+			}
+		}
+		accept.handle(err, now)
+		if accept.q != nil && len(d.remaining) != 0 {
+			accept.inputPackets(dst, d, path, now, len(wire))
+		}
+		accept.ref.wake()
+		return true
 	}
-	accept.handle(err, now)
-	if accept.q != nil && len(part) < len(wire) {
-		accept.input(dst, wire[len(part):], path, now, dest, len(wire))
-	}
-	accept.ref.wake()
 	return true
 }
 
-func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time, destination ConnID, udpSize int) {
+func (o *tlsOpening) creditDatagram(wire []byte) {
+	if !o.h.amp.IsValidated() {
+		_, _, received := coalescedPayload(wire, o.local.Len())
+		o.h.RecordReceived(uint64(received))
+	}
+}
+
+func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time) {
 	if o.h == nil || o.expire(now) {
 		return
 	}
-	if len(wire) == udpSize && len(wire) >= 7 && IsLongHeader(wire[0]) && o.cfg.Role == ClientRole {
+	o.creditDatagram(wire)
+	if o.cfg.Role == ClientRole {
 		version := binary.BigEndian.Uint32(wire[1:5])
 		switch {
 		case version == 0:
@@ -224,15 +239,12 @@ func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time, d
 			return
 		}
 	}
-	for len(wire) > 0 {
-		h, part, err := ParseProtectedPacket(wire, o.local.Len())
-		if err != nil {
-			return
-		}
-		wire = wire[len(part):]
-		if !bytes.Equal(h.DCID, destination.Bytes()) {
-			continue
-		}
+	d := coalescedDatagram{remaining: wire, shortCIDLen: o.local.Len()}
+	o.inputPackets(dst, d, path, now, len(wire))
+}
+
+func (o *tlsOpening) inputPackets(dst []byte, d coalescedDatagram, path DatagramPath, now time.Time, udpSize int) {
+	for h, part := range d.packets {
 		if h.Form == HeaderShort {
 			if o.h.application != nil {
 				ref, err := o.ref.ep.OpenPacket(dst, part, path, now)
@@ -242,7 +254,7 @@ func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time, d
 			}
 			return
 		}
-		if h.Version != Version1 || part[0]&0x40 == 0 {
+		if h.Version != Version1 {
 			continue
 		}
 		initial := h.Type == PacketInitial
@@ -285,7 +297,6 @@ func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time, d
 			o.retry = nil
 		}
 		o.largest[space] = max(o.largest[space], pn)
-		o.h.RecordReceived(uint64(len(part)))
 		err = o.h.Receive(space, pn, plain, now)
 		if err == nil {
 			err = o.drive(now)

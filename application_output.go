@@ -320,7 +320,7 @@ func (f *ApplicationFlight) stop(err error) {
 	c.Scheduler.discardOutput()
 	f.retireRecovery()
 	c.route.wake()
-	if notify && c.handler != nil {
+	if notify {
 		code := InternalError
 		if e, ok := err.(TransportCloseError); ok {
 			code = e.Code
@@ -329,36 +329,31 @@ func (f *ApplicationFlight) stop(err error) {
 		} else if err == ErrIdleTimeout {
 			code = NoError
 		}
-		c.handler.OnConnectionClose(&c.State, uint64(code), nil)
+		c.notifyClose(err, uint64(code), nil)
 	}
 }
 
-func (f *ApplicationFlight) beginRetirement(now time.Time, peerCode TransportError) {
+func (f *ApplicationFlight) beginRetirement(now time.Time, cause error, code uint64, reason []byte) {
 	c := f.conn
-	if c.State == ConnClosed {
-		return // an application callback aborted the flight
-	}
 	if f.closing == nil {
 		cl := newFlightClose(now, f.pto())
 		f.closing = cl
-		if local := c.Scheduler.close; local != nil {
-			code := TransportError(local.errorCode)
-			if local.application {
-				code = ApplicationError
-			}
-			cl.cause = TransportCloseError{Code: code}
+		cl.cause = cause
+		if c.State == ConnClosing {
 			cl.levels, cl.due = 1<<PNSpaceApplication, 1<<PNSpaceApplication
+			cl.trigger = c.Scheduler.close.trigger
 		}
 		if h := f.handshake; h != nil {
 			h.startClosing(cl)
 		}
 		f.retireRecovery()
-		c.route.wake()
 	}
-	if c.State == ConnDraining && !f.closing.cause.Remote {
-		f.closing.drain(peerCode)
+	if c.State == ConnDraining {
+		f.closing.drain(cause)
 		f.discardHandshake()
 	}
+	c.route.wake()
+	c.notifyClose(cause, code, reason)
 }
 
 func (f *ApplicationFlight) retireRecovery() {

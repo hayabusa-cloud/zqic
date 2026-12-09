@@ -139,6 +139,65 @@ func TestServerRetryOpening(t *testing.T) {
 	}
 }
 
+func TestServerRetryCoalescedInitial(t *testing.T) {
+	path, at := retryPath(), time.Unix(20, 0)
+	original, client, other := retryCID("original"), retryCID("client"), retryCID("other-id")
+	ping := []byte{byte(zqic.FramePing)}
+	t.Run("issue", func(t *testing.T) {
+		l := newRetryListener(t, 1)
+		wire := serverTestInitial(t, original, other, []byte("token"), ping, 0, 400)
+		wire = append(wire, serverTestInitial(t, other, other, nil, ping, 0, 400)...)
+		wire = append(wire, serverTestInitial(t, original, client, nil, ping, 1, 400)...)
+		retry := retryCID("retry")
+		reply, err := l.Issue(make([]byte, 256), wire, path, retry, at)
+		if err != nil || reply == nil {
+			t.Fatal("Retry for later tokenless Initial", err)
+		}
+		check, err := zqic.NewRetryIntegrity(zqic.Version1, make([]byte, 256))
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, err := check.Verify(reply, original, client)
+		if err != nil || !bytes.Equal(h.SCID, retry.Bytes()) {
+			t.Fatal("Retry destination and client identity", err)
+		}
+	})
+	t.Run("accept", func(t *testing.T) {
+		l := newRetryListener(t, 1)
+		var retry zqic.ConnID // A zero-length first destination still selects one route.
+		token := serverTestToken(t, l, at, path, original, client, retry)
+		otherToken := serverTestToken(t, l, at, path, original, client, other)
+		wire := serverTestInitial(t, retry, client, token, ping, 6, 200)
+		wire[len(wire)-1] ^= 1
+		wire = append(wire, serverTestInitial(t, other, client, otherToken, ping, 0, 200)...)
+		wire = append(wire, serverTestInitial(t, retry, client, token, cryptoAt(0, "tls"), 7, 650)...)
+		end := len(wire)
+		wire = append(wire, serverTestInitial(t, retry, client, token, ping, 8, 150)...)
+		local := retryCID("server")
+		scratch := make([]byte, 650-16)
+		if o, err := l.Accept(scratch[:len(scratch)-1], wire, path, local, at); err != io.ErrShortBuffer || o.Flight != nil {
+			t.Fatal("short scratch at later Initial", err)
+		}
+		o, err := l.Accept(scratch, wire, path, local, at)
+		if err != nil || o.Flight == nil || o.PacketLen != end || o.PacketNumber != 7 || o.RetrySCID != retry {
+			t.Fatal("admitted Initial and continuation offset", o, err)
+		}
+		if got := o.Flight.ReadCrypto(zqic.PNSpaceInitial); string(got) != "tls" {
+			t.Fatalf("admitted CRYPTO = %q", got)
+		}
+		h, next, err := zqic.ParseProtectedPacket(wire[o.PacketLen:], 0)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if _, pn, err := o.InitialReadKey.OpenTo(scratch, next, h.PacketNumOff, o.PacketNumber); err != nil || pn != 8 {
+			t.Fatal("packet after the admitted Initial", pn, err)
+		}
+		if o, err := l.Accept(scratch, wire, path, local, at); o.Flight != nil || err != nil {
+			t.Fatal("duplicate return", err)
+		}
+	})
+}
+
 func TestServerRetryScopeAndNonConsumingFailures(t *testing.T) {
 	l := newRetryListener(t, 1)
 	path, at := retryPath(), time.Unix(20, 0)

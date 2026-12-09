@@ -31,9 +31,12 @@ if err != nil {
 }
 defer rt.Shutdown()
 
-addr := &sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4433}
-socket, err := sock.ListenUDP("udp4", addr)
+socket, err := sock.NewNetUDPSocket(false)
 if err != nil {
+	return err
+}
+if err := socket.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 4433)); err != nil {
+	_ = socket.Close()
 	return err
 }
 if err := svc.BindFD(socket.FD().Raw()); err != nil {
@@ -42,14 +45,14 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-Si `BindFD` tiene éxito, el servicio toma posesión del socket y el entorno de ejecución lo cierra al detenerse. Prepara TLS antes de entrar en el bucle de eventos y llama una vez a `Accept` para esperar al siguiente cliente. `PrepareOpening` requiere un compilador de la pila que incluya `crypto/tls.QUICConn.PrepareOwner`.
+Si `BindFD` tiene éxito, el socket queda a cargo del servicio hasta que se detiene el entorno de ejecución. Llama a `PrepareOpening` antes de entrar en el bucle de eventos. `Accept` reserva una plaza para el siguiente cliente y `rt.Run` se encarga de la negociación TLS.
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
 	TLS:  serverTLS,
-	OnEstablished: func(_ zqic.ConnRef, state tls.ConnectionState) {
+	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
 	},
@@ -115,7 +118,7 @@ Desde una copia del repositorio `zqic`, el primer comando ejecuta el ejemplo del
 
 ```sh
 go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-ZQIC_REQUIRE_OWNER_TLS=1 go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
 [Verificación](agents/verification.md) · [Protección de paquetes](protection.md) · [MIT](LICENSE)

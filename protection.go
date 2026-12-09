@@ -155,12 +155,19 @@ func InitialPacketKeys(dcid []byte) (client, server *PacketKeys, err error) {
 }
 
 func expandQUICLabel(h func() hash.Hash, secret []byte, label string, size int) ([]byte, error) {
-	var info [64]byte
+	return expandTLSLabel(h, secret, label, nil, size)
+}
+
+// Internal labels and contexts fit the longest supported transcript (SHA-384).
+func expandTLSLabel(h func() hash.Hash, secret []byte, label string, context []byte, size int) ([]byte, error) {
+	var info [96]byte
 	binary.BigEndian.PutUint16(info[:2], uint16(size))
 	info[2] = byte(6 + len(label))
 	n := 3 + copy(info[3:], "tls13 ")
 	n += copy(info[n:], label)
-	return hkdf.Expand(h, secret, string(info[:n+1]), size)
+	info[n] = byte(len(context))
+	n += 1 + copy(info[n+1:], context)
+	return hkdf.Expand(h, secret, string(info[:n]), size)
 }
 
 // Seal encrypts packet's plaintext payload in place and appends its 16-byte tag.

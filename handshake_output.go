@@ -60,7 +60,7 @@ func (f *HandshakeFlight) prepare(dst []byte, now time.Time) (PreparedHandshake,
 	f.tx.paceWait = false
 	var o handshakeOutput
 	if c := f.closing; c != nil {
-		if c.cause.Remote {
+		if c.draining {
 			return PreparedHandshake{}, 0, c.cause
 		}
 		o = f.planClose(room)
@@ -117,7 +117,7 @@ func (o *handshakeOutput) levels() uint8 {
 func (f *HandshakeFlight) planClose(room int) handshakeOutput {
 	o := handshakeOutput{peer: f.peerCID}
 	c := f.closing
-	body := closeFrameHeaderSize(uint64(c.cause.Code), VarintLen(c.trigger), 0)
+	body := closeFrameHeaderSize(uint64(c.transportCode()), VarintLen(c.trigger), 0)
 	// Give the strongest available level first claim on the budget.
 	for _, space := range [...]PacketNumberSpace{PNSpaceHandshake, PNSpaceInitial} {
 		if c.due&(1<<space) == 0 {
@@ -280,7 +280,7 @@ func (f *HandshakeFlight) seal(space PacketNumberSpace, p *handshakePacket, dst 
 	if c := f.closing; c != nil {
 		body := dst[pos : len(dst)-16]
 		pb := PacketBuilder{buf: body, maxSize: len(body)}
-		if !pb.writeTransportClose(uint64(c.cause.Code), c.trigger, nil) {
+		if !pb.writeTransportClose(uint64(c.transportCode()), c.trigger, nil) {
 			return ErrInvalidTransition
 		}
 		pos += pb.Written()

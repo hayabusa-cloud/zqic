@@ -37,6 +37,7 @@ type Conn struct {
 	initiator                               StreamInitiator
 	confirmed                               bool
 	handler                                 Handler
+	closeCause                              error
 	onReadable                              func(StreamReader)
 	nextPN                                  int64
 	largestAckedPN                          int64
@@ -198,8 +199,15 @@ func (c *Conn) QueueDatagram(data []byte) error {
 }
 
 func (c *Conn) closeWithTransportError(code TransportError) {
-	c.Scheduler.EnqueueConnectionClose(uint64(code), nil)
+	// The packet owner delivers the close callback when frame processing returns.
+	c.Scheduler.enqueueClose(schedClose{errorCode: uint64(code)})
 }
+
+// CloseCause reports the first cause of connection closure. It is nil before
+// the connection starts closing and is available inside OnConnectionClose.
+// An orderly close carries an [ApplicationCloseError] or [TransportCloseError].
+// An idle timeout, stateless reset or owner abort preserves its terminal error.
+func (c *Conn) CloseCause() error { return c.closeCause }
 
 func (c *Conn) closing() bool {
 	return c.State == ConnClosing || c.State == ConnDraining || c.State == ConnClosed

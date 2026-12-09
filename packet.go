@@ -4,7 +4,10 @@
 
 package zqic
 
-import "encoding/binary"
+import (
+	"bytes"
+	"encoding/binary"
+)
 
 // PacketHeader represents a parsed QUIC packet header.
 type PacketHeader struct {
@@ -51,6 +54,43 @@ func ParseProtectedPacket(datagram []byte, shortDCIDLen int) (PacketHeader, []by
 	}
 	end := off + int(h.PayloadLen)
 	return h, datagram[:end:end], nil
+}
+
+type coalescedDatagram struct {
+	remaining   []byte
+	destination []byte
+	shortCIDLen int
+}
+
+// The first header selects the destination even if its packet is discarded.
+// Advance before yielding so a caller that accepts a packet can resume at its end.
+func (d *coalescedDatagram) packets(yield func(PacketHeader, []byte) bool) {
+	for len(d.remaining) != 0 {
+		h, part, err := ParseProtectedPacket(d.remaining, d.shortCIDLen)
+		if err != nil {
+			return
+		}
+		d.remaining = d.remaining[len(part):]
+		if d.destination == nil {
+			d.destination = h.DCID
+		}
+		if part[0]&0x40 != 0 && bytes.Equal(h.DCID, d.destination) && !yield(h, part) {
+			return
+		}
+	}
+}
+
+// A client's minimum Initial size applies to the whole UDP payload.
+func (d *coalescedDatagram) clientInitials(yield func(PacketHeader, []byte) bool) {
+	wire := d.remaining
+	if len(wire) < MaxDatagramSize || !IsLongHeader(wire[0]) || binary.BigEndian.Uint32(wire[1:5]) != Version1 {
+		return
+	}
+	for h, part := range d.packets {
+		if h.Type == PacketInitial && h.Version == Version1 && h.PayloadLen >= 20 && !yield(h, part) {
+			return
+		}
+	}
 }
 
 // ParseLongHeader parses a QUIC v1 or v2 Initial, 0-RTT or Handshake header.

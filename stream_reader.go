@@ -85,6 +85,8 @@ func (r StreamReader) readError() error {
 // copy preserves the absolute end of a pending wait. On a live receive
 // direction, n must be positive and fit the ring and stream offset range.
 // Otherwise Readable returns ErrOutOfWindow and preserves the previous wait.
+// A connection close ends the wait. Handle it in OnConnectionClose, where
+// [ApplicationFlight.CloseCause] identifies the cause.
 func (r StreamReader) Readable(n int) error {
 	if err := r.readError(); err != nil {
 		return err

@@ -9,7 +9,6 @@ package zqic_test
 import (
 	"context"
 	"fmt"
-	"net"
 
 	"code.hybscloud.com/iox"
 	"code.hybscloud.com/sock"
@@ -42,8 +41,12 @@ func ExampleService_BindFD() {
 		}
 	}()
 
-	socket, err := sock.ListenUDP("udp4", &sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	socket, err := sock.NewNetUDPSocket(false)
 	if err != nil {
+		panic(err)
+	}
+	if err := socket.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)); err != nil {
+		_ = socket.Close()
 		panic(err)
 	}
 	if err := svc.BindFD(socket.FD().Raw()); err != nil {

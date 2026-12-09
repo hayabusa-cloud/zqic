@@ -121,7 +121,8 @@ func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time
 	}
 	if delivered > 0 {
 		b := t.bbr.controller
-		b.ack(delivered, newestSent.Sub(b.flightStart), now, &t.bbr.samples[newestSlot])
+		sample := &t.bbr.samples[newestSlot]
+		b.ack(delivered, newestSent.Sub(b.flightStart), now, sample, sample.delivered >= b.nextRoundDel)
 	}
 	t.pruneTimes()
 	return ack

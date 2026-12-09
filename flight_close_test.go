@@ -197,6 +197,16 @@ func TestUnconfirmedCloseProjection(t *testing.T) {
 			if err != nil {
 				t.Fatal(err)
 			}
+			var first error = zqic.ApplicationCloseError{Code: code}
+			if mode == "transport" {
+				first = zqic.TransportCloseError{Code: code}
+			}
+			if f.CloseCause() != first || f.Err() != nil {
+				t.Fatal("application close observation", f.CloseCause(), f.Err())
+			}
+			if _, err := c.f.WriteCrypto(zqic.PNSpaceHandshake, nil); err != first {
+				t.Fatal("opening flight close observation", err)
+			}
 			var buf [1200]byte
 			if mode != "confirmed" {
 				p, b := prepareHandshake(t, c.f, buf[:], now)
@@ -213,6 +223,9 @@ func TestUnconfirmedCloseProjection(t *testing.T) {
 					}
 					if next, ok := f.NextDeadline(now); !ok || next != expiry {
 						t.Fatal("extended retirement")
+					}
+					if _, err := c.f.WriteCrypto(zqic.PNSpaceHandshake, nil); err != remote || f.CloseCause() != first {
+						t.Fatal("crossed close observations", err, f.CloseCause())
 					}
 					if _, _, err = f.Prepare(buf[:], now); err != zqic.ErrInvalidTransition {
 						t.Fatal("draining output", err)
@@ -241,6 +254,230 @@ func TestUnconfirmedCloseProjection(t *testing.T) {
 			appSent(t, appPublish(t, p, now), len(b))
 		})
 	}
+}
+
+func TestPeerApplicationCloseRetiresOpening(t *testing.T) {
+	c, _ := handshakePeers(t, 64)
+	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil)
+	cfg.Handshake = c.f
+	cfg.PeerCID, _ = zqic.NewConnID([]byte("server01"))
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	want := zqic.ApplicationCloseError{Code: 7, Remote: true}
+	if err := f.Receive(0, []byte{0x1d, 7, 0}, now); err != nil {
+		t.Fatal(err)
+	}
+	until, ok := f.NextDeadline(now)
+	if !ok {
+		t.Fatal("missing drain deadline")
+	}
+	for _, at := range []time.Time{now, until} {
+		f.Service(at)
+		if _, err := c.f.WriteCrypto(zqic.PNSpaceHandshake, nil); err != want || f.CloseCause() != want || f.Err() != nil {
+			t.Fatal("peer close across retirement", err, f.CloseCause(), f.Err())
+		}
+	}
+}
+
+func TestCloseCallbackRetiresHandshake(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name string
+		want error
+	}{
+		{"local application", zqic.ApplicationCloseError{Code: 7}},
+		{"local transport", zqic.TransportCloseError{Code: 7}},
+		{"stream state error", zqic.TransportCloseError{Code: zqic.StreamStateError}},
+		{"peer application", zqic.ApplicationCloseError{Code: 7, Remote: true}},
+		{"peer handshake", zqic.TransportCloseError{Code: 7, Remote: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			c, _ := handshakePeers(t, 64)
+			handler := &closeObserver{}
+			cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), handler)
+			cfg.Handshake = c.f
+			cfg.PeerCID, _ = zqic.NewConnID([]byte("server01"))
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			writeHandshake(t, c.f, zqic.PNSpaceHandshake, "queued")
+			var buf [1200]byte
+			p, _ := prepareHandshake(t, c.f, buf[:], now)
+			if !p.Eligible() {
+				t.Fatal("ordinary Handshake draft should be eligible before close")
+			}
+			calls := 0
+			var until time.Time
+			handler.notify = func(state zqic.ConnState, _ uint64, _ []byte) {
+				calls++
+				if c.f.State() != state || f.CloseCause() != tc.want {
+					t.Errorf("opening state %v, callback state %v, cause %v", c.f.State(), state, f.CloseCause())
+				}
+				if p.Eligible() {
+					t.Error("ordinary Handshake draft is still eligible")
+				}
+				if n, err := c.f.WriteCrypto(zqic.PNSpaceHandshake, []byte("more")); n != 0 || err != tc.want {
+					t.Errorf("Handshake write = (%d, %v), want (0, %v)", n, err, tc.want)
+				}
+				until, _ = f.NextDeadline(now)
+				at, ok := c.f.NextDeadline()
+				if !ok || !at.Equal(until) || !until.After(now) {
+					t.Errorf("opening deadline %v, application deadline %v", at, until)
+				}
+			}
+			var wantResult error
+			switch tc.name {
+			case "local application":
+				err = f.Close(7, nil, now)
+			case "local transport":
+				err = c.f.CloseTransport(7, now)
+			case "stream state error":
+				// MAX_STREAM_DATA names a local stream the client has yet to open.
+				err = f.Receive(0, []byte{byte(zqic.FrameMaxStreamData), 0, 1}, now)
+				wantResult = tc.want
+			case "peer application":
+				err = f.Receive(0, []byte{byte(zqic.FrameApplicationClose), 7, 0}, now)
+			case "peer handshake":
+				err = c.f.Receive(zqic.PNSpaceHandshake, 0, []byte{byte(zqic.FrameConnectionClose), 7, 0, 0}, now)
+				wantResult = tc.want
+			}
+			if calls != 1 || err != wantResult {
+				t.Fatalf("close callbacks %d, result %v, want %v", calls, err, wantResult)
+			}
+			at, ok := f.NextDeadline(now)
+			if !ok || !at.Equal(until) || p.Abandon() != nil {
+				t.Fatal("retirement changed after the handler returned")
+			}
+		})
+	}
+}
+
+func TestCloseCallbackSettlesHandshakeSend(t *testing.T) {
+	c, peer := handshakePeers(t, 64)
+	handler := &closeObserver{}
+	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), handler)
+	cfg.Handshake = c.f
+	cfg.PeerCID, _ = zqic.NewConnID([]byte("server01"))
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	var buf [1200]byte
+	writeHandshake(t, c.f, zqic.PNSpaceHandshake, "in the host")
+	p, b := prepareHandshake(t, c.f, buf[:], now)
+	attempt := publishHandshake(t, p, now)
+
+	// HANDSHAKE_DONE is permitted only at 1-RTT. The close identifies that frame.
+	const trigger = zqic.FrameHandshakeDone
+	calls := 0
+	handler.notify = func(_ zqic.ConnState, _ uint64, _ []byte) {
+		calls++
+		sentHandshake(t, attempt, len(b))
+		if n := f.BytesInFlight(); n != 0 {
+			t.Errorf("settled Handshake send charged %d bytes after closing", n)
+		}
+		p, closePacket := prepareHandshake(t, c.f, buf[:], now)
+		checkOpeningClose(t, closePacket, peer, zqic.ProtocolViolation, uint64(trigger), zqic.PacketHandshake)
+		sentHandshake(t, publishHandshake(t, p, now), len(closePacket))
+	}
+	err = c.f.Receive(zqic.PNSpaceHandshake, 0, []byte{byte(trigger)}, now)
+	if calls != 1 || err != (zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+		t.Fatalf("close callbacks %d, result %v", calls, err)
+	}
+	if _, err := attempt.Release(zqic.DatagramSent, len(b)); err != zqic.ErrInvalidTransition {
+		t.Fatal("second release", err)
+	}
+}
+
+func TestApplicationTransportCloseTrigger(t *testing.T) {
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		name    string
+		payload []byte
+		code    zqic.TransportError
+		trigger zqic.FrameType
+	}{
+		{"stream state", []byte{0x01, 0x11, 0, 1}, zqic.StreamStateError, zqic.FrameMaxStreamData},
+		{"ACK", []byte{0x02, 0, 0, 0, 0}, zqic.ProtocolViolation, zqic.FrameACK},
+		{"ACK_ECN", []byte{0x03, 0, 0, 0, 0, 0, 0, 0}, zqic.ProtocolViolation, zqic.FrameACKECN},
+		{"CID retirement", []byte{0x19, 0}, zqic.ProtocolViolation, zqic.FrameRetireConnectionID},
+		{"extension", []byte{0x1f}, zqic.FrameEncodingError, zqic.FrameImmediateACK},
+		{"incomplete body", []byte{0x10}, zqic.FrameEncodingError, zqic.FrameMaxData},
+		{"unknown type", zqic.AppendVarint(nil, zqic.MaxVarint), zqic.FrameEncodingError, zqic.MaxVarint},
+		{"incomplete type", []byte{0xc0}, zqic.FrameEncodingError, 0},
+		{"empty packet", nil, zqic.ProtocolViolation, 0},
+		{"incomplete suffix after stream error", []byte{0x11, 0, 1, 0x10}, zqic.StreamStateError, zqic.FrameMaxStreamData},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := new(closeObserver)
+			f := appFlight(t, zqic.ClientRole, appParams(), appParams(), h)
+			peer := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			calls := 0
+			h.notify = func(state zqic.ConnState, code uint64, _ []byte) {
+				calls++
+				if state != zqic.ConnClosing || code != uint64(tc.code) {
+					t.Fatalf("close callback state %v, code %#x", state, code)
+				}
+				var wire, scratch [1200]byte
+				draft, b := appPrepare(t, f, wire[:], now)
+				body, _, err := peer.OpenTo(scratch[:], b, 1, now, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				fr, _, err := zqic.ParseFrame(body)
+				if err != nil || fr.Type != zqic.FrameConnectionClose || fr.ErrorCode != code || fr.FrameTypeVal != uint64(tc.trigger) {
+					t.Errorf("close body %x, want code %#x and frame %#x, err %v", body, code, tc.trigger, err)
+				}
+				appSent(t, appPublish(t, draft, now), len(b))
+			}
+			want := zqic.TransportCloseError{Code: tc.code}
+			wire := sealApplicationPacket(t, peer, "", 0, tc.payload)
+			var scratch [1200]byte
+			wire[len(wire)-1] ^= 1
+			if err := f.OpenPacket(scratch[:], wire, 1, now); err != zqic.ErrPacketProtection || f.CloseCause() != nil || calls != 0 {
+				t.Fatalf("unverified packet returned %v, cause %v, callbacks %d", err, f.CloseCause(), calls)
+			}
+			wire[len(wire)-1] ^= 1
+			if err := f.OpenPacket(scratch[:], wire, 1, now); err != want || f.CloseCause() != want || calls != 1 {
+				t.Fatalf("authenticated packet returned %v, cause %v, callbacks %d", err, f.CloseCause(), calls)
+			}
+		})
+	}
+}
+
+func TestDeferredACKCloseTrigger(t *testing.T) {
+	client, server := handshakePeers(t, 64)
+	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil)
+	cfg.Handshake = client.f
+	cfg.PeerCID, _ = zqic.NewConnID([]byte("server01"))
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	if err := f.QueueDatagram([]byte("pending")); err != nil {
+		t.Fatal(err)
+	}
+	var buf [1200]byte
+	p, _ := appPrepare(t, f, buf[:], now)
+	a := appPublish(t, p, now)
+	feedback := []byte{byte(zqic.FramePing), byte(zqic.FrameACKECN), 0, 0, 0, 0, 0, 0, 0}
+	if err := f.Receive(0, feedback, now); err != nil || f.CloseCause() != nil {
+		t.Fatal("feedback before send completion", err, f.CloseCause())
+	}
+	clear(feedback)
+	want := zqic.TransportCloseError{Code: zqic.ProtocolViolation}
+	if retry, err := a.Release(zqic.DatagramUnsent, 0); err != want || retry.Eligible() || f.CloseCause() != want {
+		t.Fatal("feedback after zero-byte send", err, retry.Eligible(), f.CloseCause())
+	}
+	p, wire := prepareHandshake(t, client.f, buf[:], now)
+	checkOpeningClose(t, wire, server, want.Code, uint64(zqic.FrameACKECN), zqic.PacketHandshake)
+	sentHandshake(t, publishHandshake(t, p, now), len(wire))
 }
 
 func TestApplicationCloseReasonCapacity(t *testing.T) {

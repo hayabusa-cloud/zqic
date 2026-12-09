@@ -2,28 +2,36 @@
 // Use of this source code is governed by a MIT-style
 // license that can be found in the LICENSE file.
 
-// Package zqic provides QUIC transport for the urex ecosystem on Go 1.27
-// and later. On supported Linux architectures, Service opens and drives
-// connections on one io_uring-backed UDP socket.
+// Package zqic runs QUIC connections on the urex event loop. On supported
+// Linux architectures, a [Service] shares one io_uring-backed UDP socket
+// across connections.
 //
-// The core wire format follows RFC 9000 (QUIC Transport), RFC 9001
-// (QUIC-TLS), and RFC 9002 (Loss Detection and Congestion Control), with
-// guarded support for active QUIC extensions. Frame parse and encode helpers
-// use caller-owned buffers and keep their verified hot paths allocation-free.
+// Call [PrepareOpening] with the TLS configuration for one client or server,
+// then pass the result to [Service.Dial] or [Service.Accept]. The urex owner
+// drives the TLS 1.3 handshake, packet I/O and deadlines. When the local
+// handshake completes, OnEstablished receives the negotiated [PeerState]
+// and a connection reference. Use [ConnRef.Flight] to open streams or queue
+// DATAGRAMs. A client can write at this point.
+// [ApplicationFlight.HandshakeConfirmed] reports when the client has
+// received confirmation from the server.
+// [Service.Append] checks the caller's grant before each write attempt.
 //
-// PacketKeys provides QUIC v1 AES packet protection. ApplicationKeys updates
-// 1-RTT keys in both directions from caller-supplied TLS traffic secrets.
-// PrepareOpening provisions TLS for one Service.Dial or Service.Accept on a
-// stack compiler with crypto/tls.QUICConn.PrepareOwner. Endpoint routes established
-// connections, validates changes of client UDP port, and schedules addressed
-// output and deadlines. Service.Adopt takes an externally authenticated flight
-// after its opening packet spaces retire. Service can guard each stream append.
-// HandshakeFlight carries Initial and Handshake CRYPTO. ApplicationFlight
-// sends and receives protected 1-RTT streams, DATAGRAMs and post-handshake
-// CRYPTO. The two flights can share one validated path and settle each send
-// against its host result. Conn.Tick serves synchronous plaintext callers.
+// [Service.Adopt] takes over an externally authenticated flight on a validated
+// path once its opening packet spaces have retired and its last send has
+// settled. [Endpoint] routes established connections, validates changes of
+// client UDP port and schedules output and deadlines on a shared socket.
 //
-// For recovery, use one SentPacketTracker per packet-number space.
-// LossDetector estimates RTT and identifies lost packets. The caller supplies
-// send and feedback events to a NewReno or BBR controller for each path.
+// The transport follows RFCs 9000, 9001 and 9002 and supports negotiated
+// extensions. Frame parsing and encoding use caller-owned buffers, including
+// allocation-free paths for ACK frames. [PacketKeys] provides QUIC v1 AES
+// protection. [ApplicationKeys] updates 1-RTT keys from directional TLS
+// traffic secrets.
+// [HandshakeFlight] carries Initial and Handshake CRYPTO. [ApplicationFlight]
+// carries protected streams, DATAGRAMs and post-handshake CRYPTO. The flights
+// can share a validated path and settle each send against its host result.
+// [Conn.Tick] builds plaintext packets for synchronous callers.
+//
+// For recovery, use one [SentPacketTracker] per packet-number space.
+// [LossDetector] estimates RTT and identifies lost packets. Supply send and
+// feedback events to a [NewReno] or [BBR] controller for each path.
 package zqic

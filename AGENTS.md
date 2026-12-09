@@ -2,10 +2,11 @@
 
 ## Package role
 
-Go callers import `code.hybscloud.com/zqic` on Go 1.27 or later. On Linux, `Service` opens QUIC v1 connections on one urex UDP socket using prepared TLS. The owner handles packet input, physical sends, deadlines and guarded writes. Callers with an independently authenticated flight can use `Adopt` after retiring its opening packet spaces and settling its last host send. [Running on urex](transport.md#running-on-urex) · [Module](go.mod)
+Import `code.hybscloud.com/zqic` on Go 1.27 or later. On Linux, bind a UDP socket to `Service`, call `PrepareOpening` for a client or server, then pass the preparation to `Service.Dial` or `Service.Accept`. The urex owner drives TLS, packet I/O, deadlines and guarded writes. In `OnEstablished`, use `ref.Flight()` to open streams or queue negotiated DATAGRAMs. [Running on urex](transport.md#running-on-urex) · [Module](go.mod)
 
 | Working on | Start here |
 | --- | --- |
+| Taking over a connection authenticated elsewhere | [Service handoff](transport.md#adopting-an-established-connection) |
 | Packet boundaries, keys and buffer lifetimes | [Packet protection](protection.md) |
 | Streams, DATAGRAM, paths and deadlines | [Driving a connection](transport.md) |
 | Requests, pushes and priorities | [HTTP/3 exchanges](http3.md) |
@@ -27,4 +28,4 @@ GOWORK=off go vet ./...
 GOWORK=off go test -race ./...
 ```
 
-The verification guide gives the Linux prerequisites and focused checks for packet input, guarded writes and path selection. [Verification](agents/verification.md)
+The verification guide gives Linux host prerequisites and focused checks for TLS openings, packet input, guarded writes and path selection. [Verification](agents/verification.md)

@@ -175,7 +175,7 @@ func (f *ApplicationFlight) dropPath(p *endpointPath, now time.Time) {
 		if e.path == p.id {
 			c.RemoteCIDs.Retire(e.seqNum)
 			if !c.queueRemoteRetireConnectionID(e.seqNum) {
-				f.protocolError(ConnectionIDLimitError, now)
+				f.protocolError(ConnectionIDLimitError, 0, now)
 				return
 			}
 		}

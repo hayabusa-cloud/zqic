@@ -93,9 +93,9 @@ func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin pa
 		case ErrPacketProtection, ErrPacketHeader, ErrPacketTruncated:
 			return false, err
 		case ErrReservedBits:
-			return true, f.protocolError(ProtocolViolation, now)
+			return true, f.protocolError(ProtocolViolation, 0, now)
 		case ErrKeyUpdate:
-			return true, f.protocolError(KeyUpdateError, now)
+			return true, f.protocolError(KeyUpdateError, 0, now)
 		case ErrKeyLimit:
 			f.stop(err)
 			return false, err
@@ -146,8 +146,7 @@ func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigi
 			f.paths.active.amp.add(origin.credit)
 		}
 		if fr, ok := closingFrame(payload, true); ok {
-			c.receiveClose(&ParsedFrame{ErrorCode: fr.ErrorCode, Reason: fr.ReasonPhrase})
-			f.beginRetirement(now, TransportError(fr.ErrorCode))
+			f.receivePeerClose(&fr, now)
 		} else {
 			cl.heard(now)
 		}
@@ -164,7 +163,7 @@ func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigi
 
 func (f *ApplicationFlight) processInput(pn int64, payload []byte, origin packetOrigin, now time.Time) error {
 	if len(payload) == 0 {
-		return f.protocolError(ProtocolViolation, now)
+		return f.protocolError(ProtocolViolation, 0, now)
 	}
 	var path *endpointPath
 	if f.conn.initiator == StreamInitServer && !f.conn.closing() {
@@ -173,20 +172,25 @@ func (f *ApplicationFlight) processInput(pn int64, payload []byte, origin packet
 	return f.frames(payload, pn, origin, path, now, false)
 }
 
-func (f *ApplicationFlight) protocolError(code TransportError, now time.Time) error {
-	f.conn.closeWithTransportError(code)
-	f.beginRetirement(now, 0)
+func (f *ApplicationFlight) protocolError(code TransportError, trigger FrameType, now time.Time) error {
+	if f.conn.Scheduler.enqueueClose(schedClose{errorCode: uint64(code), trigger: uint64(trigger)}) {
+		f.retireLocalClose(now, nil)
+	}
+	if f.err != nil {
+		return f.err
+	}
 	return TransportCloseError{Code: code}
 }
 
-func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) error {
+// acknowledge applies feedback only when every acknowledged number could have been sent.
+func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) bool {
 	c := f.conn
 	if ack.LargestAcked >= c.nextPN || f.tx.phase != 0 && AckContains(ack, f.draft.pn) {
-		return f.protocolError(ProtocolViolation, now)
+		return false
 	}
 	for _, r := range ack.RangesView() {
 		if f.skipped.overlaps(r.Smallest, r.Largest) {
-			return f.protocolError(ProtocolViolation, now)
+			return false
 		}
 	}
 	if c.onACK(ack, now, nil) {
@@ -198,28 +202,27 @@ func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) error {
 		f.probe = false
 	}
 	f.keys.Acknowledge(ack.LargestAcked, now, f.pto())
-	return nil
+	return true
 }
 
 func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin, path *endpointPath, now time.Time, eliciting bool) error {
 	c := f.conn
-	var localErr error
-	for len(payload) > 0 && c.serviceErr() == nil {
+	for len(payload) > 0 && !c.applicationClosed() {
 		if payload[0] == 0 {
 			payload = payload[1:]
 			continue
 		}
-		raw, n, err := ParseFrame(payload)
+		input := payload
+		raw, n, err := ParseFrame(input)
 		if err != nil {
-			return f.protocolError(FrameEncodingError, now)
+			trigger, _ := ConsumeVarint(input)
+			return f.protocolError(FrameEncodingError, FrameType(trigger), now)
 		}
-		if c.State == ConnClosing && raw.Type != FrameConnectionClose && raw.Type != FrameApplicationClose {
-			payload = payload[n:]
-			continue
-		}
+		payload = input[n:]
 		p, err := raw.ParsedFrameWithAckStorage(f.ranges)
 		if err != nil {
-			return f.protocolError(FrameEncodingError, now)
+			f.protocolError(FrameEncodingError, raw.Type, now)
+			break
 		}
 		ack := p.ackFrame()
 		if ack != nil && ack.RangeCount > len(ack.ranges) {
@@ -227,27 +230,27 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 		}
 		if raw.Type > FrameHandshakeDone && raw.Type != FrameDatagram && raw.Type != FrameDatagramLen &&
 			!(raw.Type == FrameResetStreamAt && f.receiveResetAt) {
-			localErr = f.protocolError(FrameEncodingError, now)
-			payload = payload[n:]
-			continue
+			f.protocolError(FrameEncodingError, raw.Type, now)
+			break
 		}
 		retire := raw.Type == FrameRetireConnectionID
 		pendingCID := retire && p.Sequence != origin.localSeq && p.Sequence > f.sentCID && p.Sequence <= f.draft.largestCID
 		pendingResponse := raw.Type == FramePathResponse && f.paths != nil && f.checkPending([8]byte(p.Data))
 		if f.tx.phase == datagramPublished && (pendingCID || pendingResponse || ack != nil && AckContains(ack, f.draft.pn) || f.draft.permits(c, &p)) {
 			e := &f.early
-			e.n = copy(e.buf, payload)
+			e.n = copy(e.buf, input)
 			e.pn, e.origin, e.path, e.at, e.eliciting = pn, origin, path, now, eliciting
 			return nil
 		}
 		if ack != nil {
-			localErr = f.acknowledge(ack, now)
+			if !f.acknowledge(ack, now) {
+				c.closeWithTransportError(ProtocolViolation)
+			}
 		} else {
 			if retire && (p.Sequence == origin.localSeq || p.Sequence > f.sentCID) ||
 				raw.Type == FrameNewConnectionID && f.peer.Len() == 0 {
-				localErr = f.protocolError(ProtocolViolation, now)
-				payload = payload[n:]
-				continue
+				f.protocolError(ProtocolViolation, raw.Type, now)
+				break
 			}
 			if retire && c.route.ep != nil {
 				if cid, active := c.LocalCIDs.Find(p.Sequence); active {
@@ -255,6 +258,8 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 				}
 			}
 			switch {
+			case raw.Type == FrameConnectionClose || raw.Type == FrameApplicationClose:
+				f.receivePeerClose(&raw, now)
 			case f.paths != nil && raw.Type == FramePathChallenge:
 				if path != nil && f.paths.contains(path) {
 					c.Scheduler.enqueuePathResponse(p.Data, path.id, nil)
@@ -287,25 +292,28 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 				eliciting = true
 			}
 		}
-		if c.State == ConnClosed {
-			return f.err // a synchronous application callback can abort the route
+		if cl := c.Scheduler.close; cl != nil && c.State == ConnClosing && f.closing == nil {
+			cl.trigger = uint64(raw.Type)
+			f.retireLocalClose(now, nil)
 		}
-		if c.closing() {
-			f.beginRetirement(now, TransportError(p.ErrorCode))
-			if c.State == ConnDraining {
-				return localErr
-			}
-			if cl := c.Scheduler.close; cl != nil && !cl.application {
-				localErr = TransportCloseError{Code: TransportError(cl.errorCode)}
-			}
+	}
+	if c.State == ConnClosing {
+		// A peer close in the unprocessed suffix can still retire our reply.
+		if fr, ok := closingFrame(payload, true); ok {
+			f.receivePeerClose(&fr, now)
 		}
-		payload = payload[n:]
+	}
+	if f.err != nil {
+		return f.err // a synchronous callback can abort the route
+	}
+	if cause, ok := c.closeCause.(TransportCloseError); ok && !cause.Remote {
+		return cause
 	}
 	if !c.applicationClosed() {
 		c.AckMgr.OnPacketReceived(pn, eliciting, now)
 		f.tx.idle.received(now)
 	}
-	return localErr
+	return nil
 }
 
 func (f *ApplicationFlight) resumeInput() error {

@@ -86,16 +86,21 @@ func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceCo
 			t.Error(err)
 		}
 	})
-	ip := net.IPv4(127, 0, 0, 1)
-	if network == "udp6" {
-		ip = net.IPv6loopback
+	ipv6 := network == "udp6"
+	var local sock.Sockaddr = sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)
+	if ipv6 {
+		local = sock.NewSockaddrInet6(netip.IPv6Loopback().As16(), 0, 0)
 	}
 	for _, end := range p.ends {
-		fd, err := sock.ListenUDP(network, &sock.UDPAddr{IP: ip})
+		// Each service needs its own receiving port while both are live.
+		fd, err := sock.NewNetUDPSocket(ipv6)
 		if err != nil {
 			t.Fatal(err)
 		}
-		if err := end.BindFD(int32(fd.FD().Raw())); err != nil {
+		if err = fd.Bind(local); err == nil {
+			err = end.BindFD(fd.FD().Raw())
+		}
+		if err != nil {
 			_ = fd.Close()
 			t.Fatal(err)
 		}
@@ -140,7 +145,7 @@ func (p *servicePair) pollUntil(t testing.TB, done func() bool) {
 	until := time.Now().Add(4 * time.Second)
 	for !done() {
 		if time.Now().After(until) {
-			t.Fatal("timed out driving QUIC")
+			t.Fatalf("timed out driving QUIC between %v and %v", p.ends[0].LocalAddr(), p.ends[1].LocalAddr())
 		}
 		if err := p.runtime.Poll(); err != nil && !iox.IsWouldBlock(err) {
 			t.Fatal(err)
@@ -177,6 +182,27 @@ func (p *servicePair) writer(t testing.TB) zqic.StreamWriter {
 		t.Fatal(err)
 	}
 	return w
+}
+
+func TestServicePairOwnsDistinctPorts(t *testing.T) {
+	for _, network := range []string{"udp4", "udp6"} {
+		t.Run(network, func(t *testing.T) {
+			p := boundServicePair(t, network, 1, 0, nil)
+			if p.ends[0].LocalAddr() == p.ends[1].LocalAddr() {
+				t.Fatalf("both services bound %v", p.ends[0].LocalAddr())
+			}
+			for _, end := range p.ends {
+				addr := end.LocalAddr()
+				other, err := sock.ListenUDP(network, net.UDPAddrFromAddrPort(addr))
+				if err == nil {
+					_ = other.Close()
+					t.Errorf("a second socket bound service address %v", addr)
+				} else if !errors.Is(err, sock.ErrAddressInUse) {
+					t.Errorf("binding %v returned %v, want address in use", addr, err)
+				}
+			}
+		})
+	}
 }
 
 func TestServiceGuardedAppend(t *testing.T) {
@@ -1247,8 +1273,8 @@ func TestServiceCloseWithPendingAppend(t *testing.T) {
 		t.Fatal("closed wake", err)
 	}
 	p.pollUntil(t, func() bool { return settled != 0 && p.flights[0].State() == zqic.ConnClosed })
-	if err := p.runtime.Shutdown(); err != nil || settled != 1 {
-		t.Fatalf("retirement: %v, replies %d", err, settled)
+	if err := p.runtime.Shutdown(); err != nil || settled != 1 || p.flights[0].CloseCause() != urex.ErrClosed {
+		t.Fatalf("retirement: %v, replies %d, connection cause %v", err, settled, p.flights[0].CloseCause())
 	}
 }
 
@@ -1338,11 +1364,60 @@ func TestServiceAbortWithParkedAppend(t *testing.T) {
 			if err := p.runtime.Poll(); err != nil && !iox.IsWouldBlock(err) {
 				t.Fatal(err)
 			}
-			if calls != 1 || accepted != 4 || outcome != want {
-				t.Fatalf("retirement returned %d, %v in %d callbacks", accepted, outcome, calls)
+			if calls != 1 || accepted != 4 || outcome != want || f.CloseCause() != cause {
+				t.Fatalf("retirement returned %d, %v in %d callbacks, connection cause %v", accepted, outcome, calls, f.CloseCause())
 			}
 			if err := p.runtime.Shutdown(); err != nil || calls != 1 {
 				t.Fatal("after shutdown", calls, err)
+			}
+		})
+	}
+}
+
+func TestServiceCloseCauseWithParkedAppend(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		closer      int
+		application bool
+		want        error
+	}{
+		{"local application", 0, true, zqic.ApplicationCloseError{Code: 7}},
+		{"peer application", 1, true, zqic.ApplicationCloseError{Code: 7, Remote: true}},
+		{"local transport", 0, false, zqic.TransportCloseError{Code: 7}},
+		{"peer transport", 1, false, zqic.TransportCloseError{Code: 7, Remote: true}},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			server := appParams()
+			server.InitialMaxData = 0
+			p := newServicePairWithLimits(t, "udp4", appParams(), server, nil, 4, 1)
+			w := p.writer(t)
+			calls := 0
+			if err := p.ends[0].Append(w, []byte("abcdef"), nil, func(n int, err error) {
+				calls++
+				if n != 4 || err != tc.want {
+					t.Errorf("append = (%d, %v), want (4, %v)", n, err, tc.want)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return w.Writable() == iox.ErrWouldBlock })
+			closer := p.flights[tc.closer]
+			var err error
+			if tc.application {
+				err = closer.Close(7, nil, time.Now())
+			} else {
+				err = closer.CloseTransport(7, time.Now())
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return calls != 0 })
+			f := p.flights[0]
+			if calls != 1 || f.CloseCause() != tc.want || f.Err() != nil || p.events[0].closeCode != 7 {
+				t.Fatal("owner close", calls, f.CloseCause(), f.Err(), p.events[0].closeCode)
+			}
+			if err := p.runtime.Shutdown(); err != nil || calls != 1 || f.CloseCause() != tc.want {
+				t.Fatal("shutdown", err, calls, f.CloseCause())
 			}
 		})
 	}
@@ -1527,8 +1602,8 @@ func TestServiceExpiryBeforeAppend(t *testing.T) {
 	done := false
 	if err := p.ends[0].Append(p.writer(t), []byte("late"), nil, func(n int, err error) {
 		done = true
-		if n != 0 || !errors.Is(err, zqic.ErrIdleTimeout) {
-			t.Errorf("expired append accepted %d, error %v", n, err)
+		if n != 0 || !errors.Is(err, zqic.ErrIdleTimeout) || f.CloseCause() != zqic.ErrIdleTimeout {
+			t.Errorf("expired append accepted %d, error %v, connection cause %v", n, err, f.CloseCause())
 		}
 	}); err != nil {
 		t.Fatal(err)

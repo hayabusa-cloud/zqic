@@ -31,9 +31,12 @@ if err != nil {
 }
 defer rt.Shutdown()
 
-addr := &sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4433}
-socket, err := sock.ListenUDP("udp4", addr)
+socket, err := sock.NewNetUDPSocket(false)
 if err != nil {
+	return err
+}
+if err := socket.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 4433)); err != nil {
+	_ = socket.Close()
 	return err
 }
 if err := svc.BindFD(socket.FD().Raw()); err != nil {
@@ -42,14 +45,14 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-`BindFD` 成功后，套接字归服务所有，运行时会在关闭时释放它。进入事件循环之前，先准备 TLS，再调用一次 `Accept` 等待下一个客户端。`PrepareOpening` 需要使用提供 `crypto/tls.QUICConn.PrepareOwner` 的栈编译器。
+`BindFD` 成功后，服务持有套接字，直到运行时关闭。进入事件循环前，先调用 `PrepareOpening`。`Accept` 为下一个客户端预留一个连接名额，`rt.Run` 驱动 TLS 握手。
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
 	TLS:  serverTLS,
-	OnEstablished: func(_ zqic.ConnRef, state tls.ConnectionState) {
+	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
 	},
@@ -115,7 +118,7 @@ go get code.hybscloud.com/zqic
 
 ```sh
 go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-ZQIC_REQUIRE_OWNER_TLS=1 go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
 [验证](agents/verification.md) · [数据包保护](protection.md) · [MIT](LICENSE)

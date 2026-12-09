@@ -1,12 +1,6 @@
 # Verification
 
-On Linux, run the direct client/server checks with a stack compiler that provides `crypto/tls.QUICConn.PrepareOwner`. The command fails if the compiler lacks this method, including when you select a single opening test. The socket tests complete mutual TLS over IPv4 and IPv6, exchange protected stream data and DATAGRAMs, and check the opening deadline and error callbacks with a send still outstanding. [Public tests](../service_opening_linux_test.go)
-
-```sh
-GOWORK=off ZQIC_REQUIRE_OWNER_TLS=1 go test -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpening)' .
-```
-
-With Go 1.27 or later, run these commands from the repository root. `GOWORK=off` selects that module even when a parent directory contains a different Go workspace.
+Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` selects the checked-out module. The native service uses local UDP sockets and io_uring on Linux 6.18 or later. Allow 64 MiB of locked memory for the default ring. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. The race run needs a supported architecture, cgo and a C compiler.
 
 ```sh
 GOWORK=off go list ./...
@@ -16,9 +10,13 @@ GOWORK=off go test -cover ./...
 GOWORK=off go test -race ./...
 ```
 
-The native service tests use local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. On Linux, the race run also needs a supported architecture, cgo and a C compiler. Use a writable `GOCACHE` if necessary.
+For a TLS or service-admission change, run the opening tests on Linux. They exercise mutual TLS, streams and DATAGRAMs over IPv4 and IPv6. They also check what a client write reports when the server declines its certificate, and how deadlines and pending sends affect error callbacks. [Opening tests](../service_opening_linux_test.go)
 
-CI runs the normal and race suites on Linux amd64 and arm64 with the Go 1.27 and stable Atomix compilers selected by the pinned `urex` module. Both RFC 9001 Initial packet vectors are embedded in the test binaries, so the native jobs can run them without a checkout. Download the `zqic-coverage-<arch>-<go-version>` artifact for the Go statement coverage profile. [CI workflow](../.github/workflows/ci.yml)
+```sh
+GOWORK=off go test -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpening)' .
+```
+
+CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job uploads its statement coverage profile as `zqic-coverage-<arch>-<go-version>`. The test binaries embed the RFC 9001 client and server Initial packet vectors. [CI matrix](../.github/workflows/ci.yml)
 
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
 

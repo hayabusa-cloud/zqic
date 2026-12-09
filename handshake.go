@@ -297,7 +297,7 @@ func (f *HandshakeFlight) inputHeld() bool {
 
 func (f *HandshakeFlight) processInput(space PacketNumberSpace, pn int64, payload []byte, now time.Time) error {
 	if c := f.closing; c != nil {
-		if c.cause.Remote {
+		if c.draining {
 			return c.cause
 		}
 		if fr, ok := closingFrame(payload, false); ok {

@@ -23,6 +23,27 @@ func (e TransportCloseError) Error() string {
 	return "zqic: local transport close 0x" + strconv.FormatUint(uint64(e.Code), 16)
 }
 
+// ApplicationCloseError carries the application protocol's connection close
+// code. Remote is true when the peer sent the close.
+type ApplicationCloseError struct {
+	Code   uint64
+	Remote bool
+}
+
+func (e ApplicationCloseError) Error() string {
+	if e.Remote {
+		return "zqic: peer application close 0x" + strconv.FormatUint(e.Code, 16)
+	}
+	return "zqic: local application close 0x" + strconv.FormatUint(e.Code, 16)
+}
+
+func wireCloseError(code uint64, application, remote bool) error {
+	if application {
+		return ApplicationCloseError{Code: code, Remote: remote}
+	}
+	return TransportCloseError{Code: TransportError(code), Remote: remote}
+}
+
 // StreamResetError carries the application error code from a peer's stream reset.
 type StreamResetError struct{ Code uint64 }
 

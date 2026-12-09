@@ -8,8 +8,11 @@ package zqic_test
 
 import (
 	"crypto/tls"
+	"crypto/x509"
+	"crypto/x509/pkix"
 	"encoding/binary"
 	"errors"
+	"math/big"
 	"net"
 	"os"
 	"testing"
@@ -21,23 +24,27 @@ import (
 )
 
 func TestServiceDirectOpening(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
-	}
 	for _, network := range []string{"udp4", "udp6"} {
 		t.Run(network, func(t *testing.T) {
 			p := boundServicePair(t, network, 1, 0, func(_ zqic.ConnRef, err error) { t.Fatalf("service: %v", err) })
-			cfg := openingCredentials(t)
+			creds := [2]*tls.Config{openingCredentials(t), openingCredentials(t)}
+			creds[0].RootCAs = creds[1].RootCAs
+			creds[1].ClientCAs = creds[0].ClientCAs
 			params := appParams()
 			params.MaxUDPPayloadSize, params.MaxDatagramFrameSize = 1200, 1200
 			var order [2]int
 			for i, role := range []zqic.Role{zqic.ServerRole, zqic.ClientRole} {
 				side := 1 - i
-				open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: role, TLS: cfg, Params: &params, LocalCIDLength: 2, CryptoBufferSize: 256,
-					Handler: &p.events[side], OnEstablished: func(ref zqic.ConnRef, state tls.ConnectionState) {
+				open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: role, TLS: creds[side], Params: &params, LocalCIDLength: 2, CryptoBufferSize: 256,
+					Handler: &p.events[side], OnEstablished: func(ref zqic.ConnRef, state zqic.PeerState) {
 						f, ok := ref.Flight()
-						if !ok || ref != p.refs[side] || state.NegotiatedProtocol != "zqic-test" || len(state.VerifiedChains) == 0 {
+						if !ok || ref != p.refs[side] || state.NegotiatedProtocol != "zqic-test" {
 							t.Fatal("authenticated owner", ok, ref, state.NegotiatedProtocol)
+						}
+						peer := creds[1-side].Certificates[0].Leaf
+						if len(state.PeerCertificates) != 1 || !state.PeerCertificates[0].Equal(peer) ||
+							len(state.VerifiedChains) != 1 || len(state.VerifiedChains[0]) != 1 || !state.VerifiedChains[0][0].Equal(peer) {
+							t.Fatalf("role %v did not report the peer's verified leaf", role)
 						}
 						p.flights[side] = f
 						order[side]++
@@ -80,10 +87,228 @@ func TestServiceDirectOpening(t *testing.T) {
 	}
 }
 
-func TestServiceOpeningProtocolMismatch(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
+func TestServiceOpeningClientAuthentication(t *testing.T) {
+	ca := openingCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Client issuer"},
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}, nil)
+	client, server := openingCredentialsFrom(t, &ca), openingCredentials(t)
+	client.RootCAs = server.RootCAs
+	for _, tc := range []struct {
+		name  string
+		admit bool
+	}{{"accepted", true}, {"refused", false}} {
+		t.Run(tc.name, func(t *testing.T) {
+			// Both servers advertise the same issuer. Only the local policy differs.
+			checked := false
+			server := server.Clone()
+			server.ClientCAs = x509.NewCertPool()
+			server.ClientCAs.AddCertWithConstraint(ca.Leaf, func(chain []*x509.Certificate) error {
+				checked = true
+				if !chain[0].Equal(client.Certificates[0].Leaf) {
+					t.Fatal("unexpected client certificate")
+				}
+				if !tc.admit {
+					return errors.New("client admission declined")
+				}
+				return nil
+			})
+			reports := make(map[zqic.ConnRef]error)
+			p := boundServicePair(t, "udp4", 1, 1, func(ref zqic.ConnRef, err error) { reports[ref] = err })
+			const payload = "abcde"
+			const window = 4
+			var established [2]int
+			var completions, accepted int
+			var result error
+			write := func(ref zqic.ConnRef, state zqic.PeerState) {
+				established[0]++
+				f, ok := ref.Flight()
+				if !ok || f.HandshakeConfirmed() || checked || len(state.VerifiedChains) == 0 ||
+					!state.VerifiedChains[0][0].Equal(server.Certificates[0].Leaf) {
+					t.Fatal("expected a verified server and a pending client certificate check")
+				}
+				p.flights[0] = f
+				if err := p.ends[0].Append(p.writer(t), []byte(payload), nil, func(n int, err error) {
+					completions++
+					accepted, result = n, err
+				}); err != nil {
+					t.Fatal(err)
+				}
+			}
+			for i, cfg := range []zqic.OpeningConfig{
+				{Role: zqic.ClientRole, TLS: client, StreamSendBufferSize: window, OnEstablished: write},
+				{Role: zqic.ServerRole, TLS: server, OnEstablished: func(zqic.ConnRef, zqic.PeerState) { established[1]++ }},
+			} {
+				cfg.LocalCIDLength, cfg.Handler = 2, &p.events[i]
+				open, err := zqic.PrepareOpening(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.Role == zqic.ClientRole {
+					path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: p.ends[1].LocalAddr()}
+					p.refs[i], err = p.ends[i].Dial(path, open)
+				} else {
+					p.refs[i], err = p.ends[i].Accept(open)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool {
+				if tc.admit {
+					if len(reports) != 0 {
+						t.Fatal(reports)
+					}
+					return completions != 0 && len(p.events[1].streamData) >= len(payload) && p.flights[0].HandshakeConfirmed()
+				}
+				return completions != 0 && p.events[0].connClosed && reports[p.refs[1]] != nil
+			})
+			if !checked || completions != 1 || established[0] != 1 {
+				t.Fatal("certificate checks, completions and establishments", checked, completions, established)
+			}
+			if tc.admit {
+				if established[1] != 1 || accepted != len(payload) || result != nil || string(p.events[1].streamData) != payload {
+					t.Fatal("accepted client", established, accepted, result, string(p.events[1].streamData))
+				}
+				return
+			}
+			const unknownCA tls.AlertError = 48
+			want := zqic.TransportCloseError{Code: zqic.TLSAlertCode(uint8(unknownCA)), Remote: true}
+			if established[1] != 0 || len(p.events[1].streamData) != 0 || !errors.Is(reports[p.refs[1]], unknownCA) ||
+				accepted != window || result != want || p.flights[0].CloseCause() != want {
+				t.Fatalf("refused client: establishments %v, data %q, accepted %d, append %v, reports %v", established, p.events[1].streamData, accepted, result, reports)
+			}
+		})
 	}
+}
+
+type openingConnectionHandler struct {
+	testHandler
+	connections int
+}
+
+func (h *openingConnectionHandler) OnConnection(*zqic.ConnState) { h.connections++ }
+
+func TestServiceOpeningVerificationWithdrawal(t *testing.T) {
+	ca := openingCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Test issuer"},
+		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}, nil)
+	creds := openingCredentialsFrom(t, &ca)
+	for side, role := range []string{"client", "server"} {
+		for _, tc := range []struct {
+			name                      string
+			atConstraint, abort, fail bool
+		}{
+			{name: "abort from clock", abort: true},
+			{name: "close from clock"},
+			{name: "close at certificate expiry", fail: true},
+			{name: "abort from trust constraint", atConstraint: true, abort: true},
+			{name: "close during trust refusal", atConstraint: true, fail: true},
+		} {
+			t.Run(role+"/"+tc.name, func(t *testing.T) {
+				var old, replacement zqic.ConnRef
+				var reports []error
+				p := boundServicePair(t, "udp4", 1, 0, func(ref zqic.ConnRef, err error) {
+					if ref == old {
+						reports = append(reports, err)
+					}
+				})
+				prepare := func(cfg zqic.OpeningConfig) *zqic.PreparedOpening {
+					t.Helper()
+					cfg.LocalCIDLength = 2
+					o, err := zqic.PrepareOpening(cfg)
+					if err != nil {
+						t.Fatal(err)
+					}
+					t.Cleanup(func() { _ = o.Close() })
+					return o
+				}
+				spare := prepare(zqic.OpeningConfig{Role: zqic.ServerRole, TLS: creds})
+				withdraw := func() {
+					if !tc.abort {
+						p.ends[side].Close()
+						return
+					}
+					if err := old.Abort(urex.ErrClosed); err != nil {
+						t.Fatal(err)
+					}
+					var err error
+					replacement, err = p.ends[side].Accept(spare)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				var handler openingConnectionHandler
+				var clockCalls, constraints, established int
+				for i, r := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
+					cfg := zqic.OpeningConfig{Role: r, TLS: creds.Clone()}
+					if i == side {
+						cfg.Handler = &handler
+						cfg.OnEstablished = func(zqic.ConnRef, zqic.PeerState) { established++ }
+						cfg.TLS.Time = func() time.Time {
+							clockCalls++
+							if !tc.atConstraint {
+								withdraw()
+								if tc.fail {
+									return ca.Leaf.NotAfter.Add(time.Hour)
+								}
+							}
+							return time.Now()
+						}
+						trust := x509.NewCertPool()
+						trust.AddCertWithConstraint(ca.Leaf, func([]*x509.Certificate) error {
+							constraints++
+							if tc.atConstraint {
+								withdraw()
+							}
+							if tc.fail {
+								return errors.New("issuer refused the chain")
+							}
+							return nil
+						})
+						cfg.TLS.RootCAs, cfg.TLS.ClientCAs = trust, trust
+					}
+					o := prepare(cfg)
+					var err error
+					if r == zqic.ServerRole {
+						p.refs[i], err = p.ends[i].Accept(o)
+					} else {
+						path := zqic.DatagramPath{Local: p.ends[i].LocalAddr(), Peer: p.ends[1-i].LocalAddr()}
+						p.refs[i], err = p.ends[i].Dial(path, o)
+					}
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				old = p.refs[side]
+				if err := p.runtime.Start(t.Context()); err != nil {
+					t.Fatal(err)
+				}
+				p.pollUntil(t, func() bool { return clockCalls != 0 })
+				if tc.abort {
+					if replacement == old || replacement.Abort(urex.ErrClosed) != nil {
+						t.Fatal("lost the replacement opening")
+					}
+				}
+				if err := p.runtime.Shutdown(); err != nil {
+					t.Fatal(err)
+				}
+				wantConstraints := 0
+				if tc.atConstraint {
+					wantConstraints = 1
+				}
+				if clockCalls != 1 || constraints != wantConstraints || handler.connections != 0 || established != 0 || old.Abort(urex.ErrClosed) != zqic.ErrInvalidTransition {
+					t.Fatalf("clock calls %d, constraints %d, connections %d, establishments %d", clockCalls, constraints, handler.connections, established)
+				}
+				if tc.abort && len(reports) != 0 || !tc.abort && (len(reports) != 1 || reports[0] != urex.ErrClosed) {
+					t.Fatalf("opening reports %v", reports)
+				}
+			})
+		}
+	}
+}
+
+func TestServiceOpeningProtocolMismatch(t *testing.T) {
 	failures := make(map[zqic.ConnRef]error)
 	p := boundServicePairWithConfig(t, "udp4", zqic.ServiceConfig{
 		EndpointConfig: zqic.EndpointConfig{Capacity: 2, LocalCIDLength: 8},
@@ -104,7 +329,7 @@ func TestServiceOpeningProtocolMismatch(t *testing.T) {
 		cfg.NextProtos = []string{protocol}
 		opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 			Role: role, TLS: cfg,
-			OnEstablished: func(ref zqic.ConnRef, state tls.ConnectionState) {
+			OnEstablished: func(ref zqic.ConnRef, state zqic.PeerState) {
 				if _, ok := negotiated[ref]; ok {
 					t.Error("opening reported establishment twice")
 				}
@@ -156,9 +381,6 @@ func TestServiceOpeningProtocolMismatch(t *testing.T) {
 }
 
 func TestServiceOpeningAdmission(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
-	}
 	var expired zqic.ConnRef
 	p := boundServicePair(t, "udp4", 1, 0, func(ref zqic.ConnRef, err error) {
 		if !errors.Is(err, zqic.ErrIdleTimeout) {
@@ -210,9 +432,6 @@ func TestServiceOpeningAdmission(t *testing.T) {
 }
 
 func TestServiceOpeningShutdown(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
-	}
 	for _, stop := range []string{"service", "runtime", "before first poll"} {
 		t.Run(stop, func(t *testing.T) {
 			reports := make(map[zqic.ConnRef]int)
@@ -227,7 +446,7 @@ func TestServiceOpeningShutdown(t *testing.T) {
 			prepare := func(role zqic.Role) *zqic.PreparedOpening {
 				open, err := zqic.PrepareOpening(zqic.OpeningConfig{
 					Role: role, TLS: tlsConfig, LocalCIDLength: 2,
-					OnEstablished: func(zqic.ConnRef, tls.ConnectionState) { t.Error("unexpected authentication") },
+					OnEstablished: func(zqic.ConnRef, zqic.PeerState) { t.Error("unexpected authentication") },
 				})
 				if err != nil {
 					t.Fatal(err)
@@ -270,9 +489,6 @@ func TestServiceOpeningShutdown(t *testing.T) {
 }
 
 func TestServiceOpeningDeadlineOnInput(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
-	}
 	for _, tc := range []struct {
 		name string
 		side int
@@ -296,7 +512,7 @@ func TestServiceOpeningDeadlineOnInput(t *testing.T) {
 			const timeout = 300 * time.Millisecond
 			for i, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 				open := zqic.OpeningConfig{Role: role, TLS: cfg, LocalCIDLength: 2,
-					OnEstablished: func(zqic.ConnRef, tls.ConnectionState) { established[i] = true }}
+					OnEstablished: func(zqic.ConnRef, zqic.PeerState) { established[i] = true }}
 				if i == tc.side {
 					open.Timeout = timeout
 				}
@@ -353,6 +569,205 @@ func openingPeer(t *testing.T) *net.UDPConn {
 	}
 	t.Cleanup(func() { conn.Close() })
 	return conn
+}
+
+func TestServiceOpeningDatagramCredit(t *testing.T) {
+	type packetOrder uint8
+	const (
+		initialFirst packetOrder = iota
+		earlyDataFirst
+		unreadableInitialFirst
+	)
+	for _, tc := range []struct {
+		name   string
+		credit int
+		order  packetOrder
+	}{
+		{"coalesced", 1200, initialFirst}, {"exact fit", 400, initialFirst},
+		{"original ID", 399, initialFirst}, {"issued ID", 399, initialFirst}, {"short header", 399, initialFirst},
+		{"0-RTT before Initial", 400, earlyDataFirst}, {"unreadable Initial first", 400, unreadableInitialFirst},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := boundServicePair(t, "udp4", 1, 0, func(_ zqic.ConnRef, err error) { t.Errorf("opening: %v", err) })
+			creds := openingCredentials(t)
+			open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ServerRole, TLS: creds, LocalCIDLength: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := p.ends[1].Accept(open)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ref.Abort(urex.ErrClosed) })
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+
+			original, client := retryCID("original"), retryCID("cl")
+			creds.MinVersion = tls.VersionTLS13
+			creds.CurvePreferences = []tls.CurveID{tls.X25519}
+			q := tls.QUICClient(&tls.QUICConfig{TLSConfig: creds})
+			defer q.Close()
+			q.SetTransportParameters(append([]byte{byte(zqic.ParamInitialSourceCID), byte(client.Len())}, client.Bytes()...))
+			if err := q.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			event := q.NextEvent()
+			if event.Kind != tls.QUICWriteData || event.Level != tls.QUICEncryptionLevelInitial {
+				t.Fatalf("first TLS event = %v at %v", event.Kind, event.Level)
+			}
+			wire := serverTestInitial(t, original, client, nil, cryptoAt(0, string(event.Data)), 0, 350)
+			// Section 14.1 permits padding a UDP datagram with a packet the
+			// receiver will discard. Use a two-byte Length even for short padding.
+			padding := func(dcid []byte, size int) []byte {
+				h := versionHeader(0xd0, zqic.Version1, dcid, client.Bytes())
+				h = binary.BigEndian.AppendUint16(h, 0x4000|uint16(size-len(h)-2))
+				return append(h, make([]byte, size-len(h))...)
+			}
+			discardedSize := tc.credit - len(wire)
+			switch tc.order {
+			case initialFirst:
+				wire = append(wire, padding(original.Bytes(), discardedSize)...)
+			case earlyDataFirst:
+				wire = append(padding(original.Bytes(), discardedSize), wire...)
+			case unreadableInitialFirst:
+				discarded := serverTestInitial(t, original, client, nil, []byte{byte(zqic.FramePing)}, 7, discardedSize)
+				discarded[len(discarded)-1] ^= 1
+				wire = append(discarded, wire...)
+			}
+			if len(wire) < zqic.MaxDatagramSize {
+				wire = append(wire, padding([]byte("other-id"), zqic.MaxDatagramSize-len(wire))...)
+			}
+			peer := openingPeer(t)
+			send := func(wire []byte) {
+				t.Helper()
+				if _, err := peer.WriteToUDPAddrPort(wire, p.ends[1].LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			_, key, err := zqic.InitialPacketKeys(original.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			send(wire)
+			size, issued, hello := readOpeningInitial(t, p, peer, key)
+			if tc.credit < 400 {
+				if size > 3*tc.credit || len(hello) != 0 {
+					t.Fatalf("%d attributable bytes funded a %d-byte reply, ServerHello length %d", tc.credit, size, len(hello))
+				}
+				switch tc.name {
+				case "original ID":
+					send(padding(original.Bytes(), zqic.MaxDatagramSize))
+				case "issued ID":
+					send(padding(issued, zqic.MaxDatagramSize))
+				case "short header":
+					short := make([]byte, zqic.MaxDatagramSize)
+					short[0] = 0x40
+					copy(short[1:], issued)
+					send(short)
+				}
+				size, _, hello = readOpeningInitial(t, p, peer, key)
+			}
+			if size != zqic.MaxDatagramSize || len(hello) == 0 {
+				t.Fatalf("funded reply carried %d bytes, ServerHello length %d", size, len(hello))
+			}
+			if err := q.HandleData(tls.QUICEncryptionLevelInitial, hello); err != nil {
+				t.Fatal(err)
+			}
+			for e := q.NextEvent(); e.Kind != tls.QUICNoEvent; e = q.NextEvent() {
+				if e.Kind == tls.QUICSetReadSecret && e.Level == tls.QUICEncryptionLevelHandshake {
+					return
+				}
+			}
+			t.Fatal("client did not derive its Handshake read key")
+		})
+	}
+}
+
+func readOpeningInitial(t *testing.T, p *servicePair, peer *net.UDPConn, key *zqic.PacketKeys) (size int, sourceID, crypto []byte) {
+	t.Helper()
+	var wire, scratch [serviceTestMaxPacket]byte
+	p.pollUntil(t, func() bool {
+		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		n, _, err := peer.ReadFromUDPAddrPort(wire[:])
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		h, part, err := zqic.ParseProtectedPacket(wire[:n], 2)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if h.Type != zqic.PacketInitial {
+			return false
+		}
+		size, sourceID = n, h.SCID
+		plain, _, err := key.OpenTo(scratch[:], part, h.PacketNumOff, -1)
+		if err != nil {
+			t.Fatal(err)
+		}
+		for _, f := range decodedFrames(t, plain) {
+			if f.Type == zqic.FrameCrypto {
+				crypto = append(crypto, f.Data...)
+			}
+		}
+		return true
+	})
+	return size, sourceID, crypto
+}
+
+func TestServiceOpeningCoalescedAdmission(t *testing.T) {
+	var reported zqic.ConnRef
+	var cause error
+	p := boundServicePair(t, "udp4", 1, 0, func(ref zqic.ConnRef, err error) { reported, cause = ref, err })
+	open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ServerRole, TLS: openingCredentials(t), LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	ref, err := p.ends[1].Accept(open)
+	if err != nil {
+		t.Fatal(err)
+	}
+	t.Cleanup(func() { _ = ref.Abort(urex.ErrClosed) })
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	peer := openingPeer(t)
+	send := func(wire []byte) {
+		t.Helper()
+		if _, err := peer.WriteToUDPAddrPort(wire, p.ends[1].LocalAddr()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	original, client, other := retryCID("original"), retryCID("cl"), retryCID("xx")
+	ping := []byte{byte(zqic.FramePing)}
+	closeFrame := func(code zqic.TransportError) []byte {
+		return []byte{byte(zqic.FrameConnectionClose), byte(code), 0, 0}
+	}
+	discarded := serverTestInitial(t, original, other, nil, ping, 7, 400)
+	discarded[len(discarded)-1] ^= 1
+	send(append(discarded, serverTestInitial(t, retryCID("other-id"), other, nil, closeFrame(zqic.InternalError), 0, 800)...))
+
+	// The Length extends past the UDP payload. There is no next packet boundary.
+	incomplete := serverTestInitial(t, original, other, nil, ping, 7, 400)
+	h, _, err := zqic.ParseProtectedPacket(incomplete, 2)
+	if err != nil {
+		t.Fatal(err)
+	}
+	binary.BigEndian.PutUint16(incomplete[h.PacketNumOff-2:], 0x7fff)
+	send(append(incomplete, serverTestInitial(t, original, other, nil, closeFrame(zqic.InternalError), 0, 800)...))
+
+	// The middle Initial binds the peer's source ID. Its successor closes that opening.
+	wire := append(discarded, serverTestInitial(t, original, client, nil, ping, 0, 400)...)
+	send(append(wire, serverTestInitial(t, original, client, nil, closeFrame(zqic.NoError), 1, 400)...))
+	p.pollUntil(t, func() bool { return cause != nil })
+	if reported != ref || cause != (zqic.TransportCloseError{Code: zqic.NoError, Remote: true}) {
+		t.Fatalf("opening close = %v, %v", reported, cause)
+	}
 }
 
 // Stop polling after the relay queues the selected peer's Handshake datagram.
@@ -413,9 +828,6 @@ func openingPeerClose(t *testing.T, initial zqic.PacketHeader) []byte {
 }
 
 func TestServiceOpeningSendCompletion(t *testing.T) {
-	if !hasOwnerTLS(t) {
-		t.Skip("direct opening requires the prepared TLS compiler")
-	}
 	const timeout = 300 * time.Millisecond
 	for _, tc := range []struct {
 		name      string

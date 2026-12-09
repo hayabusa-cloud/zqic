@@ -171,6 +171,62 @@ func TestBBRStandaloneAmbiguousTimestamp(t *testing.T) {
 	}
 }
 
+func TestBBRStandaloneHistoryAtSharedTime(t *testing.T) {
+	const smallPackets = 513
+	for _, tc := range []struct {
+		name string
+		step time.Duration
+	}{
+		{"one later timestamp", 0},
+		{"distinct later timestamps", time.Millisecond},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			b := zqic.NewBBR()
+			early := time.Unix(1, 0)
+			b.OnPacketSent(1200, early)
+			for range smallPackets {
+				b.OnPacketSent(1, early)
+			}
+			for i := range smallPackets {
+				at := early.Add(time.Second + time.Duration(i)*tc.step)
+				b.OnPacketAcked(1, early, at)
+				b.OnPacketSent(1, at)
+			}
+			// The original 1,200-byte send identifies the first snapshot
+			// while that part of the send history is still retained.
+			want := b.BtlBw()
+			if tc.step == 0 {
+				want = (smallPackets + 1200) / 2
+			}
+			b.OnPacketAcked(1200, early, early.Add(2*time.Second))
+			if got := b.BtlBw(); got != want || b.BytesInFlight() != smallPackets {
+				t.Fatalf("old send: rate %d, want %d bytes/s, in flight %d", got, want, b.BytesInFlight())
+			}
+		})
+	}
+}
+
+func TestBBRSharedSendTimeNeedsRateForStartupPlateau(t *testing.T) {
+	b := zqic.NewBBR()
+	start := time.Unix(1, 0)
+	b.OnPacketSent(1200, start)
+	b.OnPacketSent(1200, start)
+	b.OnPacketAcked(1200, start, start.Add(time.Millisecond))
+	rate := b.BtlBw()
+	previous := start
+	for i := 1; i <= 6; i++ {
+		at := start.Add(time.Duration(i) * 10 * time.Millisecond)
+		b.OnPacketSent(1200, at)
+		b.OnPacketAcked(1200, previous, at)
+		b.OnPacketSent(1200, at)
+		b.OnPacketAcked(1200, at, at.Add(time.Millisecond))
+		previous = at
+	}
+	if !b.InSlowStart() || b.BtlBw() != rate || b.BytesInFlight() != 1200 {
+		t.Fatalf("rounds with ambiguous rates: mode %d, rate %d, flight %d", b.Mode(), b.BtlBw(), b.BytesInFlight())
+	}
+}
+
 func TestBBRTrackedACKAllocations(t *testing.T) {
 	b := zqic.NewBBR()
 	p := zqic.NewPath(1, b)
@@ -224,56 +280,112 @@ func TestBBRMode(t *testing.T) {
 	}
 }
 
-func TestBBRProbeRTTEntry(t *testing.T) {
-	b := zqic.NewBBR()
-	now := time.Now()
+func TestBBRProbeRTTRoundAndDeadline(t *testing.T) {
+	for _, clockFirst := range []bool{false, true} {
+		name := "round first"
+		if clockFirst {
+			name = "clock first"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := zqic.NewBBR()
+			p := zqic.NewPath(0, b)
+			send := func(at time.Time) {
+				t.Helper()
+				if _, ok := p.RecordSent(1200, true, at); !ok {
+					t.Fatal("record send")
+				}
+			}
+			ack := func(first, last int64, at time.Time) {
+				p.OnACK(&zqic.AckFrame{LargestAcked: last, Ranges: []zqic.ResolvedRange{{Smallest: first, Largest: last}}}, at)
+			}
+			checkProbe := func() {
+				t.Helper()
+				if b.InSlowStart() || b.CongestionWindow() != 4*1200 {
+					t.Fatalf("probe mode %d, window %d", b.Mode(), b.CongestionWindow())
+				}
+			}
+			// The larger flight takes more than 200 ms to drain.
+			// A path may reach the target at the zero time.
+			var drained time.Time
+			if clockFirst {
+				drained = time.Unix(20, 0)
+			}
+			start := drained.Add(-12 * time.Second)
+			send(start)
+			ack(0, 0, start.Add(time.Millisecond))
+			for range 7 {
+				send(drained.Add(-time.Second))
+			}
+			ack(1, 1, drained.Add(-900*time.Millisecond))
+			checkProbe()
+			ack(2, 2, drained.Add(-300*time.Millisecond))
+			ack(3, 3, drained)
+			checkProbe()
 
-	// Fill pipe first to get past Startup
-	for i := 0; i < 100; i++ {
-		sentTime := now.Add(time.Duration(i) * 10 * time.Millisecond)
-		b.OnPacketSent(1200, sentTime)
-		b.OnPacketAcked(1200, sentTime, sentTime.Add(10*time.Millisecond))
-	}
-
-	// Now advance time far past rtProp expiration (>10s)
-	future := now.Add(15 * time.Second)
-	b.OnPacketSent(1200, future)
-	b.OnPacketAcked(1200, future, future.Add(10*time.Millisecond))
-
-	// After rtProp expiration, should enter ProbeRTT and then exit
-	// Simulate a few more acks with low inflight to complete ProbeRTT
-	for i := 0; i < 30; i++ {
-		t2 := future.Add(time.Duration(200+i*10) * time.Millisecond)
-		b.OnPacketSent(1200, t2)
-		b.OnPacketAcked(1200, t2, t2.Add(10*time.Millisecond))
+			deadline := drained.Add(200 * time.Millisecond)
+			if clockFirst {
+				at := deadline.Add(time.Millisecond)
+				ack(4, 4, at)
+				checkProbe() // Packet 4 was already in flight when the path drained.
+				send(at)
+				ack(5, 8, at.Add(time.Millisecond))
+			} else {
+				ack(4, 7, drained.Add(time.Millisecond))
+				send(drained.Add(time.Millisecond))
+				send(drained.Add(time.Millisecond))
+				ack(8, 8, deadline.Add(-time.Nanosecond))
+				checkProbe()
+				ack(9, 9, deadline) // Same round as packet 8.
+			}
+			if !b.InSlowStart() || b.CongestionWindow() < zqic.InitialWindow() || b.BytesInFlight() != 0 {
+				t.Fatalf("after probe: mode %d, window %d, flight %d", b.Mode(), b.CongestionWindow(), b.BytesInFlight())
+			}
+		})
 	}
 }
 
-func TestBBRProbeRTTNotFilledPipe(t *testing.T) {
-	b := zqic.NewBBR()
-	now := time.Now()
-
-	// Establish RTprop with a few acks (but don't fill pipe)
-	for i := 0; i < 5; i++ {
-		sent := now.Add(time.Duration(i) * 10 * time.Millisecond)
-		b.OnPacketSent(1200, sent)
-		b.OnPacketAcked(1200, sent, sent.Add(10*time.Millisecond))
-	}
-
-	// Force rtProp expiration by jumping far into the future
-	future := now.Add(15 * time.Second)
-	b.OnPacketSent(1200, future)
-	b.OnPacketAcked(1200, future, future.Add(10*time.Millisecond))
-
-	// ProbeRTT entered — simulate low inflight for 200ms+ to complete
-	for i := 0; i < 30; i++ {
-		t2 := future.Add(time.Duration(200+i*10) * time.Millisecond)
-		b.OnPacketSent(1200, t2)
-		b.OnPacketAcked(1200, t2, t2.Add(10*time.Millisecond))
-	}
-	// Should return to Startup since pipe was not filled
-	if !b.InSlowStart() {
-		t.Logf("mode after probeRTT with unfilled pipe: InSlowStart=%v", b.InSlowStart())
+func TestBBRProbeRTTSharedSendTime(t *testing.T) {
+	for _, straddles := range []bool{true, false} {
+		name := "all sends after drain"
+		if straddles {
+			name = "sends on both sides"
+		}
+		t.Run(name, func(t *testing.T) {
+			b := zqic.NewBBR()
+			var epoch time.Time
+			if !straddles {
+				epoch = time.Unix(1, 0)
+			}
+			b.OnPacketSent(1200, epoch.Add(-time.Millisecond))
+			b.OnPacketAcked(1200, epoch.Add(-time.Millisecond), epoch)
+			drained := epoch.Add(11 * time.Second)
+			first, second := drained.Add(-2*time.Millisecond), drained.Add(-time.Millisecond)
+			b.OnPacketSent(1200, first)
+			b.OnPacketSent(1200, second)
+			if straddles {
+				b.OnPacketSent(1200, drained)
+			}
+			b.OnPacketAcked(1200, first, drained)
+			if b.InSlowStart() || b.CongestionWindow() != 4800 {
+				t.Fatalf("at drain: mode %d, window %d", b.Mode(), b.CongestionWindow())
+			}
+			b.OnPacketSent(1200, drained)
+			b.OnPacketAcked(1200, second, drained)
+			b.OnPacketSent(1200, drained)
+			rate := b.BtlBw()
+			at := drained.Add(200 * time.Millisecond)
+			b.OnPacketAcked(1200, drained, at)
+			if b.InSlowStart() == straddles || b.BtlBw() != rate {
+				t.Fatalf("tied timestamp: mode %d, rate %d (previously %d)", b.Mode(), b.BtlBw(), rate)
+			}
+			if straddles {
+				b.OnPacketSent(1200, at)
+				b.OnPacketAcked(1200, at, at.Add(time.Millisecond))
+				if !b.InSlowStart() {
+					t.Fatal("a distinct later send must complete the round")
+				}
+			}
+		})
 	}
 }
 
@@ -296,31 +408,36 @@ func TestBBRBdpOverflow(t *testing.T) {
 
 func TestBBRCwndRestore(t *testing.T) {
 	b := zqic.NewBBR()
-	now := time.Now()
-
-	// Build up a large cwnd by filling pipe
-	for i := 0; i < 100; i++ {
-		sent := now.Add(time.Duration(i) * 10 * time.Millisecond)
-		b.OnPacketSent(1200, sent)
-		b.OnPacketAcked(1200, sent, sent.Add(10*time.Millisecond))
+	p := zqic.NewPath(0, b)
+	start := time.Unix(1, 0)
+	now := start
+	for round := range 6 {
+		for range 8 {
+			if _, ok := p.RecordSent(1200, true, now); !ok {
+				t.Fatal("record send")
+			}
+		}
+		now = now.Add(10 * time.Millisecond)
+		last := int64(8*round + 7)
+		p.OnACK(&zqic.AckFrame{LargestAcked: last, Ranges: []zqic.ResolvedRange{{Smallest: last - 7, Largest: last}}}, now)
 	}
-	cwndBefore := b.CongestionWindow()
-
-	// Force ProbeRTT entry (which saves priorCwnd)
-	future := now.Add(15 * time.Second)
-	b.OnPacketSent(1200, future)
-	b.OnPacketAcked(1200, future, future.Add(10*time.Millisecond))
-
-	// Complete ProbeRTT
-	for i := 0; i < 30; i++ {
-		t2 := future.Add(time.Duration(200+i*10) * time.Millisecond)
-		b.OnPacketSent(1200, t2)
-		b.OnPacketAcked(1200, t2, t2.Add(10*time.Millisecond))
+	mode, saved := b.Mode(), b.CongestionWindow()
+	if mode != 2 || saved <= 4*1200 {
+		t.Fatalf("expected bandwidth probing before expiration: mode %d, window %d", mode, saved)
 	}
-
-	// After ProbeRTT, cwnd should be restored (>= priorCwnd)
-	if b.CongestionWindow() < cwndBefore/2 {
-		t.Fatalf("cwnd=%d much less than before=%d", b.CongestionWindow(), cwndBefore)
+	drained := start.Add(11 * time.Second)
+	for i, at := range []time.Time{drained, drained.Add(200 * time.Millisecond)} {
+		pn, ok := p.RecordSent(1200, true, at.Add(-10*time.Millisecond))
+		if !ok {
+			t.Fatal("record probe send")
+		}
+		p.OnACK(&zqic.AckFrame{LargestAcked: pn, Ranges: []zqic.ResolvedRange{{Smallest: pn, Largest: pn}}}, at)
+		if i == 0 && (b.Mode() == mode || b.CongestionWindow() != 4*1200) {
+			t.Fatalf("probe entry: mode %d, window %d", b.Mode(), b.CongestionWindow())
+		}
+	}
+	if b.Mode() != mode || b.CongestionWindow() != saved {
+		t.Fatalf("probe exit: mode %d, window %d, saved %d", b.Mode(), b.CongestionWindow(), saved)
 	}
 }
 

@@ -182,8 +182,7 @@ func (f *ApplicationFlight) statelessReset(now time.Time) {
 		return
 	}
 	f.err = ErrStatelessReset
-	f.conn.receiveClose(&ParsedFrame{})
-	f.beginRetirement(now, NoError)
+	f.drain(now, ErrStatelessReset, 0, nil)
 }
 
 func (f *ApplicationFlight) matchReset(wire []byte, peer netip.AddrPort, now time.Time) bool {

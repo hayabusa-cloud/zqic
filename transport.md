@@ -6,7 +6,13 @@ Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` op
 
 Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port. [Runnable socket example](example_linux_test.go)
 
-To open a new connection, prepare a single TLS exchange before entering the runtime owner. Use a Go 1.27+ stack compiler with `crypto/tls.QUICConn.PrepareOwner`. A compiler that lacks this method returns `zqic.ErrOwnerTLS` from `PrepareOpening`. Supply ALPN and in-memory trust. Clients supply a server name and roots. Servers supply a static ECDSA or Ed25519 certificate. Use `TLS.ClientAuth` and `TLS.ClientCAs` for mutual authentication. The profile uses TLS 1.3, AES-GCM, and a full handshake for each connection. [Opening options](opening.go)
+Use an exclusive UDP bind for each independent service on the same host. One service can handle many connections on its socket. If you deliberately share a local address and port across sockets, your routing must deliver each connection's packets to the service that owns it.
+
+### Opening a connection
+
+Call `PrepareOpening` for each new connection before handing it to the urex owner. Configure `tls.Config.NextProtos` with a common ALPN protocol. The client supplies the server name and an in-memory root pool. The server supplies a static ECDSA or Ed25519 certificate. For mutual TLS, the client also supplies its certificate and the server sets `ClientAuth` and `ClientCAs`. [Opening options](opening.go)
+
+On the client, pass the local and peer addresses to `Dial`. This example uses a socket bound to a concrete IP address. For a wildcard bind, set `path.Local` to the concrete local IP and the bound port.
 
 ```go
 client, err := zqic.PrepareOpening(zqic.OpeningConfig{
@@ -23,7 +29,7 @@ if err != nil {
 return err
 ```
 
-On the server, call `PrepareOpening` with `Role: zqic.ServerRole` and pass the result to `svc.Accept`. Each accept takes one new connection. Arm enough accepts for the desired concurrency. Each dial or accept reserves one endpoint slot. A refusal leaves the preparation with the caller. After admission, `ConnRef.Abort` cancels that incarnation. `OnEstablished(ref, state)` runs once authentication succeeds. Read the negotiated ALPN and peer certificates from `state`, and obtain the flight with `ref.Flight()`. `ServiceConfig.OnError` identifies a failed opening by its connection reference. If a client offers no common ALPN, other armed accepts on the same socket can still take new clients. A zero reference reports a terminal host error. For a wildcard client socket, supply the concrete local IP in `path.Local`. [Two-role socket tests](service_opening_linux_test.go)
+On the server, pass a prepared opening to `Accept` for each client you are ready to take. The urex event loop drives the handshake on the bound socket.
 
 ```go
 server, err := zqic.PrepareOpening(zqic.OpeningConfig{
@@ -39,15 +45,31 @@ if err != nil {
 return err
 ```
 
-Run the two-role example on Linux with the prepared compiler. It binds two sockets, verifies both peer certificates, then sends a stream and a DATAGRAM over each IP family.
+Each successful `Dial` or `Accept` reserves one endpoint slot and takes ownership of the preparation. If admission fails, the caller can retry or close the preparation. After admission, use the returned `ConnRef` to abort the opening. `ServiceConfig.OnError` identifies a failed opening by that reference. Other pending accepts can still take clients after an ALPN mismatch. A zero reference reports a terminal host error. [Socket tests](service_opening_linux_test.go)
+
+When the local TLS handshake completes, `OnEstablished(ref, state)` receives the negotiated ALPN, cipher suite, key-exchange group, peer certificates and verified chains in `zqic.PeerState`. Call `ref.Flight()` to use the connection.
+
+On the client, `OnEstablished` means the client has authenticated the server. The server can still decline the client's certificate. A write started in the callback can accept bytes locally even if the server never delivers them. If the client receives that close, a pending `Service.Append` reports its accepted byte count and the peer's transport error. `flight.HandshakeConfirmed()` becomes true when the client receives HANDSHAKE_DONE. Use an application reply when the outcome of a particular request matters. [Handshake completion and confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1)
+
+For client accounts authenticated by certificate, configure `tls.RequireAndVerifyClientCert` and map the verified leaf in `state.VerifiedChains[0][0]` to the account in `OnEstablished`. Under `tls.RequestClientCert` or `tls.RequireAnyClientCert`, a presented certificate can appear in `PeerCertificates` with empty `VerifiedChains`. A reconnect gets a fresh `ConnRef`. The application decides which renewed credentials identify the same account. [Client authentication policies](https://pkg.go.dev/crypto/tls#ClientAuthType)
+
+Run the Linux socket tests to exercise mutual TLS, streams and DATAGRAMs over IPv4 and IPv6. The client-authentication test also starts a write before the server accepts or declines the client's certificate.
 
 ```sh
-ZQIC_REQUIRE_OWNER_TLS=1 go test -v -run '^(TestPrepareOpening|TestServiceDirectOpening)$' .
+GOWORK=off go test -v -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpeningClientAuthentication)$' .
 ```
+
+The service uses a full TLS 1.3 certificate handshake with AES-128-GCM/SHA-256 or AES-256-GCM/SHA-384. The default key-exchange groups are X25519 and P-256. When the peer presents a certificate, the owner verifies its CertificateVerify signature and applies the configured chain policy. The owner checks Finished before exposing the flight. The maximum TLS message body is 64 KiB, or 256 KiB and up to 64 certificates for a Certificate message. This profile requires FIPS 140 mode to be disabled and excludes session resumption, 0-RTT and custom TLS verification callbacks.
+
+A client can reach the 1,200-byte Initial datagram minimum by coalescing packets. The first destination ID selects the route. A later Initial for that ID can bind the accept to the client address even if the server could not decrypt an earlier packet. Before address validation, each byte in a complete packet attributed to that destination grants three bytes of send allowance, including bytes received before that Initial. [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2) · [Address validation](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1) · [Initial datagram size](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)
+
+### Adopting an established connection
+
+To transfer a connection opened elsewhere, call `svc.Adopt(path, flight)` after TLS authentication, path validation and retirement of the Initial and Handshake spaces. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
 
 Size `ServiceConfig.MaxPacket` for the largest UDP payload any flight on this socket can receive. Each flight uses its **local** `MaxUDPPayloadSize`, up to 65,527 bytes. The service defaults to 65,527. For example, a 1,500-byte service can adopt a flight with a local limit of 1,500 even if the peer advertises more. If the local limit is 1,501, `Adopt` returns `ErrTransportParam` and the caller keeps the flight. [Service handoff](service_linux.go) · [Flight configuration](application_flight.go)
 
-To transfer a connection opened elsewhere, call `svc.Adopt(path, flight)` after TLS authentication, path validation and retirement of the Initial and Handshake spaces. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
+### Guarded stream writes
 
 For a guarded write, call `svc.Append(writer, data, grant, done)` on that owner. If the service accepts the request, keep `data` immutable until `done` runs. Copies of a writer share one outstanding request. If that writer is busy or the socket has reached `ServiceConfig.PendingAppends`, `Append` returns `iox.ErrWouldBlock` and the caller keeps the request. Other streams can use available slots. The completion callback can enqueue the next append on the same writer. [Guarded append](service_write_linux.go)
 
@@ -57,7 +79,11 @@ For length-prefixed messages, count every byte of the current message, including
 
 Queuing stream bytes, FIN, a DATAGRAM or other transport output on an adopted connection wakes its service. A retained reader can call `Consume` after both peers go idle. As the runtime is polled, the service advertises any new byte credit. Finishing a peer-initiated stream can also return a stream slot, even when neither byte limit changes. Call `svc.Wake()` when application state changes a pending append's grant.
 
-Calling `ref.Abort(cause)` wakes the service. Each outstanding append on that connection completes with its accepted count and the supplied cause, including when a grant callback aborts the connection. If the service stops before the callback runs, it supplies its own terminal error. The completion is final even if `cause` wraps `iox.ErrWouldBlock`.
+### Closing a connection or the service
+
+A connection close settles a parked append with its accepted byte count and the connection's first close cause. To settle a pending receive, keep the flight obtained at establishment and read its `CloseCause()` inside `OnConnectionClose`. An `ApplicationCloseError` carries the application protocol's code. A `TransportCloseError` carries a QUIC code. Both report whether the peer sent the close. The reason is borrowed for the callback. The cause remains available after retirement. [QUIC close code spaces](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.19)
+
+Calling `ref.Abort(cause)` on an open connection wakes the service and supplies that exact cause, including when a grant callback aborts the connection. If the service stops before an append's callback runs, it supplies its own terminal error. The completion is final even if the error wraps `iox.ErrWouldBlock`.
 
 Closing or resetting a writer settles a parked append with its accepted count and `io.ErrClosedPipe`, including when the grant callback ends the write direction. After `svc.Close()` returns, a new `svc.Append` returns `urex.ErrClosed`, and a direct write on an adopted connection returns zero and `ErrInvalidTransition`. The owner still completes outstanding appends and settles sends already published to the host.
 
@@ -65,11 +91,15 @@ You can call `svc.Close()` from a receive callback. The current callback can fin
 
 When the service or runtime stops during a pending `Dial` or `Accept`, the owner retires its reference and reports the shutdown cause through `OnError`. Each failed opening reports once. Calling `ref.Abort(cause)` yourself cancels that opening without a separate error callback.
 
+These rules also apply inside the certificate clock or an X.509 trust-pool constraint. If the callback aborts its opening, it can immediately use the freed slot for another connection. If it closes the service, the pending opening receives the service's shutdown cause even when the certificate check also fails.
+
 If the peer acknowledges your Initial and closes the connection in the same packet, `OnError` receives the peer's close. The owner can finish processing that packet when the socket reports the send result. Closing the service from `OnError` preserves the peer's cause.
 
 ## Established connections
 
-After TLS authenticates the peer and its transport parameters, call `NewApplicationFlight` with the role, peer destination CID, fresh `ApplicationKeys`, both parameter sets, a stream receive capacity and the handler. Set `ApplicationConfig.Handshake` when continuing a `HandshakeFlight`. Both then share the path's congestion window, RTT estimate, probe backoff and one outstanding output. Each space has its own packet numbers. The server queues HANDSHAKE_DONE on establishment. A client retires its handshake flight when that frame arrives. [Handshake confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.2)
+A connection opened by `Service` exposes its application flight through `ref.Flight()` in `OnEstablished`. If you drive TLS separately, call `NewApplicationFlight` after authenticating the peer and its transport parameters. Supply the role, peer destination CID, fresh `ApplicationKeys`, both parameter sets, a stream receive capacity and the handler.
+
+Set `ApplicationConfig.Handshake` when continuing a `HandshakeFlight`. The two flights then share the path's congestion window, RTT estimate, probe backoff and one outstanding output. Each space has its own packet numbers. The server queues HANDSHAKE_DONE on establishment. A client retires its handshake flight when that frame arrives. [Handshake confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1.2)
 
 The protected flight uses one path for ordinary traffic. `NewApplicationFlight` returns `ErrTransportParam` if both endpoints advertise the multipath parameter `initial_max_path_id`. The synchronous `Conn` API supports path selection for numbered plaintext. [Choosing a sending path](#choosing-a-sending-path)
 
@@ -231,11 +261,17 @@ For an allocation-free receive loop, call `f.ParsedFrameWithAckStorage(scratch)`
 
 ## Congestion feedback
 
-NewReno grows its window for acknowledged bytes from a flight that filled the window or left less than one maximum datagram free. In congestion avoidance, acknowledging one window of eligible bytes earns one datagram of growth. A path configured with BBR uses the send record of the newest packet covered by an ACK to sample the total bytes delivered since that send. Multiple packets in one flight can contribute to the same round. [RFC 9002 §7.8](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.8) · [BBR delivery sampling](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1)
+NewReno grows its window for acknowledged bytes from a flight that filled the window or left less than one maximum datagram free. In congestion avoidance, acknowledging one window of eligible bytes earns one datagram of growth. A path configured with BBR uses the send record of the newest newly acknowledged packet to sample the total bytes delivered since that send. Multiple packets in one flight can contribute to the same round. [RFC 9002 §7.8](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.8) · [BBR delivery sampling](https://www.ietf.org/archive/id/draft-ietf-ccwg-bbr-07.html#section-4.1)
+
+When BBR probes minimum RTT, it caps the window at four maximum-size datagrams. The first ACK that leaves at most 4,800 bytes in flight starts a 200 ms interval. The probe ends on the first ACK at or after the deadline once the peer has acknowledged a packet sent after the drain. Either condition can arrive first. A standalone caller reporting a shared send timestamp can establish the round when every candidate send followed the drain. A delivery-rate sample also requires their delivery snapshots to agree. All sends at one clock reading use at most one of the 256 history entries. [BBR controller](bbr.go) · [Minimum-RTT probing](https://github.com/torvalds/linux/blob/v6.18/net/ipv4/tcp_bbr.c#L850-L905)
 
 ## Closing and draining
 
 A local transport error or a call to the attached scheduler's `EnqueueConnectionClose` enters `ConnClosing`. The connection discards pending application output and calls `OnConnectionClose` once with the original reason. It copies a reason that fits its maximum plaintext packet. An oversized reason leaves the wire reason empty so the error code can still reach the peer. Drive `Tick` to construct the close frame. A short output budget leaves it pending, including across an optional scheduler reset.
+
+When an `ApplicationFlight` enters `ConnClosing` or `ConnDraining`, its linked `HandshakeFlight` retires ordinary output before `OnConnectionClose` runs. Inside the callback, both flights expose the same retirement deadline. Abandon an ineligible draft. If the host already accepted it, report the physical send result once.
+
+When an authenticated frame causes a transport error, the close reply names that frame's decoded type, even if the handler prepares the reply immediately. A packet-level error or an incomplete frame type uses zero. [CONNECTION_CLOSE fields](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.19)
 
 An accepted peer transport or application close enters `ConnDraining` and cancels any pending local close. This also applies when the owner supplies authenticated frames directly to a newly constructed helper. Both the connection and its attached scheduler then produce zero bytes. A crossed or duplicate close preserves the first callback. Service the closing or draining interval in the owner and apply `EventDrainComplete` when it expires. Host attempts retain their storage until physical release. [RFC 9000 §10.2](https://www.rfc-editor.org/rfc/rfc9000.html#section-10.2)
 

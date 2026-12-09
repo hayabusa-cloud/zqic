@@ -198,9 +198,14 @@ func (f *ApplicationFlight) discardHandshake() {
 // State returns the connection's transport state.
 func (f *ApplicationFlight) State() ConnState { return f.conn.State }
 
-// Err reports a terminal local failure such as ErrIdleTimeout, or a failure
-// propagated from the opening handshake. Orderly close causes go to Handler.
+// Err reports a failure that stops flight processing, such as [ErrIdleTimeout],
+// [ErrStatelessReset] or a failure from the opening handshake. An orderly
+// close alone leaves Err nil. See [ApplicationFlight.CloseCause].
 func (f *ApplicationFlight) Err() error { return f.err }
+
+// CloseCause reports the connection's first close cause, including inside
+// OnConnectionClose and after retirement. See [Conn.CloseCause].
+func (f *ApplicationFlight) CloseCause() error { return f.conn.CloseCause() }
 
 // HandshakeConfirmed reports server handshake completion or receipt of HANDSHAKE_DONE by a client.
 func (f *ApplicationFlight) HandshakeConfirmed() bool { return f.conn.confirmed }
@@ -329,15 +334,7 @@ func (f *ApplicationFlight) QueueDatagram(data []byte) error {
 // If the reason exceeds the capacity of a full 1-RTT packet, the close frame
 // carries the code with an empty reason.
 func (f *ApplicationFlight) Close(code uint64, reason []byte, now time.Time) error {
-	if err := f.checkActive(now); err != nil {
-		return err
-	}
-	if code > MaxVarint {
-		return ErrInvalidTransition
-	}
-	f.conn.Scheduler.enqueueClose(code, reason, true)
-	f.beginRetirement(now, 0)
-	return nil
+	return f.closeLocal(schedClose{application: true, errorCode: code, reason: reason}, now)
 }
 
 // InitiateKeyUpdate advances the write generation when handshake confirmation

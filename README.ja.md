@@ -31,9 +31,12 @@ if err != nil {
 }
 defer rt.Shutdown()
 
-addr := &sock.UDPAddr{IP: net.IPv4(127, 0, 0, 1), Port: 4433}
-socket, err := sock.ListenUDP("udp4", addr)
+socket, err := sock.NewNetUDPSocket(false)
 if err != nil {
+	return err
+}
+if err := socket.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 4433)); err != nil {
+	_ = socket.Close()
 	return err
 }
 if err := svc.BindFD(socket.FD().Raw()); err != nil {
@@ -42,14 +45,14 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-`BindFD` が成功するとソケットの所有権はサービスに移り、ランタイムの終了時に閉じられます。イベントループに入る前に TLS の準備を済ませ、次のクライアントを受け入れるために `Accept` を 1 回呼びます。`PrepareOpening` には `crypto/tls.QUICConn.PrepareOwner` を備えたスタック用コンパイラが必要です。
+`BindFD` が成功すると、ランタイムが終了するまでサービスがソケットを所有します。イベントループに入る前に `PrepareOpening` を呼びます。`Accept` は次のクライアントのために接続枠を 1 つ確保し、`rt.Run` が TLS ハンドシェイクを進めます。
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
 	TLS:  serverTLS,
-	OnEstablished: func(_ zqic.ConnRef, state tls.ConnectionState) {
+	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
 	},
@@ -115,7 +118,7 @@ go get code.hybscloud.com/zqic
 
 ```sh
 go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-ZQIC_REQUIRE_OWNER_TLS=1 go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
 [検証](agents/verification.md) · [パケット保護](protection.md) · [MIT](LICENSE)

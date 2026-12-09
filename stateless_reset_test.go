@@ -117,8 +117,8 @@ func TestEndpointStatelessReset(t *testing.T) {
 				check(other, nil)
 				check(path, zqic.ErrStatelessReset)
 			}
-			if x.flight.Err() != zqic.ErrStatelessReset || x.flight.State() != zqic.ConnDraining || !x.handler.connClosed {
-				t.Fatal("reset disposition", x.flight.Err(), x.flight.State())
+			if x.flight.Err() != zqic.ErrStatelessReset || x.flight.CloseCause() != zqic.ErrStatelessReset || x.flight.State() != zqic.ConnDraining || !x.handler.connClosed {
+				t.Fatal("reset disposition", x.flight.Err(), x.flight.CloseCause(), x.flight.State())
 			}
 			if _, err := x.ep.Prepare(scratch[:], x.now); !iox.IsWouldBlock(err) {
 				t.Fatal("draining produced output", err)
@@ -277,12 +277,23 @@ func TestStatelessResetWithOutstandingHandshakeSend(t *testing.T) {
 			peer := appParams()
 			peer.InitialSourceCID = []byte("server01")
 			peer.HasStatelessResetToken, peer.StatelessResetToken = true, [16]byte{3}
-			cfg := appConfig(t, zqic.ClientRole, appParams(), peer, nil)
+			handler := &closeObserver{}
+			cfg := appConfig(t, zqic.ClientRole, appParams(), peer, handler)
 			cfg.Handshake = c.f
 			cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
 			f, err := zqic.NewApplicationFlight(cfg)
 			if err != nil {
 				t.Fatal(err)
+			}
+			calls := 0
+			handler.notify = func(state zqic.ConnState, _ uint64, _ []byte) {
+				calls++
+				if state != zqic.ConnDraining || f.CloseCause() != zqic.ErrStatelessReset {
+					t.Fatal("reset callback", state, f.CloseCause())
+				}
+				if n, err := c.f.WriteCrypto(zqic.PNSpaceHandshake, []byte("more")); n != 0 || err != zqic.ErrStatelessReset {
+					t.Fatal("Handshake write during reset callback", n, err)
+				}
 			}
 			ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 8})
 			if err != nil {
@@ -298,8 +309,8 @@ func TestStatelessResetWithOutstandingHandshakeSend(t *testing.T) {
 				t.Fatal("reset after handoff", got, err)
 			}
 			until, ok := f.NextDeadline(now)
-			if !ok || f.State() != zqic.ConnDraining {
-				t.Fatal("missing draining period", f.State(), until)
+			if calls != 1 || !ok || f.State() != zqic.ConnDraining {
+				t.Fatal("reset notification and draining period", calls, f.State(), until)
 			}
 			var replacement zqic.ConnRef
 			if tc.reuse {

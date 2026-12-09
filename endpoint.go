@@ -5,7 +5,6 @@
 package zqic
 
 import (
-	"bytes"
 	"math"
 	"math/bits"
 	"net/netip"
@@ -325,33 +324,26 @@ func (e *Endpoint) openDatagram(dst, wire []byte, path DatagramPath, now time.Ti
 	if len(wire) == 0 || !IsLongHeader(wire[0]) {
 		return e.OpenPacket(dst, wire, path, now)
 	}
-	var firstCID, short []byte
-	var received int
-	for tail := wire; len(tail) != 0; {
-		h, part, err := ParseProtectedPacket(tail, e.cidLength)
-		if err != nil {
-			break
-		}
-		if len(tail) == len(wire) {
-			if len(h.DCID) != e.cidLength {
-				return ConnRef{}, nil
-			}
-			firstCID = h.DCID
-		}
-		if bytes.Equal(h.DCID, firstCID) && part[0]&0x40 != 0 {
-			received += len(part)
-			if h.Form == HeaderShort {
-				short = part
-			}
-		}
-		tail = tail[len(part):]
-	}
-	if received == 0 {
+	firstCID, short, received := coalescedPayload(wire, e.cidLength)
+	if received == 0 || len(firstCID) != e.cidLength {
 		return ConnRef{}, nil
 	}
 	// The service already checked the complete long-header datagram for a reset.
 	ref, _, err := e.receiveDatagram(dst, short, firstCID, path, now, len(wire), received)
 	return ref, err
+}
+
+// The first long header identifies the destination. Count complete packets
+// for that ID even when their keys are unavailable.
+func coalescedPayload(wire []byte, shortCIDLen int) (firstCID, short []byte, received int) {
+	d := coalescedDatagram{remaining: wire, shortCIDLen: shortCIDLen}
+	for h, part := range d.packets {
+		received += len(part)
+		if h.Form == HeaderShort {
+			short = part
+		}
+	}
+	return d.destination, short, received
 }
 
 // udpSize checks the negotiated receive limit. received counts only bytes
@@ -366,11 +358,28 @@ func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, 
 	}
 	s := &e.slots[route.slot]
 	f := s.flight
-	if f == nil {
+	path, ok = path.canonical()
+	if !ok {
 		return ConnRef{}, false, nil
 	}
-	path, ok = path.canonical()
-	if !ok || s.path.Local != path.Local || s.path.Peer.Addr() != path.Peer.Addr() ||
+	if f == nil {
+		// A short-header arrival on the bound server path can fund opening
+		// output before 1-RTT keys exist. A recognized reset belongs to
+		// the flight whose token matched.
+		if o := s.opening; o != nil && o.h != nil && !o.h.amp.IsValidated() &&
+			matchesOpeningPath(s.path, path) && udpSize <= int(o.localParams.MaxUDPPayloadSize) {
+			if reset, err := e.detectReset(packet, path.Peer, now); err != nil {
+				return reset, true, err
+			}
+			if !o.expire(now) {
+				o.h.RecordReceived(uint64(received))
+				o.ref.wake()
+			}
+			return ConnRef{}, true, nil
+		}
+		return ConnRef{}, false, nil
+	}
+	if s.path.Local != path.Local || s.path.Peer.Addr() != path.Peer.Addr() ||
 		f.paths == nil && s.path.Peer != path.Peer ||
 		s.path.Interface != 0 && s.path.Interface != path.Interface || udpSize > len(f.early.buf) {
 		return ConnRef{}, false, nil

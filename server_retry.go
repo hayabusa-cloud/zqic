@@ -83,14 +83,6 @@ func NewRetryListener(cfg RetryListenerConfig) (*RetryListener, error) {
 	}, nil
 }
 
-func retryInitial(datagram []byte) (PacketHeader, []byte, bool) {
-	if len(datagram) < 1200 || datagram[0]&0xf0 != 0xc0 {
-		return PacketHeader{}, nil, false
-	}
-	h, wire, err := ParseProtectedPacket(datagram, 0)
-	return h, wire, err == nil && h.Version == Version1 && h.Type == PacketInitial && h.PayloadLen >= 20
-}
-
 func (l *RetryListener) advance(now time.Time) error {
 	if !l.started {
 		l.origin, l.started = now, true
@@ -131,11 +123,18 @@ func (l *RetryListener) authenticate(body []byte, path DatagramPath, client, ret
 // nil error mean discard. The returned packet borrows dst and can be sent to
 // the supplied path. No connection, TLS state or admission slot is reserved.
 func (l *RetryListener) Issue(dst, datagram []byte, path DatagramPath, retryCID ConnID, now time.Time) ([]byte, error) {
-	h, _, ok := retryInitial(datagram)
-	if !ok || len(h.Token) != 0 || len(h.DCID) < 8 {
+	d := coalescedDatagram{remaining: datagram}
+	var h PacketHeader
+	for candidate := range d.clientInitials {
+		if len(candidate.Token) == 0 && len(candidate.DCID) >= 8 {
+			h = candidate
+			break
+		}
+	}
+	if h.DCID == nil {
 		return nil, nil
 	}
-	path, ok = path.canonical()
+	path, ok := path.canonical()
 	if !ok {
 		return nil, ErrDatagramPath
 	}
@@ -155,10 +154,11 @@ func (l *RetryListener) Issue(dst, datagram []byte, path DatagramPath, retryCID 
 
 // RetryOpening transfers an admitted server flight and its client Initial
 // read key. The flight has already processed PacketNumber and counted the
-// whole datagram. Continue at datagram[PacketLen:] and drain its Initial
-// CRYPTO into TLS. Include OriginalDCID and RetrySCID in the server's
-// authenticated transport parameters. On a local transport error, WriteRefusal
-// can produce the protected reply. RetryAt is set on ErrWouldBlock.
+// whole datagram. Drain its Initial CRYPTO into TLS and continue at
+// datagram[PacketLen:]. This offset includes any skipped prefix.
+// Include OriginalDCID and RetrySCID in the server's authenticated transport
+// parameters. On a local transport error, WriteRefusal can produce the
+// protected reply. RetryAt is set on ErrWouldBlock.
 type RetryOpening struct {
 	Flight                              *HandshakeFlight
 	InitialReadKey                      *PacketKeys
@@ -171,7 +171,7 @@ type RetryOpening struct {
 
 // Accept checks a returning Initial on its observed path. localCID is the
 // source CID for the server's Initial. Supply scratch disjoint from the
-// datagram with length at least the first packet's length minus 16.
+// datagram with length at least the largest Initial to open minus 16 bytes.
 //
 // A nil flight and nil error mean discard. A TransportCloseError belongs to
 // this opening. Call WriteRefusal on the returned value to send the error.
@@ -182,80 +182,87 @@ type RetryOpening struct {
 // admitted flight belong to its CID route.
 func (l *RetryListener) Accept(scratch, datagram []byte, path DatagramPath, localCID ConnID, now time.Time) (RetryOpening, error) {
 	var none RetryOpening
-	h, wire, ok := retryInitial(datagram)
-	if !ok || len(h.Token) < retryTokenHeader+8+sha256.Size || len(h.Token) > retryTokenMax || h.Token[0] != retryTokenKind {
-		return none, nil
-	}
-	path, ok = path.canonical()
-	if !ok {
-		return none, ErrDatagramPath
-	}
-	if err := l.advance(now); err != nil {
-		return none, err
-	}
-	retryCID, _ := NewConnID(h.DCID)
-	client, _ := NewConnID(h.SCID)
-	n := len(h.Token) - sha256.Size
-	tag := l.authenticate(h.Token[:n], path, client, retryCID)
-	if !hmac.Equal(tag[:], h.Token[n:]) {
-		return none, nil
-	}
-	issued := binary.BigEndian.Uint64(h.Token[1:])
-	until := issued + uint64(l.cfg.Lifetime)
-	if _, used := l.claimed[tag]; used && l.tick < until {
-		return none, nil
-	}
-	if len(scratch) < len(wire)-16 {
-		return none, io.ErrShortBuffer
-	}
-	read, write, err := InitialPacketKeys(h.DCID)
-	if err != nil {
-		return none, err
-	}
-	decision := retryRefusal{listener: l, claim: retryClaim{tag: tag, until: until}, key: write, client: client, retry: retryCID}
-	data, pn, err := read.OpenTo(scratch, wire, h.PacketNumOff, -1)
-	if err != nil {
-		if err == ErrReservedBits {
-			return decision.report(ProtocolViolation, 0)
+	d := coalescedDatagram{remaining: datagram}
+	var read, write *PacketKeys
+	for h, wire := range d.clientInitials {
+		if len(h.Token) < retryTokenHeader+8+sha256.Size || len(h.Token) > retryTokenMax || h.Token[0] != retryTokenKind {
+			continue
 		}
-		return none, nil
-	}
-	var refusalCode TransportError
-	switch first := l.slots[0].until; {
-	case l.tick >= until:
-		refusalCode = InvalidToken
-	case first > l.tick && first >= until:
-		refusalCode = ConnectionRefused
-	case first > l.tick:
-		return RetryOpening{RetryAt: now.Add(time.Duration(first - l.tick))}, iox.ErrWouldBlock
-	}
-	if refusalCode != NoError {
-		if fr, ok := closingFrame(data, false); ok {
-			return none, TransportCloseError{Code: TransportError(fr.ErrorCode), Remote: true}
+		path, ok := path.canonical()
+		if !ok {
+			return none, ErrDatagramPath
 		}
-		return decision.report(refusalCode, 0)
-	}
-	f, err := NewHandshakeFlight(ServerRole, localCID, client, l.cfg.CryptoCapacity)
-	if err != nil {
-		return none, err
-	}
-	if err = f.SetWriteKey(PNSpaceInitial, write); err != nil {
-		return none, err
-	}
-	f.ValidateAddress()
-	f.RecordReceived(uint64(len(datagram)))
-	if err = f.Receive(PNSpaceInitial, pn, data, now); err != nil {
-		if closing := f.closing; closing != nil && !closing.cause.Remote {
-			return decision.report(closing.cause.Code, closing.trigger)
+		if err := l.advance(now); err != nil {
+			return none, err
 		}
-		return none, err
+		retryCID, _ := NewConnID(h.DCID)
+		client, _ := NewConnID(h.SCID)
+		n := len(h.Token) - sha256.Size
+		tag := l.authenticate(h.Token[:n], path, client, retryCID)
+		if !hmac.Equal(tag[:], h.Token[n:]) {
+			continue
+		}
+		issued := binary.BigEndian.Uint64(h.Token[1:])
+		until := issued + uint64(l.cfg.Lifetime)
+		if _, used := l.claimed[tag]; used && l.tick < until {
+			continue
+		}
+		if len(scratch) < len(wire)-16 {
+			return none, io.ErrShortBuffer
+		}
+		if read == nil {
+			var err error
+			read, write, err = InitialPacketKeys(h.DCID)
+			if err != nil {
+				return none, err
+			}
+		}
+		decision := retryRefusal{listener: l, claim: retryClaim{tag: tag, until: until}, key: write, client: client, retry: retryCID}
+		data, pn, err := read.OpenTo(scratch, wire, h.PacketNumOff, -1)
+		if err != nil {
+			if err == ErrReservedBits {
+				return decision.report(ProtocolViolation, 0)
+			}
+			continue
+		}
+		var refusalCode TransportError
+		switch first := l.slots[0].until; {
+		case l.tick >= until:
+			refusalCode = InvalidToken
+		case first > l.tick && first >= until:
+			refusalCode = ConnectionRefused
+		case first > l.tick:
+			return RetryOpening{RetryAt: now.Add(time.Duration(first - l.tick))}, iox.ErrWouldBlock
+		}
+		if refusalCode != NoError {
+			if fr, ok := closingFrame(data, false); ok {
+				return none, TransportCloseError{Code: TransportError(fr.ErrorCode), Remote: true}
+			}
+			return decision.report(refusalCode, 0)
+		}
+		f, err := NewHandshakeFlight(ServerRole, localCID, client, l.cfg.CryptoCapacity)
+		if err != nil {
+			return none, err
+		}
+		if err = f.SetWriteKey(PNSpaceInitial, write); err != nil {
+			return none, err
+		}
+		f.ValidateAddress()
+		f.RecordReceived(uint64(len(datagram)))
+		if err = f.Receive(PNSpaceInitial, pn, data, now); err != nil {
+			if closing := f.closing; closing != nil && !closing.draining {
+				return decision.report(closing.transportCode(), closing.trigger)
+			}
+			return none, err
+		}
+		original, _ := NewConnID(h.Token[retryTokenHeader:n])
+		l.remember(decision.claim)
+		return RetryOpening{
+			Flight: f, InitialReadKey: read, OriginalDCID: original, RetrySCID: retryCID, ClientSCID: client,
+			PacketNumber: pn, PacketLen: len(datagram) - len(d.remaining),
+		}, nil
 	}
-	original, _ := NewConnID(h.Token[retryTokenHeader:n])
-	l.remember(decision.claim)
-	return RetryOpening{
-		Flight: f, InitialReadKey: read, OriginalDCID: original, RetrySCID: retryCID, ClientSCID: client,
-		PacketNumber: pn, PacketLen: len(wire),
-	}, nil
+	return none, nil
 }
 
 func (l *RetryListener) forget(claim retryClaim) {

@@ -4,8 +4,9 @@ Go callers import `code.hybscloud.com/zqic`. Start with the [package instruction
 
 | Topic | Start here |
 | --- | --- |
-| Protocol rules, stream ordering, packet budgets and recovery | [Transport](transport/INDEX.md) |
+| Opening a client or server connection on urex | [Caller setup](../transport.md#opening-a-connection) and [TLS and admission sources](source.md) |
 | Packet ownership, timers and the urex UDP service | [Packet host](host/INDEX.md) |
+| Protocol rules, stream ordering, packet budgets and recovery | [Transport](transport/INDEX.md) |
 | Stream backpressure and buffer reuse | [Nonblocking results](refs/nonblocking-outcomes.md) and [buffer lifetimes](refs/resource-ownership.md) |
 | Wire formats and negotiated extensions | [QUIC and HTTP/3 references](refs/quic-wire.md) |
 | Changing or reviewing the Go implementation | [Contributor instructions](contributing/INDEX.md), [task guides](skills/INDEX.md) and [package rules](../rules/INDEX.md) |

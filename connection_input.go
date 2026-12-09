@@ -33,7 +33,7 @@ func (c *Conn) OnPathPacketReceived(pathID uint64, pn int64, frames []ParsedFram
 	}
 	if c.State == ConnClosing {
 		if f := peerCloseFrame(frames); f != nil && state.RecordRecv(pn) {
-			c.receiveClose(f)
+			c.receivePeerClose(f.Type, f.ErrorCode, f.Reason)
 		}
 		return
 	}
@@ -55,9 +55,16 @@ func (c *Conn) OnPathPacketReceived(pathID uint64, pn int64, frames []ParsedFram
 		}
 		c.processFrame(f, now, p, ack)
 		if c.closing() {
+			if cl := c.Scheduler.close; cl != nil && c.closeCause == nil {
+				// A caller-supplied projection can lack a representable wire type.
+				if ft <= MaxVarint {
+					cl.trigger = uint64(ft)
+				}
+				c.notifyClose(TransportCloseError{Code: TransportError(cl.errorCode)}, cl.errorCode, nil)
+			}
 			if c.State == ConnClosing {
 				if peer := peerCloseFrame(frames[i+1:]); peer != nil {
-					c.receiveClose(peer)
+					c.receivePeerClose(peer.Type, peer.ErrorCode, peer.Reason)
 				}
 			}
 			return
@@ -81,16 +88,29 @@ func peerCloseFrame(frames []ParsedFrame) *ParsedFrame {
 	return nil
 }
 
-func (c *Conn) receiveClose(f *ParsedFrame) {
-	wasClosing := c.State == ConnClosing
+func (c *Conn) receivePeerClose(typ FrameType, code uint64, reason []byte) {
+	if c.enterDraining() {
+		c.notifyClose(wireCloseError(code, typ == FrameApplicationClose, true), code, reason)
+	}
+}
+
+func (c *Conn) enterDraining() bool {
 	state, err := ConnTransition(c.State, EventClose)
 	if err != nil {
-		return
+		return false
 	}
 	c.State = state
 	c.Scheduler.discardOutput()
-	if !wasClosing && c.handler != nil {
-		c.handler.OnConnectionClose(&c.State, f.ErrorCode, slices.Clip(f.Reason))
+	return true
+}
+
+func (c *Conn) notifyClose(cause error, code uint64, reason []byte) {
+	if c.closeCause != nil {
+		return
+	}
+	c.closeCause = cause
+	if c.handler != nil {
+		c.handler.OnConnectionClose(&c.State, code, slices.Clip(reason))
 	}
 }
 
@@ -243,7 +263,7 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 		}
 
 	case f.Type == FrameConnectionClose || f.Type == FrameApplicationClose:
-		c.receiveClose(f)
+		c.receivePeerClose(f.Type, f.ErrorCode, f.Reason)
 
 	case f.Type == FrameHandshakeDone || f.Type == FrameNewToken:
 		// RFC 9000 §§19.7, 19.20: these frames are server-to-client only.

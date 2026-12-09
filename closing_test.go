@@ -158,6 +158,10 @@ func TestAbortDuringWrappedStreamDelivery(t *testing.T) {
 
 func TestConnectionPeerDraining(t *testing.T) {
 	for _, typ := range []zqic.FrameType{zqic.FrameConnectionClose, zqic.FrameApplicationClose} {
+		var want error = zqic.TransportCloseError{Code: 7, Remote: true}
+		if typ == zqic.FrameApplicationClose {
+			want = zqic.ApplicationCloseError{Code: 7, Remote: true}
+		}
 		var c *zqic.Conn
 		calls := 0
 		h := &closeObserver{notify: func(state zqic.ConnState, code uint64, reason []byte) {
@@ -165,9 +169,15 @@ func TestConnectionPeerDraining(t *testing.T) {
 			if state != zqic.ConnDraining || code != 7 || string(reason) != "bye" {
 				t.Fatal("peer close notification", state, code, reason)
 			}
+			if got := c.CloseCause(); got != want {
+				t.Fatalf("cause in handler = %v, want %v", got, want)
+			}
 			c.Scheduler.EnqueueConnectionClose(0, nil)
 		}}
 		c = datagramConn(t, h, 32, 32)
+		if err := c.CloseCause(); err != nil {
+			t.Fatal("open connection", err)
+		}
 		now := time.Unix(12, 0)
 		if err := c.QueueDatagram([]byte("queued")); err != nil {
 			t.Fatal(err)
@@ -206,6 +216,37 @@ func TestConnectionOwnerSuppliedPeerClose(t *testing.T) {
 	}
 }
 
+func TestConnectionTransportCloseTrigger(t *testing.T) {
+	now := time.Unix(42, 0)
+	for _, tc := range []struct {
+		name    string
+		frame   zqic.ParsedFrame
+		trigger zqic.FrameType
+	}{
+		{"wrong role", zqic.ParsedFrame{Type: zqic.FrameHandshakeDone}, zqic.FrameHandshakeDone},
+		{"invalid projection", zqic.ParsedFrame{Type: zqic.FrameMaxPathID, Err: zqic.ErrFrameEncoding}, zqic.FrameMaxPathID},
+		{"unencodable type", zqic.ParsedFrame{Type: zqic.MaxVarint + 1, Err: zqic.ErrFrameEncoding}, 0},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			h := new(closeObserver)
+			c := datagramConn(t, h, 16, 16)
+			calls := 0
+			h.notify = func(_ zqic.ConnState, code uint64, _ []byte) {
+				calls++
+				b, _ := c.Tick(now)
+				fr, n, err := zqic.ParseFrame(b)
+				if err != nil || n != len(b) || fr.Type != zqic.FrameConnectionClose || fr.ErrorCode != code || fr.FrameTypeVal != uint64(tc.trigger) {
+					t.Errorf("close body %x, want code %#x and frame %#x, err %v", b, code, tc.trigger, err)
+				}
+			}
+			c.OnPacketReceived(0, []zqic.ParsedFrame{tc.frame}, now)
+			if calls != 1 {
+				t.Fatalf("close callbacks %d, want 1", calls)
+			}
+		})
+	}
+}
+
 func TestConnectionLocalClosing(t *testing.T) {
 	var now time.Time
 	calls := 0
@@ -236,8 +277,44 @@ func TestConnectionLocalClosing(t *testing.T) {
 		t.Fatal("ordinary frame during closing")
 	}
 	c.OnPacketReceived(1, []zqic.ParsedFrame{{Type: zqic.FrameApplicationClose}}, now)
-	if c.State != zqic.ConnDraining || calls != 1 {
-		t.Fatal("crossed close", c.State, calls)
+	if c.State != zqic.ConnDraining || calls != 1 || c.CloseCause() != (zqic.TransportCloseError{Code: 7}) {
+		t.Fatal("crossed close", c.State, calls, c.CloseCause())
+	}
+}
+
+func TestCloseCauseDuringCallbackAbort(t *testing.T) {
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	var f *zqic.ApplicationFlight
+	var ref zqic.ConnRef
+	want := zqic.ApplicationCloseError{Code: 7, Remote: true}
+	abort := errors.New("return the route")
+	calls := 0
+	h := &closeObserver{notify: func(state zqic.ConnState, _ uint64, _ []byte) {
+		calls++
+		if state != zqic.ConnDraining || f.CloseCause() != want {
+			t.Fatal("before abort", state, f.CloseCause())
+		}
+		if err := ref.Abort(abort); err != nil {
+			t.Fatal(err)
+		}
+	}}
+	f = smallReceiveFlight(t, h)
+	ref, err = ep.Adopt(endpointPath(), f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := f.Receive(0, []byte{0x1d, 7, 0}, time.Unix(100, 0)); err != abort {
+		t.Fatal("receive after callback abort", err)
+	}
+	next := smallReceiveFlight(t, nil)
+	if _, err := ep.Adopt(endpointPath(), next); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || f.Err() != abort || f.CloseCause() != want || next.CloseCause() != nil {
+		t.Fatal("after route reuse", calls, f.Err(), f.CloseCause(), next.CloseCause())
 	}
 }
 

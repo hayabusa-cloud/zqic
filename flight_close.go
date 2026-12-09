@@ -13,8 +13,9 @@ func TLSAlertCode(alert uint8) TransportError { return 0x100 + TransportError(al
 // levels published after their latest request. Repeated input during closing
 // can renew a reply at most once per PTO, up to the original deadline.
 type flightClose struct {
-	cause                TransportCloseError
+	cause                error
 	trigger              uint64
+	draining             bool
 	levels, due, covered uint8
 	until, nextReply     time.Time
 	interval             time.Duration
@@ -25,15 +26,23 @@ func newFlightClose(now time.Time, pto time.Duration) *flightClose {
 }
 
 func (c *flightClose) heard(now time.Time) {
-	if !c.cause.Remote && !now.Before(c.nextReply) && now.Before(c.until) {
+	if !c.draining && !now.Before(c.nextReply) && now.Before(c.until) {
 		c.due, c.covered = c.levels, 0
 		c.nextReply = now.Add(c.interval)
 	}
 }
 
-func (c *flightClose) drain(code TransportError) {
-	c.cause = TransportCloseError{Code: code, Remote: true}
+func (c *flightClose) drain(cause error) {
+	c.cause, c.draining = cause, true
 	c.levels, c.due, c.covered = 0, 0, 0
+}
+
+// Initial and Handshake packets carry only transport codes (RFC 9000 §10.2.3).
+func (c *flightClose) transportCode() TransportError {
+	if e, ok := c.cause.(TransportCloseError); ok {
+		return e.Code
+	}
+	return ApplicationError
 }
 
 // State returns the opening state, or the connection state after handoff.
@@ -45,7 +54,7 @@ func (f *HandshakeFlight) State() ConnState {
 		return ConnClosed
 	}
 	if c := f.closing; c != nil {
-		if c.cause.Remote {
+		if c.draining {
 			return ConnDraining
 		}
 		return ConnClosing
@@ -56,29 +65,42 @@ func (f *HandshakeFlight) State() ConnState {
 // CloseTransport starts local closing. A TLS owner passes TLSAlertCode(alert)
 // for a fatal alert. Drive Prepare and NextDeadline until the flight retires.
 func (f *HandshakeFlight) CloseTransport(code TransportError, now time.Time) error {
+	return f.closeTransport(code, 0, now)
+}
+
+func (f *HandshakeFlight) closeTransport(code TransportError, trigger uint64, now time.Time) error {
 	if f.application != nil {
-		return f.application.CloseTransport(code, now)
+		return f.application.closeLocal(schedClose{errorCode: uint64(code), trigger: trigger}, now)
 	}
 	if code > MaxVarint || f.err != nil || f.closing != nil {
 		return ErrInvalidTransition
 	}
 	c := newFlightClose(now, backedOffPTO(f.loss.PTO(), f.backoff))
 	c.cause = TransportCloseError{Code: code}
+	c.trigger = trigger
 	f.startClosing(c)
 	return nil
 }
 
 // CloseTransport starts local closing with a QUIC transport error code.
 func (f *ApplicationFlight) CloseTransport(code TransportError, now time.Time) error {
+	return f.closeLocal(schedClose{errorCode: uint64(code)}, now)
+}
+
+func (f *ApplicationFlight) closeLocal(frame schedClose, now time.Time) error {
 	if err := f.checkActive(now); err != nil {
 		return err
 	}
-	if code > MaxVarint {
+	if !f.conn.Scheduler.enqueueClose(frame) {
 		return ErrInvalidTransition
 	}
-	f.conn.closeWithTransportError(code)
-	f.beginRetirement(now, 0)
+	f.retireLocalClose(now, frame.reason)
 	return nil
+}
+
+func (f *ApplicationFlight) retireLocalClose(now time.Time, reason []byte) {
+	cl := f.conn.Scheduler.close
+	f.beginRetirement(now, wireCloseError(cl.errorCode, cl.application, false), cl.errorCode, reason)
 }
 
 func (f *HandshakeFlight) startClosing(c *flightClose) {
@@ -88,7 +110,7 @@ func (f *HandshakeFlight) startClosing(c *flightClose) {
 	for i := range f.space {
 		s := &f.space[i]
 		s.retireCrypto(f.cc)
-		if s.key == nil || c.cause.Remote {
+		if s.key == nil || c.draining {
 			continue
 		}
 		if i == int(PNSpaceInitial) && f.role == ClientRole && f.space[PNSpaceHandshake].key != nil {
@@ -100,32 +122,37 @@ func (f *HandshakeFlight) startClosing(c *flightClose) {
 }
 
 func (f *HandshakeFlight) reject(code TransportError, payload []byte, now time.Time) error {
-	if err := f.CloseTransport(code, now); err != nil {
+	trigger, _ := ConsumeVarint(payload)
+	if err := f.closeTransport(code, trigger, now); err != nil {
 		return err
-	}
-	if cl := f.closing; cl != nil {
-		cl.trigger, _ = ConsumeVarint(payload)
-		if a := f.application; a != nil && a.conn.Scheduler.close != nil {
-			a.conn.Scheduler.close.trigger = cl.trigger
-		}
 	}
 	return TransportCloseError{Code: code}
 }
 
-func (f *HandshakeFlight) receiveClose(fr *Frame, now time.Time) error {
-	code := TransportError(fr.ErrorCode)
-	if a := f.application; a != nil {
-		a.conn.receiveClose(&ParsedFrame{ErrorCode: fr.ErrorCode, Reason: fr.ReasonPhrase})
-		a.beginRetirement(now, code)
-	} else {
-		if f.closing == nil {
-			f.closing = newFlightClose(now, backedOffPTO(f.loss.PTO(), f.backoff))
-		}
-		f.closing.drain(code)
-		f.DiscardSpace(PNSpaceInitial)
-		f.DiscardSpace(PNSpaceHandshake)
+func (f *ApplicationFlight) receivePeerClose(fr *Frame, now time.Time) error {
+	cause := wireCloseError(fr.ErrorCode, fr.Type == FrameApplicationClose, true)
+	f.drain(now, cause, fr.ErrorCode, fr.ReasonPhrase)
+	return cause
+}
+
+func (f *ApplicationFlight) drain(now time.Time, cause error, code uint64, reason []byte) {
+	if f.conn.enterDraining() {
+		f.beginRetirement(now, cause, code, reason)
 	}
-	return TransportCloseError{Code: code, Remote: true}
+}
+
+func (f *HandshakeFlight) receiveClose(fr *Frame, now time.Time) error {
+	if a := f.application; a != nil {
+		return a.receivePeerClose(fr, now)
+	}
+	if f.closing == nil {
+		f.closing = newFlightClose(now, backedOffPTO(f.loss.PTO(), f.backoff))
+	}
+	cause := TransportCloseError{Code: TransportError(fr.ErrorCode), Remote: true}
+	f.closing.drain(cause)
+	f.DiscardSpace(PNSpaceInitial)
+	f.DiscardSpace(PNSpaceHandshake)
+	return cause
 }
 
 // During local closing only a peer close can change the transport state.

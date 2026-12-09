@@ -10,7 +10,6 @@ import (
 	"crypto/tls"
 	"crypto/x509"
 	"math/big"
-	"os"
 	"testing"
 	"time"
 
@@ -19,14 +18,36 @@ import (
 
 func openingCredentials(t *testing.T) *tls.Config {
 	t.Helper()
+	return openingCredentialsFrom(t, nil)
+}
+
+func openingCredentialsFrom(t *testing.T, issuer *tls.Certificate) *tls.Config {
+	t.Helper()
+	template := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"peer.test"},
+		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
+	cert := openingCertificate(t, template, issuer)
+	if issuer == nil {
+		issuer = &cert
+	}
+	pool := x509.NewCertPool()
+	pool.AddCert(issuer.Leaf)
+	return &tls.Config{Certificates: []tls.Certificate{cert}, RootCAs: pool, ClientCAs: pool,
+		ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "peer.test", NextProtos: []string{"zqic-test"}}
+}
+
+func openingCertificate(t *testing.T, template *x509.Certificate, issuer *tls.Certificate) tls.Certificate {
+	t.Helper()
 	pub, priv, err := ed25519.GenerateKey(rand.Reader)
 	if err != nil {
 		t.Fatal(err)
 	}
 	now := time.Now()
-	cert := &x509.Certificate{SerialNumber: big.NewInt(1), DNSNames: []string{"peer.test"}, NotBefore: now.Add(-time.Hour), NotAfter: now.Add(time.Hour),
-		KeyUsage: x509.KeyUsageDigitalSignature, ExtKeyUsage: []x509.ExtKeyUsage{x509.ExtKeyUsageClientAuth, x509.ExtKeyUsageServerAuth}}
-	der, err := x509.CreateCertificate(rand.Reader, cert, cert, pub, priv)
+	template.NotBefore, template.NotAfter = now.Add(-time.Hour), now.Add(time.Hour)
+	parent, signer := template, priv
+	if issuer != nil {
+		parent, signer = issuer.Leaf, issuer.PrivateKey.(ed25519.PrivateKey)
+	}
+	der, err := x509.CreateCertificate(rand.Reader, template, parent, pub, signer)
 	if err != nil {
 		t.Fatal(err)
 	}
@@ -34,19 +55,7 @@ func openingCredentials(t *testing.T) *tls.Config {
 	if err != nil {
 		t.Fatal(err)
 	}
-	pool := x509.NewCertPool()
-	pool.AddCert(leaf)
-	return &tls.Config{Certificates: []tls.Certificate{{Certificate: [][]byte{der}, PrivateKey: priv}}, RootCAs: pool, ClientCAs: pool,
-		ClientAuth: tls.RequireAndVerifyClientCert, ServerName: "peer.test", NextProtos: []string{"zqic-test"}}
-}
-
-func hasOwnerTLS(t *testing.T) bool {
-	t.Helper()
-	_, ok := any(new(tls.QUICConn)).(interface{ PrepareOwner() error })
-	if !ok && os.Getenv("ZQIC_REQUIRE_OWNER_TLS") == "1" {
-		t.Fatal(zqic.ErrOwnerTLS)
-	}
-	return ok
+	return tls.Certificate{Certificate: [][]byte{der}, PrivateKey: priv, Leaf: leaf}
 }
 
 func TestPrepareOpening(t *testing.T) {
@@ -54,12 +63,6 @@ func TestPrepareOpening(t *testing.T) {
 	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 		cfg.Role = role
 		p, err := zqic.PrepareOpening(cfg)
-		if !hasOwnerTLS(t) {
-			if p != nil || err != zqic.ErrOwnerTLS {
-				t.Fatal("compiler without prepared TLS", p, err)
-			}
-			continue
-		}
 		if err != nil {
 			t.Fatal(err)
 		}

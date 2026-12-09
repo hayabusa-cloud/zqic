@@ -2826,37 +2826,33 @@ func TestQpackEncodeEmptyBuffer(t *testing.T) {
 	}
 }
 
-// BBR: trigger ProbeRTT exit back to Startup (filledPipe=false, priorCwnd restore).
 func TestBBRProbeRTTBackToStartupCwndRestore(t *testing.T) {
 	b := zqic.NewBBR()
-	now := time.Now()
-	// Send/ack a few packets to establish RTprop but don't fill pipe
-	for i := 0; i < 3; i++ {
-		sent := now.Add(time.Duration(i) * 50 * time.Millisecond)
-		b.OnPacketSent(1200, sent)
-		b.OnPacketAcked(1200, sent, sent.Add(20*time.Millisecond))
+	start := time.Unix(1, 0)
+	b.OnPacketSent(1200, start)
+	b.OnPacketAcked(1200, start, start.Add(20*time.Millisecond))
+	saved := b.CongestionWindow()
+
+	drained := start.Add(11 * time.Second)
+	sent := drained.Add(-10 * time.Millisecond)
+	b.OnPacketSent(1200, sent)
+	b.OnPacketAcked(1200, sent, drained)
+	if b.InSlowStart() || b.CongestionWindow() != 4*zqic.MaxDatagramSize || b.RTprop() != 10*time.Millisecond {
+		t.Fatalf("expired minimum with a smaller sample: mode %d, window %d, RTT %v", b.Mode(), b.CongestionWindow(), b.RTprop())
 	}
-	cwndBefore := b.CongestionWindow()
-
-	// Jump 15s to expire RTprop → enter ProbeRTT
-	future := now.Add(15 * time.Second)
-	b.OnPacketSent(1200, future)
-	b.OnPacketAcked(1200, future, future.Add(20*time.Millisecond))
-
-	// Complete ProbeRTT: drain inflight and wait 200ms+
-	for i := 0; i < 50; i++ {
-		t2 := future.Add(time.Duration(250+i*20) * time.Millisecond)
-		b.OnPacketSent(100, t2)
-		b.OnPacketAcked(100, t2, t2.Add(20*time.Millisecond))
+	done := drained.Add(200 * time.Millisecond)
+	b.OnPacketSent(1200, drained)
+	b.OnPacketAcked(1200, drained, done)
+	if !b.InSlowStart() || b.CongestionWindow() < saved {
+		t.Fatalf("at probe exit: mode %d, window %d, saved %d", b.Mode(), b.CongestionWindow(), saved)
 	}
 
-	// Should be back in Startup (pipe never filled)
-	if !b.InSlowStart() {
-		t.Logf("expected InSlowStart after ProbeRTT with unfilled pipe")
-	}
-	// priorCwnd should have been restored
-	if cwndBefore > 0 && b.CongestionWindow() < cwndBefore/2 {
-		t.Logf("cwnd %d smaller than expected (was %d)", b.CongestionWindow(), cwndBefore)
+	// The minimum-RTT window starts again on completion of the probe.
+	next := done.Add(10*time.Second - time.Nanosecond)
+	b.OnPacketSent(1200, next.Add(-20*time.Millisecond))
+	b.OnPacketAcked(1200, next.Add(-20*time.Millisecond), next)
+	if b.Mode() == 3 {
+		t.Fatal("probe reentered before the new minimum-RTT window expired")
 	}
 }
 
