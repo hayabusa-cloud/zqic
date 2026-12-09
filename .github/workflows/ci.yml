@@ -72,6 +72,7 @@ jobs:
         run: |
           bundle="$RUNNER_TEMP/zqic-tests"
           mkdir -p "$bundle/normal" "$bundle/race"
+          go version > "$bundle/go-version.txt"
           go test -c -o "$bundle/normal/" ./...
           go test -race -covermode=atomic -c -o "$bundle/race/" ./...
       - uses: actions/upload-artifact@v7
@@ -94,6 +95,8 @@ jobs:
           path: ${{ runner.temp }}/zqic-tests
       - name: Run the native suites and collect statement coverage
         working-directory: ${{ runner.temp }}/zqic-tests
+        env:
+          ZQIC_REQUIRE_OWNER_TLS: ${{ matrix.go-version == 'stable' && '1' || '0' }}
         run: |
           uname -srmo
           kernel=$(uname -r)

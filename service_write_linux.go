@@ -19,12 +19,17 @@ import (
 // ErrAppendDenied means the current grant refused the unaccepted suffix.
 var ErrAppendDenied = errors.New("zqic: stream append denied")
 
-// Append requests one complete stream append. The owner checks grant before
-// each write attempt. A nil grant permits it. Keep data valid and immutable
-// until done receives the total locally accepted byte count and final error.
+// Append queues data for writing on the service owner. The owner checks grant
+// before each write attempt. A nil grant permits the write. Keep data valid
+// and immutable until done runs.
+//
+// done receives the number of bytes accepted from data and the final error.
+// If grant returns false while the service and writer are open, done receives
+// [ErrAppendDenied]. Bytes accepted by this or earlier writes keep their offsets.
 // Closing or resetting the writer settles its suffix with io.ErrClosedPipe.
 // Aborting the connection wakes parked appends and supplies their terminal
 // cause. A service that stops before completion supplies its own error.
+//
 // A refusal to enqueue returns immediately without taking data or calling done.
 // If the service has reached its append limit or any copy of w has a pending
 // request, Append returns iox.ErrWouldBlock. The callback can append to w again.

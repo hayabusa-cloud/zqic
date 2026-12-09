@@ -1,0 +1,57 @@
+name: Benchmarks
+
+on:
+  workflow_run:
+    workflows: [CI]
+    types: [completed]
+    branches: [main]
+
+permissions:
+  actions: read
+  contents: read
+
+jobs:
+  benchmarks:
+    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/download-artifact@v8
+        with:
+          name: zqic-tests-amd64-1.27.x
+          run-id: ${{ github.event.workflow_run.id }}
+          github-token: ${{ github.token }}
+          path: tests
+      - name: Measure packet protection, stream scheduling and guarded appends
+        env:
+          SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        run: |
+          set -euo pipefail
+          kernel=$(uname -r)
+          dpkg --compare-versions "${kernel%%-*}" ge 6.18
+          memlock_kib=$(ulimit -l)
+          if [[ $memlock_kib != unlimited ]] && (( memlock_kib < 65536 )); then
+            sudo prlimit --pid "$$" --memlock=67108864:67108864
+          fi
+          binary=tests/normal/zqic.test
+          chmod u+x "$binary"
+          {
+            echo "$SOURCE_SHA"
+            uname -srmo
+            cat tests/go-version.txt
+            "$binary" -test.run='^$' -test.bench='^(BenchmarkProtectedDatagramSendAndACK|BenchmarkSchedulerBuildPacketStreamFragment|BenchmarkServiceAppendBusyWriter)$' -test.benchmem -test.benchtime=200ms -test.count=10 -test.cpu=1
+          } | tee measurements.txt
+          {
+            echo '### Linux amd64, single CPU'
+            echo
+            echo 'One sample per benchmark is shown below. The artifact contains all ten samples.'
+            echo
+            echo '```text'
+            awk '/^Benchmark/ && !seen[$1]++' measurements.txt
+            echo '```'
+          } >> "$GITHUB_STEP_SUMMARY"
+      - uses: actions/upload-artifact@v7
+        with:
+          name: zqic-benchmarks-amd64
+          path: measurements.txt
+          if-no-files-found: error

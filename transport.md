@@ -23,7 +23,7 @@ if err != nil {
 return err
 ```
 
-On the server, call `PrepareOpening` with `Role: zqic.ServerRole` and pass the result to `svc.Accept`. Each accept takes one new connection. Arm enough accepts for the desired concurrency. Each dial or accept reserves one endpoint slot. A refusal leaves the preparation with the caller. After admission, `ConnRef.Abort` cancels that incarnation. `OnEstablished(ref, state)` runs once authentication succeeds. Read the negotiated ALPN and peer certificates from `state`, and obtain the flight with `ref.Flight()`. A failed opening reports its error through `ServiceConfig.OnError`. For a wildcard client socket, supply the concrete local IP in `path.Local`. [Two-role socket tests](service_opening_linux_test.go)
+On the server, call `PrepareOpening` with `Role: zqic.ServerRole` and pass the result to `svc.Accept`. Each accept takes one new connection. Arm enough accepts for the desired concurrency. Each dial or accept reserves one endpoint slot. A refusal leaves the preparation with the caller. After admission, `ConnRef.Abort` cancels that incarnation. `OnEstablished(ref, state)` runs once authentication succeeds. Read the negotiated ALPN and peer certificates from `state`, and obtain the flight with `ref.Flight()`. `ServiceConfig.OnError` identifies a failed opening by its connection reference. If a client offers no common ALPN, other armed accepts on the same socket can still take new clients. A zero reference reports a terminal host error. For a wildcard client socket, supply the concrete local IP in `path.Local`. [Two-role socket tests](service_opening_linux_test.go)
 
 ```go
 server, err := zqic.PrepareOpening(zqic.OpeningConfig{
@@ -52,6 +52,8 @@ To transfer a connection opened elsewhere, call `svc.Adopt(path, flight)` after 
 For a guarded write, call `svc.Append(writer, data, grant, done)` on that owner. If the service accepts the request, keep `data` immutable until `done` runs. Copies of a writer share one outstanding request. If that writer is busy or the socket has reached `ServiceConfig.PendingAppends`, `Append` returns `iox.ErrWouldBlock` and the caller keeps the request. Other streams can use available slots. The completion callback can enqueue the next append on the same writer. [Guarded append](service_write_linux.go)
 
 The service checks `grant` before each write attempt. A four-byte window can admit `abcd` from `abcdef` and park `ef` until an ACK frees space. If the grant then refuses, `done` receives `4` and `ErrAppendDenied`. If it still permits the write, `done` receives `6` and a nil error when the suffix enters the stream. Peer delivery and acknowledgment may follow.
+
+For length-prefixed messages, count every byte of the current message, including header bytes accepted by earlier writes. If you abandon the message before writing any of it, you can reuse the stream. If you abandon it after writing a prefix, call `writer.CloseWrite()` and send the next message on a fresh stream. Otherwise its bytes can complete the abandoned header or payload. The receiving application discards an incomplete message at FIN.
 
 Queuing stream bytes, FIN, a DATAGRAM or other transport output on an adopted connection wakes its service. A retained reader can call `Consume` after both peers go idle. As the runtime is polled, the service advertises any new byte credit. Finishing a peer-initiated stream can also return a stream slot, even when neither byte limit changes. Call `svc.Wake()` when application state changes a pending append's grant.
 

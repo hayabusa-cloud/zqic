@@ -80,6 +80,81 @@ func TestServiceDirectOpening(t *testing.T) {
 	}
 }
 
+func TestServiceOpeningProtocolMismatch(t *testing.T) {
+	if !hasOwnerTLS(t) {
+		t.Skip("direct opening requires the prepared TLS compiler")
+	}
+	failures := make(map[zqic.ConnRef]error)
+	p := boundServicePairWithConfig(t, "udp4", zqic.ServiceConfig{
+		EndpointConfig: zqic.EndpointConfig{Capacity: 2, LocalCIDLength: 8},
+		MaxPacket:      serviceTestMaxPacket,
+		Receives:       1,
+		OnError: func(ref zqic.ConnRef, err error) {
+			if previous, ok := failures[ref]; ok {
+				t.Errorf("opening reported %v after %v", err, previous)
+			}
+			failures[ref] = err
+		},
+	})
+	negotiated := make(map[zqic.ConnRef]string)
+	creds := openingCredentials(t)
+	prepare := func(role zqic.Role, protocol string) *zqic.PreparedOpening {
+		t.Helper()
+		cfg := creds.Clone()
+		cfg.NextProtos = []string{protocol}
+		opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
+			Role: role, TLS: cfg,
+			OnEstablished: func(ref zqic.ConnRef, state tls.ConnectionState) {
+				if _, ok := negotiated[ref]; ok {
+					t.Error("opening reported establishment twice")
+				}
+				negotiated[ref] = state.NegotiatedProtocol
+			},
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+		t.Cleanup(func() { _ = opening.Close() })
+		return opening
+	}
+	// Arm both accepts before the first client arrives on the shared socket.
+	var accepts [2]zqic.ConnRef
+	for i := range accepts {
+		ref, err := p.ends[1].Accept(prepare(zqic.ServerRole, "example/1"))
+		if err != nil {
+			t.Fatal(err)
+		}
+		accepts[i] = ref
+	}
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: p.ends[1].LocalAddr()}
+	next := prepare(zqic.ClientRole, "example/1")
+	refused, err := p.ends[0].Dial(path, prepare(zqic.ClientRole, "different/1"))
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return len(failures) >= 2 })
+	const noApplicationProtocol tls.AlertError = 120
+	var alert tls.AlertError
+	if !errors.As(failures[accepts[0]], &alert) || alert != noApplicationProtocol {
+		t.Fatalf("server rejected the first opening with %v", failures[accepts[0]])
+	}
+	var remote zqic.TransportCloseError
+	if !errors.As(failures[refused], &remote) || !remote.Remote || remote.Code != zqic.TLSAlertCode(uint8(alert)) {
+		t.Fatalf("client observed %v for server alert %v", failures[refused], alert)
+	}
+	client, err := p.ends[0].Dial(path, next)
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return len(negotiated) >= 2 })
+	if len(failures) != 2 || len(negotiated) != 2 || negotiated[client] != "example/1" || negotiated[accepts[1]] != "example/1" {
+		t.Fatalf("second opening: negotiated %v, failures %v", negotiated, failures)
+	}
+}
+
 func TestServiceOpeningAdmission(t *testing.T) {
 	if !hasOwnerTLS(t) {
 		t.Skip("direct opening requires the prepared TLS compiler")

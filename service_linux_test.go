@@ -56,15 +56,21 @@ func newServicePairWithParams(t *testing.T, network string, params zqic.Transpor
 
 func boundServicePair(t testing.TB, network string, capacity, pendingAppends int, onError func(zqic.ConnRef, error)) *servicePair {
 	t.Helper()
+	return boundServicePairWithConfig(t, network, zqic.ServiceConfig{
+		EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
+		MaxPacket:      serviceTestMaxPacket,
+		Receives:       1,
+		PendingAppends: pendingAppends,
+		OnError:        onError,
+	})
+}
+
+func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceConfig) *servicePair {
+	t.Helper()
 	p := new(servicePair)
 	for i := range p.ends {
 		var err error
-		p.ends[i], err = zqic.NewService(zqic.ServiceConfig{
-			EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
-			MaxPacket:      serviceTestMaxPacket, Receives: 1,
-			PendingAppends: pendingAppends,
-			OnError:        onError,
-		})
+		p.ends[i], err = zqic.NewService(cfg)
 		if err != nil {
 			t.Fatal(err)
 		}
@@ -173,13 +179,19 @@ func (p *servicePair) writer(t testing.TB) zqic.StreamWriter {
 }
 
 func TestServiceGuardedAppend(t *testing.T) {
+	const body = "abcdef"
 	for _, tc := range []struct {
-		name, network, want string
-		revoke              bool
-	}{{"retain", "udp4", "abcdef", false}, {"revoke", "udp6", "abcd", true}} {
+		name, network, header string
+		initialGrant, revoke  bool
+		wantAccepted          int
+	}{
+		{name: "retain", network: "udp4", initialGrant: true, wantAccepted: 6},
+		{name: "revoke", network: "udp6", initialGrant: true, revoke: true, wantAccepted: 4},
+		{name: "denied after header", network: "udp4", header: "\x00\x00\x00\x06"},
+	} {
 		t.Run(tc.name, func(t *testing.T) {
 			var received []byte
-			grant := true
+			grant := tc.initialGrant
 			var eof bool
 			pair := newServicePair(t, tc.network, func(r zqic.StreamReader) {
 				a, b, err := r.Peek()
@@ -202,11 +214,20 @@ func TestServiceGuardedAppend(t *testing.T) {
 				}
 			})
 			w := pair.writer(t)
+			if tc.header != "" {
+				if n, err := w.Write([]byte(tc.header)); n != len(tc.header) || err != nil {
+					t.Fatalf("header write accepted %d bytes, error %v", n, err)
+				}
+			}
+			var wantErr error
+			if tc.wantAccepted < len(body) {
+				wantErr = zqic.ErrAppendDenied
+			}
 			completed := 0
-			err := pair.ends[0].Append(w, []byte("abcdef"), func(zqic.StreamWriter) bool { return grant }, func(n int, err error) {
+			err := pair.ends[0].Append(w, []byte(body), func(zqic.StreamWriter) bool { return grant }, func(n int, err error) {
 				completed++
-				if n != len(tc.want) || tc.revoke && !errors.Is(err, zqic.ErrAppendDenied) || !tc.revoke && err != nil {
-					t.Errorf("append: count %d, error %v", n, err)
+				if n != tc.wantAccepted || !errors.Is(err, wantErr) {
+					t.Errorf("append returned (%d, %v), want (%d, %v)", n, err, tc.wantAccepted, wantErr)
 				}
 				if err := w.CloseWrite(); err != nil {
 					t.Fatal(err)
@@ -219,8 +240,8 @@ func TestServiceGuardedAppend(t *testing.T) {
 				t.Fatal("overlapping append", err)
 			}
 			pair.pollUntil(t, func() bool { return completed != 0 && eof })
-			if got := string(received); got != tc.want || completed != 1 {
-				t.Fatalf("received %q, completions %d", got, completed)
+			if want := tc.header + body[:tc.wantAccepted]; string(received) != want || completed != 1 {
+				t.Fatalf("received %q, want %q through FIN, completions %d", received, want, completed)
 			}
 		})
 	}
