@@ -301,8 +301,6 @@ func (f *ApplicationFlight) commitSend(at time.Time, written int) {
 	*d = applicationDraft{}
 }
 
-func (f *ApplicationFlight) sendError() error { return f.err }
-
 func (f *ApplicationFlight) failSend() error {
 	if f.err == nil {
 		f.stop(TransportCloseError{Code: InternalError})

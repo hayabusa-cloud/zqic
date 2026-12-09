@@ -1,5 +1,7 @@
 # Verification
 
+On a stack compiler with `crypto/tls.QUICConn.PrepareOwner`, run the direct client/server tests on Linux with `GOWORK=off go test -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpening)' .`. Set `ZQIC_REQUIRE_OWNER_TLS=1` to require that compiler capability. The socket tests complete mutual TLS over IPv4 and IPv6, exchange protected stream data and DATAGRAMs, and check the opening deadline and error callbacks with a send still outstanding. [Public tests](../service_opening_linux_test.go)
+
 With Go 1.27 or later, run these commands from the repository root. `GOWORK=off` selects that module even when a parent directory contains a different Go workspace.
 
 ```sh

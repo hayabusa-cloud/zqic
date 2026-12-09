@@ -34,33 +34,44 @@ func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.
 	origin := packetOrigin{credit: receivedAllowance(uint64(len(wire)))}
 	if ref := f.conn.route; ref.ep != nil {
 		ep := ref.ep
+		origin.addr = ep.slots[ref.slot].path
 		if pnOffset != 1+ep.cidLength || len(wire) < pnOffset {
 			return ErrPacketHeader
 		}
 		cid, _ := NewConnID(wire[1:pnOffset])
 		route, ok := ep.routes[cid]
 		if !ok || route.slot != ref.slot {
+			if f.matchReset(wire, origin.addr.Peer, now) {
+				return ErrStatelessReset
+			}
 			return ErrPacketHeader
 		}
-		origin.localSeq, origin.addr = route.sequence, ep.slots[route.slot].path
+		origin.localSeq = route.sequence
 	}
-	_, err := f.openPacket(dst, wire, pnOffset, origin, now)
+	if !f.canOpenPacket(now) {
+		return f.err
+	}
+	opened, err := f.openPacket(dst, wire, pnOffset, origin, now)
+	if !opened && len(dst) >= len(wire)-16 && f.matchReset(wire, origin.addr.Peer, now) {
+		return ErrStatelessReset
+	}
 	return err
 }
 
-// Report the flight to the endpoint if it opened the packet or has a local
-// error to handle. Direct callers also receive errors from packet opening.
-func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin packetOrigin, now time.Time) (bool, error) {
+func (f *ApplicationFlight) canOpenPacket(now time.Time) bool {
 	if f.closing != nil {
 		f.Service(now)
 	}
-	if f.err != nil {
-		return true, f.err
+	return f.State() != ConnDraining && f.State() != ConnClosed
+}
+
+// Report whether this packet was processed. A local failure can stop the
+// flight before authentication and still leave the datagram unclaimed.
+func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin packetOrigin, now time.Time) (bool, error) {
+	if f.err != nil || f.expireIdle(now) {
+		return false, f.err
 	}
-	if f.expireIdle(now) {
-		return true, f.err
-	}
-	if f.conn.State == ConnDraining || f.conn.State == ConnClosed || f.inputHeld() {
+	if f.inputHeld() {
 		return false, nil
 	}
 	payload, pn, err := f.keys.OpenTo(dst, wire, pnOffset, now, f.pto())
@@ -77,6 +88,7 @@ func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin pa
 			return true, f.protocolError(KeyUpdateError, now)
 		case ErrKeyLimit:
 			f.stop(err)
+			return false, err
 		}
 		return true, err
 	}

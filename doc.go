@@ -3,7 +3,7 @@
 // license that can be found in the LICENSE file.
 
 // Package zqic provides QUIC transport for the urex ecosystem on Go 1.27
-// and later. On supported Linux architectures, Service drives established
+// and later. On supported Linux architectures, Service opens and drives
 // connections on one io_uring-backed UDP socket.
 //
 // The core wire format follows RFC 9000 (QUIC Transport), RFC 9001
@@ -13,10 +13,11 @@
 //
 // PacketKeys provides QUIC v1 AES packet protection. ApplicationKeys updates
 // 1-RTT keys in both directions from caller-supplied TLS traffic secrets.
-// The caller authenticates the peer through TLS. Endpoint routes established
+// PrepareOpening provisions TLS for one Service.Dial or Service.Accept on a
+// stack compiler with crypto/tls.QUICConn.PrepareOwner. Endpoint routes established
 // connections, validates changes of client UDP port, and schedules addressed
-// output and deadlines. Service adopts a flight after its opening packet
-// spaces retire. It can guard each attempt to append to a reliable stream.
+// output and deadlines. Service.Adopt takes an externally authenticated flight
+// after its opening packet spaces retire. Service can guard each stream append.
 // HandshakeFlight carries Initial and Handshake CRYPTO. ApplicationFlight
 // sends and receives protected 1-RTT streams, DATAGRAMs and post-handshake
 // CRYPTO. The two flights can share one validated path and settle each send

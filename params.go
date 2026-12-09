@@ -60,6 +60,8 @@ const (
 // Nil CIDs are absent; a non-nil empty CID encodes a present zero-length ID.
 type TransportParams struct {
 	present                 uint64
+	preferredCID            ConnID
+	preferredResetToken     [16]byte
 	OrigDestCID             []byte
 	MaxIdleTimeout          uint64
 	StatelessResetToken     [16]byte
@@ -95,6 +97,19 @@ type TransportParams struct {
 	// deployed versions, without ordering requirements; their list may be empty.
 	ChosenVersion      uint32
 	CompatibleVersions []uint32
+}
+
+// PreferredAddressCID returns sequence 1 from a server's preferred_address
+// parameter, if present. After ValidatePeer succeeds, a client can select
+// this ID on its current path with ApplicationFlight.SetPeerCID.
+func (tp *TransportParams) PreferredAddressCID() (ConnID, bool) {
+	return tp.preferredCID, tp.preferredCID.Len() != 0
+}
+
+// An advertised second ID and its token must be distinct from sequence 0.
+func (tp *TransportParams) validPreferredCID(initial []byte) bool {
+	return len(initial) != 0 && !bytes.Equal(initial, tp.preferredCID.Bytes()) &&
+		(!tp.HasStatelessResetToken || tp.StatelessResetToken != tp.preferredResetToken)
 }
 
 func (tp *TransportParams) hasPathLimit() bool {
@@ -282,6 +297,12 @@ func ParseTransportParams(data []byte) (TransportParams, error) {
 			tp.MaxAckDelay = value
 		case ParamDisableActiveMigration:
 			tp.DisableActiveMigration = true
+		case ParamPreferredAddress:
+			// The first 24 bytes carry the addresses and ports. The validated
+			// length byte precedes the CID, followed by the 16-byte token.
+			end := len(val) - len(tp.preferredResetToken)
+			tp.preferredCID, _ = NewConnID(val[25:end])
+			copy(tp.preferredResetToken[:], val[end:])
 		case ParamActiveCIDLimit:
 			tp.ActiveCIDLimit = value
 		case ParamInitialSourceCID:
@@ -397,7 +418,8 @@ func (tp *TransportParams) ValidatePeer(peer Role, initialSourceCID, originalDes
 		}
 		return nil
 	}
-	if tp.OrigDestCID == nil || !bytes.Equal(tp.OrigDestCID, originalDestCID) ||
+	if tp.preferredCID.Len() != 0 && !tp.validPreferredCID(initialSourceCID) ||
+		tp.OrigDestCID == nil || !bytes.Equal(tp.OrigDestCID, originalDestCID) ||
 		(tp.RetrySourceCID == nil) != (retrySourceCID == nil) || !bytes.Equal(tp.RetrySourceCID, retrySourceCID) {
 		return ErrTransportParam
 	}

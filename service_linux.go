@@ -17,7 +17,7 @@ import (
 	"code.hybscloud.com/zcall"
 )
 
-// ServiceConfig bounds an established QUIC endpoint on one urex UDP socket.
+// ServiceConfig bounds a QUIC endpoint on one urex UDP socket.
 // MaxPacket is the receive capacity per slot and defaults to 65527 bytes.
 // Receives defaults to the urex receive count. PendingAppends limits outstanding
 // guarded writes across the socket and defaults to the connection capacity.
@@ -25,12 +25,13 @@ type ServiceConfig struct {
 	EndpointConfig
 	Receives, MaxPacket, PendingAppends int
 	// OnError receives a connection reference for a protocol or send error.
-	// A zero reference reports a terminal host error. It runs on the owner.
+	// A direct opening reports its terminal cause once. A zero reference
+	// reports a terminal host error. The callback runs on the owner.
 	OnError func(ConnRef, error)
 }
 
-// Service drives authenticated QUIC connections on a urex runtime owner.
-// Mount Middleware before creating the runtime, then BindFD and Adopt.
+// Service opens and drives QUIC connections on a urex runtime owner.
+// Mount Middleware before creating the runtime, then BindFD and Dial, Accept or Adopt.
 // Serialize all calls, including authorized writes and Wake, on that owner.
 // Use the pointer returned by NewService throughout its lifetime.
 type Service struct {
@@ -47,6 +48,11 @@ type Service struct {
 	target  urex.PacketAttempt
 	attempt DatagramAttempt
 	wait    urex.PacketWait
+	version struct {
+		wire [525]byte
+		size int
+		path DatagramPath
+	}
 
 	appends []*serviceAppend
 	limit   int
@@ -84,6 +90,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 		return nil, err
 	}
 	ep.wakeOwner = s.driver.Wake
+	ep.openError = s.report
 	return s, nil
 }
 
@@ -136,17 +143,9 @@ func (s *Service) Adopt(path DatagramPath, f *ApplicationFlight) (ConnRef, error
 	if err := s.Err(); err != nil {
 		return ConnRef{}, err
 	}
-	local := s.LocalAddr()
-	bound, ip := local.Addr().WithZone("").Unmap(), path.Local.Addr().Unmap()
-	if !local.IsValid() || local.Port() != path.Local.Port() || ip.Is4() && !s.ipv4 ||
-		bound.Is4() && ip.Is6() || !bound.IsUnspecified() && bound != ip {
-		return ConnRef{}, ErrDatagramPath
-	}
-	if s.scope != 0 {
-		if path.Interface != 0 && path.Interface != s.scope {
-			return ConnRef{}, ErrDatagramPath
-		}
-		path.Interface = s.scope
+	path, err := s.boundPath(path)
+	if err != nil {
+		return ConnRef{}, err
 	}
 	if f == nil || f.conn == nil || f.outputHeld() || f.inputHeld() {
 		return ConnRef{}, ErrInvalidTransition
@@ -158,6 +157,85 @@ func (s *Service) Adopt(path DatagramPath, f *ApplicationFlight) (ConnRef, error
 		return ConnRef{}, ErrTransportParam
 	}
 	return s.endpoint.Adopt(path, f)
+}
+
+func (s *Service) boundPath(path DatagramPath) (DatagramPath, error) {
+	local := s.LocalAddr()
+	bound, ip := local.Addr().WithZone("").Unmap(), path.Local.Addr().Unmap()
+	if !local.IsValid() || local.Port() != path.Local.Port() || ip.Is4() && !s.ipv4 ||
+		bound.Is4() && ip.Is6() || !bound.IsUnspecified() && bound != ip {
+		return DatagramPath{}, ErrDatagramPath
+	}
+	if s.scope != 0 {
+		if path.Interface != 0 && path.Interface != s.scope {
+			return DatagramPath{}, ErrDatagramPath
+		}
+		path.Interface = s.scope
+	}
+	path, ok := path.canonical()
+	if !ok {
+		return DatagramPath{}, ErrDatagramPath
+	}
+	return path, nil
+}
+
+// Dial starts a prepared client on this bound socket. The returned reference
+// can cancel the opening immediately. Flight becomes available on authentication.
+// A refused admission leaves the preparation with the caller.
+func (s *Service) Dial(path DatagramPath, p *PreparedOpening) (ConnRef, error) {
+	if err := s.Err(); err != nil {
+		return ConnRef{}, err
+	}
+	path, err := s.boundPath(path)
+	if err != nil {
+		return ConnRef{}, err
+	}
+	return s.admitOpening(ClientRole, path, p)
+}
+
+// Accept arms a prepared server for one incoming connection on this bound
+// socket. Each outstanding accept reserves one capacity slot. The first
+// successfully opened client Initial binds it to the observed path.
+// Cancel a waiting accept with ConnRef.Abort or arm another with Accept.
+func (s *Service) Accept(p *PreparedOpening) (ConnRef, error) {
+	if err := s.Err(); err != nil {
+		return ConnRef{}, err
+	}
+	if !s.LocalAddr().IsValid() {
+		return ConnRef{}, ErrDatagramPath
+	}
+	return s.admitOpening(ServerRole, DatagramPath{}, p)
+}
+
+func (s *Service) admitOpening(role Role, path DatagramPath, p *PreparedOpening) (ConnRef, error) {
+	if p == nil || p.permit == nil || p.permit.state == nil {
+		return ConnRef{}, ErrInvalidTransition
+	}
+	o := p.permit.state
+	if o.cfg.Role != role {
+		return ConnRef{}, ErrInvalidTransition
+	}
+	if o.local.Len() != s.endpoint.cidLength || !o.defaultParams && int(o.localParams.MaxUDPPayloadSize) > len(s.scratch) {
+		return ConnRef{}, ErrTransportParam
+	}
+	ref, err := s.endpoint.reserve(path, o.local)
+	if err != nil {
+		return ConnRef{}, err
+	}
+	p.permit.state = nil
+	o.ref = ref
+	if o.defaultParams {
+		o.localParams.MaxUDPPayloadSize = uint64(min(len(s.scratch), 65527))
+	}
+	s.endpoint.slots[ref.slot].opening = o
+	if role == ServerRole {
+		if s.endpoint.initials == nil {
+			s.endpoint.initials = make(map[initialRoute]*tlsOpening)
+		}
+		s.endpoint.waiting = append(s.endpoint.waiting, o)
+	}
+	ref.wake()
+	return ref, nil
 }
 
 // Wake schedules an owner turn after the application changes an append grant.
@@ -208,6 +286,23 @@ func (s *Service) input(v urex.PacketView) {
 		return
 	}
 	path := DatagramPath{Local: netip.AddrPortFrom(info.Local, s.LocalAddr().Port()), Peer: info.Peer, Interface: info.Interface}
+	wire := v.Bytes()
+	if len(wire) != 0 && IsLongHeader(wire[0]) {
+		if ref, err := s.endpoint.detectReset(wire, path.Peer, info.ObservedAt); err != nil {
+			s.report(ref, err)
+			return
+		}
+	}
+	if s.endpoint.openingDatagram(s.scratch, wire, path, info.ObservedAt) {
+		return
+	}
+	if len(s.endpoint.waiting) > 0 && s.version.size == 0 {
+		if reply, _ := WriteVersionNegotiation(s.version.wire[:], wire); len(reply) > 0 {
+			s.version.size, s.version.path = len(reply), path
+			_ = s.driver.Wake()
+			return
+		}
+	}
 	ref, err := s.endpoint.openDatagram(s.scratch, v.Bytes(), path, info.ObservedAt)
 	if ref != (ConnRef{}) {
 		if err != nil {
@@ -268,15 +363,19 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 }
 
 func (s *Service) abandon() {
-	_ = s.out.Abandon()
+	if s.out.Conn.ep != nil {
+		_ = s.out.Abandon()
+	}
 	_ = s.packet.Return()
 	s.out, s.packet = OutboundDatagram{}, urex.Packet{}
 }
 
 // A non-retryable local send error belongs to the connection that prepared it.
 func (s *Service) sendError(ref ConnRef, err error) {
-	_ = ref.Abort(err)
-	s.report(ref, err)
+	if ref.ep != nil {
+		_ = ref.Abort(err)
+		s.report(ref, err)
+	}
 	_ = s.driver.Wake()
 }
 
@@ -292,6 +391,11 @@ func (s *Service) send(now time.Time) {
 			return
 		}
 		out, err := s.endpoint.Prepare(d.Bytes(), now)
+		if iox.IsWouldBlock(err) && s.version.size != 0 {
+			n := copy(d.Bytes(), s.version.wire[:s.version.size])
+			out, err = OutboundDatagram{Path: s.version.path, Size: n}, nil
+			s.version.size = 0
+		}
 		if err != nil {
 			_ = d.Abort()
 			if !iox.IsWouldBlock(err) {
@@ -302,14 +406,16 @@ func (s *Service) send(now time.Time) {
 		path := out.Path
 		packet, err := d.Commit(out.Size, urex.DatagramPath{Peer: path.Peer, Local: path.Local.Addr(), Interface: path.Interface})
 		if err != nil {
-			_ = out.Abandon()
+			if out.Conn.ep != nil {
+				_ = out.Abandon()
+			}
 			_ = d.Abort()
 			s.sendError(out.Conn, err)
 			return
 		}
 		s.out, s.packet = out, packet
 	}
-	if !s.out.EligibleAt(now) || s.Err() != nil {
+	if s.out.Conn.ep != nil && !s.out.EligibleAt(now) || s.Err() != nil {
 		s.abandon()
 		_ = s.driver.Wake()
 		return
@@ -330,6 +436,10 @@ func (s *Service) send(now time.Time) {
 		return
 	}
 	s.target, s.packet = target, urex.Packet{}
+	// A stateless version reply carries no packet number.
+	if s.out.Conn.ep == nil {
+		return
+	}
 	result, _ := target.Observe()
 	s.attempt, err = s.out.Published(result.PublishedAt)
 	if err != nil {
@@ -358,7 +468,13 @@ func (s *Service) reap(now time.Time) {
 	}
 	target, ref := s.target, s.out.Conn
 	s.target = urex.PacketAttempt{}
-	retry, err := s.attempt.Release(targetOutcome(result, s.out.Size), result.Written)
+	if ref.ep == nil {
+		_ = target.Return()
+		s.out = OutboundDatagram{}
+		return
+	}
+	attempt := s.attempt
+	retry, err := attempt.Release(targetOutcome(result, s.out.Size), result.Written)
 	s.attempt = DatagramAttempt{}
 	if retry.current() && s.Err() == nil && retry.EligibleAt(now) {
 		s.packet, err = target.Recover()
@@ -374,7 +490,12 @@ func (s *Service) reap(now time.Time) {
 		s.out = OutboundDatagram{}
 	}
 	if err != nil && s.Err() == nil {
-		s.report(ref, err)
+		// The opening reports its terminal cause when it retires. A send
+		// can establish that cause or return it again after slot reuse.
+		h, opening := attempt.tx.owner.(*HandshakeFlight)
+		if !opening || h.application != nil || h.err == nil {
+			s.report(ref, err)
+		}
 	}
 	if result.TargetErr == zcall.EAGAIN && s.Err() == nil {
 		s.park(urex.PacketWaitSubmit)

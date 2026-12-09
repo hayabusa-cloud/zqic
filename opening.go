@@ -1,0 +1,409 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zqic
+
+import (
+	"bytes"
+	"context"
+	"crypto/rand"
+	"crypto/tls"
+	"errors"
+	"slices"
+	"time"
+
+	"code.hybscloud.com/iox"
+)
+
+// ErrOwnerTLS indicates that this Go toolchain lacks prepared, owner-driven QUIC TLS.
+var ErrOwnerTLS = errors.New("zqic: crypto/tls.QUICConn.PrepareOwner is unavailable")
+
+// OpeningConfig describes one client or server opening. TLS supplies static
+// credentials, in-memory trust and ALPN. A client also supplies ServerName.
+// The service uses TLS 1.3 and disables tickets and early data. Verification
+// uses TLS.Time when supplied, or the urex owner's current observation.
+//
+// LocalCIDLength defaults to 8 and must match EndpointConfig. CryptoBufferSize
+// and StreamBufferSize are powers of two and default to 16384 and 4096 bytes.
+// Each opening space receives at least 4096 CRYPTO bytes even with a smaller
+// send window, as required by RFC 9000 section 7.5.
+// Timeout bounds the opening from the first owner turn for a client or the first
+// admitted Initial for a server. Zero uses ten seconds. If the owner observes
+// a packet at or after that deadline while opening, it reports ErrIdleTimeout.
+//
+// With nil Params the service advertises its socket receive size, allows 16
+// streams in each direction and grants 64 KiB of connection credit. Supply
+// Params to select other limits or enable DATAGRAM. The opening supplies the
+// handshake connection IDs. OnEstablished runs after the reference owns the
+// flight and exposes the negotiated ALPN and TLS peer identity.
+type OpeningConfig struct {
+	Role                                                                     Role
+	TLS                                                                      *tls.Config
+	Params                                                                   *TransportParams
+	LocalCIDLength, CryptoBufferSize, StreamBufferSize, StreamSendBufferSize int
+	Timeout                                                                  time.Duration
+	Handler                                                                  Handler
+	OnReadable                                                               func(StreamReader)
+	OnWritable                                                               func(StreamWriter)
+	OnEstablished                                                            func(ConnRef, tls.ConnectionState)
+}
+
+// PreparedOpening holds the resources for one handshake. Copies alias the
+// same admission. Prepare it before handing it to the urex owner.
+type PreparedOpening struct{ permit *openingPermit }
+
+// Copies of the public handle share the permit. On transfer it releases its
+// reference to the active connection, even if the caller keeps a copy.
+type openingPermit struct{ state *tlsOpening }
+
+type tlsOpening struct {
+	cfg                                               OpeningConfig
+	q                                                 *tls.QUICConn
+	local, original, peer                             ConnID
+	retrySource                                       []byte
+	retry                                             *RetryIntegrity
+	localParams, peerParams                           TransportParams
+	read                                              [2]*PacketKeys
+	largest                                           [2]int64
+	secrets                                           [2][]byte
+	suite                                             uint16
+	hasParams, authenticated, defaultParams, reported bool
+	out                                               []byte
+	outLevel                                          tls.QUICEncryptionLevel
+	h                                                 *HandshakeFlight
+	ref                                               ConnRef
+	now, until                                        time.Time
+}
+
+// PrepareOpening obtains fresh connection IDs, ephemeral keys and TLS
+// randomness synchronously. The stack compiler must provide PrepareOwner.
+// A preparation can be admitted once by Service.Dial or Service.Accept.
+func PrepareOpening(cfg OpeningConfig) (*PreparedOpening, error) {
+	if cfg.TLS == nil || cfg.Role != ClientRole && cfg.Role != ServerRole {
+		return nil, ErrTransportParam
+	}
+	if cfg.LocalCIDLength == 0 {
+		cfg.LocalCIDLength = 8
+	}
+	if cfg.CryptoBufferSize == 0 {
+		cfg.CryptoBufferSize = 16384
+	}
+	if cfg.StreamBufferSize == 0 {
+		cfg.StreamBufferSize = 4096
+	}
+	if cfg.StreamSendBufferSize == 0 {
+		cfg.StreamSendBufferSize = cfg.StreamBufferSize
+	}
+	if cfg.Timeout == 0 {
+		cfg.Timeout = 10 * time.Second
+	}
+	if cfg.LocalCIDLength < 1 || cfg.LocalCIDLength > 20 || cfg.Timeout < 0 {
+		return nil, ErrTransportParam
+	}
+	for _, n := range [...]int{cfg.CryptoBufferSize, cfg.StreamBufferSize, cfg.StreamSendBufferSize} {
+		if n < 1 || n&(n-1) != 0 {
+			return nil, ErrTransportParam
+		}
+	}
+	p := DefaultTransportParams()
+	p.InitialMaxData = 65536
+	p.ChosenVersion, p.CompatibleVersions = Version1, []uint32{Version1}
+	p.InitialMaxStreamsBidi, p.InitialMaxStreamsUni = 16, 16
+	win := uint64(cfg.StreamBufferSize)
+	p.InitialMaxStreamDataBL, p.InitialMaxStreamDataBR, p.InitialMaxStreamDataUni = win, win, win
+	if cfg.Params != nil {
+		p = *cfg.Params
+	}
+	if p.InitialSourceCID != nil || p.OrigDestCID != nil || p.RetrySourceCID != nil || p.preferredCID.Len() != 0 ||
+		p.ActiveCIDLimit < 2 || p.ActiveCIDLimit > 8 || p.MaxUDPPayloadSize < MaxDatagramSize || p.MaxUDPPayloadSize > 65527 ||
+		max(p.InitialMaxStreamDataBL, p.InitialMaxStreamDataBR, p.InitialMaxStreamDataUni) > win ||
+		p.hasPathLimit() || cfg.Role == ClientRole && p.HasStatelessResetToken {
+		return nil, ErrTransportParam
+	}
+	p.CompatibleVersions = slices.Clone(p.CompatibleVersions)
+	if p.ChosenVersion != 0 && (p.ChosenVersion != Version1 || cfg.Role == ClientRole && !slices.Contains(p.CompatibleVersions, Version1)) {
+		return nil, ErrTransportParam
+	}
+	// Round-trip the caller's wire values before reserving owner resources.
+	wire, err := openingParams(&p)
+	if err != nil {
+		return nil, err
+	}
+	if _, err = ParseTransportParams(wire); err != nil {
+		return nil, err
+	}
+	tc := cfg.TLS.Clone()
+	if tc.MinVersion > tls.VersionTLS13 || tc.MaxVersion != 0 && tc.MaxVersion < tls.VersionTLS13 {
+		return nil, ErrTransportParam
+	}
+	tc.MinVersion, tc.SessionTicketsDisabled = tls.VersionTLS13, true
+	o := &tlsOpening{localParams: p, largest: [2]int64{-1, -1}, defaultParams: cfg.Params == nil}
+	if tc.Time == nil {
+		tc.Time = func() time.Time { return o.now }
+	}
+	if tc.CurvePreferences == nil {
+		tc.CurvePreferences = []tls.CurveID{tls.X25519, tls.CurveP256}
+	}
+	var q *tls.QUICConn
+	if cfg.Role == ClientRole {
+		q = tls.QUICClient(&tls.QUICConfig{TLSConfig: tc})
+	} else {
+		q = tls.QUICServer(&tls.QUICConfig{TLSConfig: tc})
+	}
+	provider, ok := any(q).(interface{ PrepareOwner() error })
+	if !ok {
+		return nil, ErrOwnerTLS
+	}
+	if err = provider.PrepareOwner(); err != nil {
+		return nil, err
+	}
+	cfg.TLS, cfg.Params = nil, nil
+	o.cfg, o.q = cfg, q
+	o.local.len = uint8(cfg.LocalCIDLength)
+	rand.Read(o.local.b[:o.local.len])
+	o.localParams.InitialSourceCID = o.local.Bytes()
+	if cfg.Role == ClientRole {
+		o.original.len = uint8(max(8, cfg.LocalCIDLength))
+		rand.Read(o.original.b[:o.original.len])
+		o.peer = o.original
+		o.retry, err = NewRetryIntegrity(Version1, make([]byte, 1+20+int(p.MaxUDPPayloadSize)))
+		if err != nil {
+			q.Close()
+			return nil, err
+		}
+	}
+	return &PreparedOpening{permit: &openingPermit{state: o}}, nil
+}
+
+func openingParams(p *TransportParams) ([]byte, error) {
+	n := MarshalTransportParamsSize(p)
+	if n <= 0 {
+		return nil, ErrTransportParam
+	}
+	b := make([]byte, n)
+	if MarshalTransportParams(p, b) != n {
+		return nil, ErrTransportParam
+	}
+	return b, nil
+}
+
+// Close releases an unused preparation. After admission use ConnRef.Abort.
+func (p *PreparedOpening) Close() error {
+	if p == nil || p.permit == nil || p.permit.state == nil {
+		return ErrInvalidTransition
+	}
+	o := p.permit.state
+	p.permit.state = nil
+	return o.closeTLS()
+}
+
+func (o *tlsOpening) closeTLS() error {
+	if o.q == nil {
+		return nil
+	}
+	err := o.q.Close()
+	o.q, o.out = nil, nil
+	for i := range o.secrets {
+		clear(o.secrets[i])
+		o.secrets[i] = nil
+	}
+	return err
+}
+
+// start binds a prepared TLS exchange to the chosen IDs and Initial keys.
+func (o *tlsOpening) start(client, server *PacketKeys, now time.Time) error {
+	h, err := newHandshakeFlight(o.cfg.Role, o.local, o.peer, o.cfg.CryptoBufferSize, max(4096, o.cfg.CryptoBufferSize))
+	if err != nil {
+		return err
+	}
+	o.h, o.now, o.until = h, now, now.Add(o.cfg.Timeout)
+	write, read := client, server
+	if o.cfg.Role == ServerRole {
+		write, read = server, client
+		o.localParams.OrigDestCID = o.original.Bytes()
+	}
+	o.read[PNSpaceInitial] = read
+	if err = h.SetWriteKey(PNSpaceInitial, write); err != nil {
+		return err
+	}
+	b, err := openingParams(&o.localParams)
+	if err != nil {
+		return err
+	}
+	o.q.SetTransportParameters(b)
+	if err = o.q.Start(context.Background()); err != nil {
+		return err
+	}
+	return o.events(now)
+}
+
+// events drains each TLS-owned view before advancing to the next TLS event.
+func (o *tlsOpening) events(now time.Time) error {
+	for {
+		if len(o.out) != 0 {
+			var n int
+			var err error
+			switch o.outLevel {
+			case tls.QUICEncryptionLevelInitial:
+				n, err = o.h.WriteCrypto(PNSpaceInitial, o.out)
+			case tls.QUICEncryptionLevelHandshake:
+				n, err = o.h.WriteCrypto(PNSpaceHandshake, o.out)
+			case tls.QUICEncryptionLevelApplication:
+				if o.h.application == nil {
+					return ErrInvalidTransition
+				}
+				n, err = o.h.application.WriteCrypto(o.out)
+			default:
+				return ErrInvalidTransition
+			}
+			o.out = o.out[n:]
+			if err != nil {
+				return err
+			}
+			o.out = nil
+		}
+		e := o.q.NextEvent()
+		switch e.Kind {
+		case tls.QUICNoEvent:
+			if o.authenticated && o.h.application == nil {
+				return o.install(now)
+			}
+			return nil
+		case tls.QUICErrorEvent:
+			return e.Err
+		case tls.QUICWriteData:
+			o.out, o.outLevel = e.Data, e.Level
+		case tls.QUICSetReadSecret, tls.QUICSetWriteSecret:
+			if err := o.secret(e); err != nil {
+				return err
+			}
+		case tls.QUICTransportParameters:
+			p, err := ParseTransportParams(e.Data)
+			if err != nil {
+				return TransportCloseError{Code: TransportParameterError}
+			}
+			o.peerParams, o.hasParams = p, true
+		case tls.QUICHandshakeDone:
+			o.authenticated = true
+		default:
+			return ErrInvalidTransition
+		}
+	}
+}
+
+func (o *tlsOpening) secret(e tls.QUICEvent) error {
+	read := e.Kind == tls.QUICSetReadSecret
+	switch e.Level {
+	case tls.QUICEncryptionLevelHandshake:
+		k, err := NewPacketKeys(e.Data, e.Suite)
+		if err != nil {
+			return err
+		}
+		if read {
+			o.read[PNSpaceHandshake] = k
+			return nil
+		}
+		return o.h.SetWriteKey(PNSpaceHandshake, k)
+	case tls.QUICEncryptionLevelApplication:
+		if o.suite != 0 && o.suite != e.Suite {
+			return ErrInvalidTransition
+		}
+		i := 1
+		if read {
+			i = 0
+		}
+		o.secrets[i], o.suite = bytes.Clone(e.Data), e.Suite
+		return nil
+	}
+	return ErrInvalidTransition
+}
+
+func (o *tlsOpening) install(now time.Time) error {
+	state := o.q.ConnectionState()
+	if !state.HandshakeComplete || state.NegotiatedProtocol == "" {
+		return TransportCloseError{Code: TLSAlertCode(120)}
+	}
+	role := ClientRole
+	if o.cfg.Role == ClientRole {
+		role = ServerRole
+	}
+	if !o.hasParams || o.peerParams.ValidatePeer(role, o.peer.Bytes(), o.original.Bytes(), o.retrySource) != nil {
+		return TransportCloseError{Code: TransportParameterError}
+	}
+	keys, err := NewApplicationKeys(o.secrets[0], o.secrets[1], o.suite)
+	if err != nil {
+		return err
+	}
+	for i := range o.secrets {
+		clear(o.secrets[i])
+		o.secrets[i] = nil
+	}
+	f, err := NewApplicationFlight(ApplicationConfig{Role: o.cfg.Role, PeerCID: o.peer, Keys: keys, Handshake: o.h, Local: &o.localParams, Peer: &o.peerParams,
+		StreamBufferSize: o.cfg.StreamBufferSize, StreamSendBufferSize: o.cfg.StreamSendBufferSize, OnReadable: o.cfg.OnReadable, OnWritable: o.cfg.OnWritable, EstablishedAt: now})
+	if err != nil {
+		return err
+	}
+	ref := o.ref
+	ref.ep.attach(ref, f)
+	o.until = time.Time{}
+	f.conn.handler = o.cfg.Handler
+	if f.conn.handler != nil {
+		f.conn.handler.OnConnection(&f.conn.State)
+	}
+	if ready := o.cfg.OnEstablished; ready != nil && ref.ep.slots[ref.slot].opening == o && ref.ep.stopErr == nil && f.State() == ConnEstablished {
+		ready(ref, state)
+	}
+	return nil
+}
+
+// drive runs after input and host settlement. A full send window suspends
+// both TLS input delivery and NextEvent until the borrowed output is copied.
+func (o *tlsOpening) drive(now time.Time) error {
+	if o.q == nil || o.h == nil || o.h.State() >= ConnDraining || o.ref.ep.stopErr != nil {
+		return nil
+	}
+	o.now = now
+	if f := o.h.application; f != nil && o.h.SpaceDiscarded(PNSpaceHandshake) && len(o.out) == 0 {
+		o.read = [2]*PacketKeys{}
+		data := f.ReadCrypto()
+		if len(data) == 0 {
+			return nil
+		}
+		if err := o.q.HandleData(tls.QUICEncryptionLevelApplication, data); err != nil {
+			return err
+		}
+	}
+	for {
+		err := o.events(now)
+		if err == iox.ErrWouldBlock {
+			return nil
+		}
+		if err != nil || o.q == nil || o.h.State() >= ConnDraining || o.ref.ep.stopErr != nil {
+			return err
+		}
+		var data []byte
+		var level tls.QUICEncryptionLevel
+		for i, l := range [...]tls.QUICEncryptionLevel{tls.QUICEncryptionLevelInitial, tls.QUICEncryptionLevelHandshake} {
+			space := PacketNumberSpace(i)
+			if o.h.SpaceDiscarded(space) {
+				o.read[i] = nil
+				continue
+			}
+			if data = o.h.ReadCrypto(space); len(data) != 0 {
+				level = l
+				break
+			}
+		}
+		if len(data) == 0 && o.h.application != nil {
+			data = o.h.application.ReadCrypto()
+			level = tls.QUICEncryptionLevelApplication
+		}
+		if len(data) == 0 {
+			return nil
+		}
+		if err = o.q.HandleData(level, data); err != nil {
+			return err
+		}
+	}
+}

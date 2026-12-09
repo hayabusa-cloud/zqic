@@ -4,6 +4,7 @@ The [module manifest](../go.mod) declares the root import `code.hybscloud.com/zq
 
 | Operation | Source |
 | --- | --- |
+| Prepare TLS and open either role on the urex socket | [TLS events and credentials](../opening.go), [opening packets](../opening_input.go) and [service admission](../service_linux.go) |
 | Mount the urex UDP service and append under a live grant | [Native service](../service_linux.go) and [guarded stream append](../service_write_linux.go) |
 | Route connections through their active IDs, validate a new client port and service idle expiry | [Endpoint](../endpoint.go), [UDP paths](../endpoint_path.go), [connection ID advertisements](../connection_cid.go) and [idle clock](../idle.go) |
 | Challenge an unknown client path, admit its returning Initial or send a protected refusal | [Server Retry listener](../server_retry.go) and [refusal output](../retry_refusal.go) |

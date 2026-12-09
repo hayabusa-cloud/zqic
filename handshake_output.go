@@ -350,10 +350,21 @@ func (f *HandshakeFlight) abandonSend() {
 	f.output = handshakeOutput{}
 }
 
+func (f *HandshakeFlight) sendsClientHandshake() bool {
+	p := &f.output.packet[PNSpaceHandshake]
+	return f.role == ClientRole && p.size > 0 && p.pn >= f.space[PNSpaceHandshake].recoveryStart
+}
+
 func (f *HandshakeFlight) commitSend(at time.Time, written int) {
+	f.lastPeer, f.sentPeer = f.output.peer, true
 	f.amp.RecordSent(uint64(written))
 	if f.version == versionAwaitingSend {
 		f.fail(ErrNoCompatibleVersion)
+	}
+	// RFC 9001 §4.9.1 ties client Initial key discard to a Handshake
+	// packet actually sent. Publication alone can still resolve as unsent.
+	if f.sendsClientHandshake() {
+		f.DiscardSpace(PNSpaceInitial)
 	}
 	if f.closing != nil || f.err != nil {
 		f.output = handshakeOutput{}
@@ -369,10 +380,6 @@ func (f *HandshakeFlight) commitSend(at time.Time, written int) {
 			f.commit(PacketNumberSpace(i), p, at)
 		}
 	}
-	if p := &f.output.packet[PNSpaceHandshake]; f.application != nil && f.role == ClientRole &&
-		p.size > 0 && p.pn >= f.space[PNSpaceHandshake].recoveryStart {
-		f.DiscardSpace(PNSpaceInitial)
-	}
 	f.output = handshakeOutput{}
 }
 
@@ -381,12 +388,12 @@ func (f *HandshakeFlight) resumeInput() error {
 		// Only a proven zero can still have a provisional reply at this point.
 		f.version = versionUnsent
 	}
-	if e := &f.early; len(e.data) > 0 || e.idleWait {
+	if e := &f.early; len(e.data) > 0 || e.wholePacket {
 		data := e.data
 		e.data = e.data[:0]
-		if e.idleWait {
-			e.idleWait = false
-			if f.application.expireIdle(e.at) {
+		if e.wholePacket {
+			e.wholePacket = false
+			if f.application != nil && f.application.expireIdle(e.at) {
 				return ErrIdleTimeout
 			}
 			return f.processInput(e.space, e.pn, data, e.at)
@@ -400,8 +407,6 @@ func (f *HandshakeFlight) resumeInput() error {
 	}
 	return f.err
 }
-
-func (f *HandshakeFlight) sendError() error { return f.err }
 
 func (f *HandshakeFlight) failSend() error {
 	f.output = handshakeOutput{}

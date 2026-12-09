@@ -117,24 +117,117 @@ func cryptoAt(off uint64, b string) []byte {
 	return buf
 }
 
+func TestHandshakeInitialKeyLifetime(t *testing.T) {
+	now := time.Unix(10, 0)
+	var wire [1200]byte
+	assertInitial := func(t *testing.T, f *zqic.HandshakeFlight, want error) {
+		t.Helper()
+		if got := f.SpaceDiscarded(zqic.PNSpaceInitial); got != (want == zqic.ErrInvalidTransition) {
+			t.Fatalf("Initial space discarded = %t, admission error wanted %v", got, want)
+		}
+		if f.SpaceDiscarded(zqic.PNSpaceApplication) {
+			t.Fatal("opening flight claimed the application space")
+		}
+		if _, err := f.WriteCrypto(zqic.PNSpaceInitial, nil); err != want {
+			t.Fatalf("Initial CRYPTO admission = %v, want %v", err, want)
+		}
+	}
+	t.Run("client-send-result", func(t *testing.T) {
+		client, _ := handshakePeers(t, 8)
+		f := client.f
+		writeHandshake(t, f, zqic.PNSpaceHandshake, "finished")
+		p, b := prepareHandshake(t, f, wire[:], now)
+		frozen := bytes.Clone(b)
+		a := publishHandshake(t, p, now)
+		assertInitial(t, f, nil)
+		retry, err := a.Release(zqic.DatagramUnsent, 0)
+		if err != nil || !retry.Eligible() || !bytes.Equal(frozen, b) {
+			t.Fatalf("known-unsent Handshake lost its retry: %v", err)
+		}
+		assertInitial(t, f, nil)
+		sentHandshake(t, publishHandshake(t, retry, now), len(b))
+		assertInitial(t, f, zqic.ErrInvalidTransition)
+	})
+	for _, tc := range []struct {
+		name    string
+		outcome zqic.DatagramOutcome
+	}{
+		{"initial-close-crosses-full-send", zqic.DatagramSent},
+		{"initial-close-crosses-unsent", zqic.DatagramUnsent},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			client, _ := handshakePeers(t, 8)
+			f := client.f
+			writeHandshake(t, f, zqic.PNSpaceHandshake, "finished")
+			p, b := prepareHandshake(t, f, wire[:], now)
+			a := publishHandshake(t, p, now)
+			peerClose := []byte{byte(zqic.FrameConnectionClose), 0, 0, 0}
+			if err := f.Receive(zqic.PNSpaceInitial, 0, peerClose, now); err != nil {
+				t.Fatalf("processed Initial close before send settled: %v", err)
+			}
+			clear(peerClose)
+			if tc.outcome == zqic.DatagramSent {
+				sentHandshake(t, a, len(b))
+				assertInitial(t, f, zqic.ErrInvalidTransition)
+				return
+			}
+			retry, err := a.Release(tc.outcome, 0)
+			if err != (zqic.TransportCloseError{Remote: true}) || retry.Eligible() {
+				t.Fatalf("Initial close after known-unsent = %v, retry eligible = %t", err, retry.Eligible())
+			}
+		})
+	}
+	t.Run("server-processes-first-handshake", func(t *testing.T) {
+		_, server := handshakePeers(t, 8)
+		f := server.f
+		f.ValidateAddress()
+		writeHandshake(t, f, zqic.PNSpaceInitial, "hello")
+		p, b := prepareHandshake(t, f, wire[:], now)
+		a := publishHandshake(t, p, now)
+		if err := f.Receive(zqic.PNSpaceHandshake, 0, []byte{byte(zqic.FramePing)}, now); err != nil {
+			t.Fatal(err)
+		}
+		assertInitial(t, f, zqic.ErrInvalidTransition)
+		sentHandshake(t, a, len(b))
+		if f.BytesInFlight() != 0 {
+			t.Fatalf("retired Initial charged %d bytes", f.BytesInFlight())
+		}
+	})
+	t.Run("server-waits-for-handshake-ack-evidence", func(t *testing.T) {
+		_, server := handshakePeers(t, 8)
+		f := server.f
+		f.ValidateAddress()
+		writeHandshake(t, f, zqic.PNSpaceHandshake, "finished")
+		p, b := prepareHandshake(t, f, wire[:], now)
+		a := publishHandshake(t, p, now)
+		if err := f.Receive(zqic.PNSpaceHandshake, 0, handshakeACK(0, 0), now); err != nil {
+			t.Fatal(err)
+		}
+		assertInitial(t, f, nil)
+		sentHandshake(t, a, len(b))
+		assertInitial(t, f, zqic.ErrInvalidTransition)
+	})
+}
+
 func TestHandshakeCoalescedTarget(t *testing.T) {
-	c, s := handshakePeers(t, 8)
+	receiver, sender := handshakePeers(t, 8)
+	sender.f.ValidateAddress()
 	t0 := time.Unix(10, 0)
-	writeHandshake(t, c.f, zqic.PNSpaceInitial, "initial!")
-	writeHandshake(t, c.f, zqic.PNSpaceHandshake, "finished")
+	writeHandshake(t, sender.f, zqic.PNSpaceInitial, "initial!")
+	writeHandshake(t, sender.f, zqic.PNSpaceHandshake, "finished")
 	var out [1200]byte
-	p, wire := prepareHandshake(t, c.f, out[:], t0)
-	if len(wire) != 1200 || c.f.BytesInFlight() != 0 {
-		t.Fatal(len(wire), c.f.BytesInFlight())
+	p, wire := prepareHandshake(t, sender.f, out[:], t0)
+	if len(wire) != 1200 || sender.f.BytesInFlight() != 0 {
+		t.Fatal(len(wire), sender.f.BytesInFlight())
 	}
 	frozen := bytes.Clone(wire)
-	if _, _, err := c.f.Prepare(out[:], t0); err != iox.ErrWouldBlock || !bytes.Equal(frozen, wire) || !p.Eligible() {
+	if _, _, err := sender.f.Prepare(out[:], t0); err != iox.ErrWouldBlock || !bytes.Equal(frozen, wire) || !p.Eligible() {
 		t.Fatal("submission refusal changed preparation", err)
 	}
 	pub := t0.Add(20 * time.Millisecond)
 	a := publishHandshake(t, p, pub)
-	sizes := s.accept(t, wire, pub.Add(time.Millisecond))
-	if sizes[0] == 0 || sizes[1] == 0 || sizes[0]+sizes[1] != 1200 || string(s.f.ReadCrypto(0)) != "initial!" || string(s.f.ReadCrypto(1)) != "finished" {
+	sizes := receiver.accept(t, wire, pub.Add(time.Millisecond))
+	if sizes[0] == 0 || sizes[1] == 0 || sizes[0]+sizes[1] != 1200 || string(receiver.f.ReadCrypto(0)) != "initial!" || string(receiver.f.ReadCrypto(1)) != "finished" {
 		t.Fatal("coalesced wire", sizes)
 	}
 	// The first CRYPTO frame may run now. The covering ACK and its suffix
@@ -142,53 +235,53 @@ func TestHandshakeCoalescedTarget(t *testing.T) {
 	body := append(cryptoAt(0, "a"), handshakeACK(0, 0)...)
 	body = append(body, cryptoAt(1, "b")...)
 	at := pub.Add(4 * time.Millisecond)
-	if err := c.f.Receive(0, 4, body, at); err != nil {
+	if err := sender.f.Receive(0, 4, body, at); err != nil {
 		t.Fatal(err)
 	}
 	clear(body)
-	if b := string(c.f.ReadCrypto(0)); b != "a" {
+	if b := string(sender.f.ReadCrypto(0)); b != "a" {
 		t.Fatal(b)
 	}
-	if n, err := c.f.WriteCrypto(0, []byte("x")); n != 0 || err != iox.ErrWouldBlock {
+	if n, err := sender.f.WriteCrypto(0, []byte("x")); n != 0 || err != iox.ErrWouldBlock {
 		t.Fatal("early ACK released source", n, err)
 	}
-	if err := c.f.Receive(1, 7, cryptoAt(0, "drop"), at); err != nil {
+	if err := sender.f.Receive(1, 7, cryptoAt(0, "drop"), at); err != nil {
 		t.Fatal(err)
 	}
-	c.f.Service(at.Add(time.Hour))
-	if d, armed := c.f.NextDeadline(); armed {
+	sender.f.Service(at.Add(time.Hour))
+	if d, armed := sender.f.NextDeadline(); armed {
 		t.Fatal("timer before replay", d)
 	}
 	sentHandshake(t, a, len(wire))
-	if b := string(c.f.ReadCrypto(0)); b != "b" {
+	if b := string(sender.f.ReadCrypto(0)); b != "b" {
 		t.Fatal("residual", b)
 	}
-	if b := c.f.ReadCrypto(1); len(b) != 0 {
+	if b := sender.f.ReadCrypto(1); len(b) != 0 {
 		t.Fatal("stalled input delivered", b)
 	}
-	if c.f.BytesInFlight() != sizes[1] {
-		t.Fatal("per-space charge", c.f.BytesInFlight(), sizes)
+	if sender.f.BytesInFlight() != sizes[1] {
+		t.Fatal("per-space charge", sender.f.BytesInFlight(), sizes)
 	}
 	// First RTT sample is 4ms. PTO is 4 + 2*4 ms from publication.
-	if d, armed := c.f.NextDeadline(); !armed || !d.Equal(pub.Add(12*time.Millisecond)) {
+	if d, armed := sender.f.NextDeadline(); !armed || !d.Equal(pub.Add(12*time.Millisecond)) {
 		t.Fatal("publication or receive timestamp lost", d, armed)
 	}
-	writeHandshake(t, c.f, 0, "next")
+	writeHandshake(t, sender.f, 0, "next")
 	if _, err := a.Release(zqic.DatagramSent, len(wire)); err != zqic.ErrInvalidTransition {
 		t.Fatal("duplicate release", err)
 	}
-	if err := c.f.Receive(0, 4, cryptoAt(2, "duplicate"), at); err != nil || c.f.ReadCrypto(0) != nil {
+	if err := sender.f.Receive(0, 4, cryptoAt(2, "duplicate"), at); err != nil || sender.f.ReadCrypto(0) != nil {
 		t.Fatal("replayed packet", err)
 	}
 	// Both spaces can ACK packet zero independently.
-	sp, ackWire := prepareHandshake(t, s.f, out[:], at)
+	sp, ackWire := prepareHandshake(t, receiver.f, out[:], at)
 	sa := publishHandshake(t, sp, at)
 	sentHandshake(t, sa, len(ackWire))
-	c.accept(t, ackWire, at.Add(time.Millisecond))
-	if c.f.BytesInFlight() != 0 {
-		t.Fatal(c.f.BytesInFlight())
+	sender.accept(t, ackWire, at.Add(time.Millisecond))
+	if sender.f.BytesInFlight() != 0 {
+		t.Fatal(sender.f.BytesInFlight())
 	}
-	writeHandshake(t, c.f, 1, "again")
+	writeHandshake(t, sender.f, 1, "again")
 }
 
 func TestHandshakeUnsentAndSkipped(t *testing.T) {
@@ -559,20 +652,20 @@ func TestHandshakeReceiptRoomAfterProbe(t *testing.T) {
 		t.Fatalf("ordinary send with 256 live Handshake packets = %d, %v", n, err)
 	}
 
-	// Initial CRYPTO and an unpadded Handshake ACK can still travel together.
-	writeHandshake(t, f, 0, "i")
+	// Receiving a Handshake retires Initial. An unpadded Handshake ACK can
+	// still go out with all 256 ordinary receipt slots occupied.
 	if err := f.Receive(1, 1, []byte{byte(zqic.FramePing)}, at); err != nil {
 		t.Fatal(err)
 	}
 	p, wire = prepareHandshake(t, f, buf[:], at)
-	h, initial, err := zqic.ParseProtectedPacket(wire, 0)
-	if err != nil || h.Type != zqic.PacketInitial || len(initial) >= len(wire) {
-		t.Fatalf("coalesced Initial = %v, %d of %d bytes, %v", h.Type, len(initial), len(wire), err)
+	h, packet, err := zqic.ParseProtectedPacket(wire, 0)
+	if err != nil || h.Type != zqic.PacketHandshake || len(packet) != len(wire) {
+		t.Fatalf("Handshake ACK = %v, %d of %d bytes, %v", h.Type, len(packet), len(wire), err)
 	}
 	before := f.BytesInFlight()
 	sentHandshake(t, publishHandshake(t, p, at), len(wire))
-	if got := f.BytesInFlight() - before; got != len(initial) {
-		t.Fatalf("charged %d bytes for Initial and Handshake ACK, want %d", got, len(initial))
+	if f.BytesInFlight() != before {
+		t.Fatalf("ACK-only send changed flight charge from %d to %d", before, f.BytesInFlight())
 	}
 
 	at = at.Add(100 * time.Millisecond)
@@ -581,7 +674,7 @@ func TestHandshakeReceiptRoomAfterProbe(t *testing.T) {
 	}
 	p, wire = prepareHandshake(t, f, buf[:], at)
 	sentHandshake(t, publishHandshake(t, p, at), len(wire))
-	h, packet, err := zqic.ParseProtectedPacket(wire, 0)
+	h, packet, err = zqic.ParseProtectedPacket(wire, 0)
 	if err != nil || h.Type != zqic.PacketHandshake || len(packet) != len(wire) {
 		t.Fatal("expected one Handshake packet", h.Type, err)
 	}
@@ -655,29 +748,31 @@ func TestHandshakeCoalescedProbeReceiptRoom(t *testing.T) {
 				}
 			}
 			if state != "sent" {
-				if p.EligibleAt(at) {
-					t.Fatal("retired Handshake probe admitted alongside ordinary Initial")
+				if p.EligibleAt(at) || p.Abandon() != nil {
+					t.Fatal("coalesced preparation survived server Initial key discard")
 				}
 				if err := f.Receive(1, 1, handshakeACK(1, 1), at); err != nil {
 					t.Fatal(err)
 				}
-				if !p.EligibleAt(at) {
-					t.Fatal("second Handshake ACK did not reopen the sealed datagram")
+				writeHandshake(t, f, 1, "y")
+				p, wire = prepareHandshake(t, f, buf[:], at)
+				h, packet, err := zqic.ParseProtectedPacket(wire, 0)
+				if err != nil || h.Type != zqic.PacketHandshake || len(packet) != len(wire) {
+					t.Fatal("replacement after key discard", h.Type, err)
 				}
-				attempt = publishHandshake(t, p, at)
+				sentHandshake(t, publishHandshake(t, p, at), len(wire))
+			} else {
+				before := f.BytesInFlight()
+				sentHandshake(t, attempt, len(wire))
+				if got := f.BytesInFlight() - before; got != len(wire)-len(initial) {
+					t.Fatalf("charged %d bytes after Initial key discard, want %d", got, len(wire)-len(initial))
+				}
 			}
-			before := f.BytesInFlight()
-			sentHandshake(t, attempt, len(wire))
-			if got := f.BytesInFlight() - before; got != len(wire) {
-				t.Fatalf("charged %d bytes for coalesced send, want %d", got, len(wire))
+			ranges := []zqic.ResolvedRange{{Smallest: 0, Largest: 257}}
+			if state != "sent" {
+				ranges = []zqic.ResolvedRange{{Smallest: 258, Largest: 258}, {Smallest: 0, Largest: 256}}
 			}
-			if err := f.Receive(0, 0, handshakeACK(0, 0), at); err != nil {
-				t.Fatal(err)
-			}
-			if got := f.BytesInFlight() - before; got != len(wire)-len(initial) {
-				t.Fatalf("Initial ACK left %d additional bytes in flight, want %d", got, len(wire)-len(initial))
-			}
-			ack := peerACKBytes(zqic.FrameACK, 0, []zqic.ResolvedRange{{Smallest: 0, Largest: 257}})
+			ack := peerACKBytes(zqic.FrameACK, 0, ranges)
 			if err := f.Receive(1, 2, ack, at); err != nil || f.BytesInFlight() != 0 {
 				t.Fatal("settling Handshake packets", f.BytesInFlight(), err)
 			}

@@ -282,6 +282,55 @@ func TestApplicationCloseReasonCapacity(t *testing.T) {
 	}
 }
 
+func TestDatagramReleaseAfterPeerClose(t *testing.T) {
+	for _, space := range []string{"opening", "application"} {
+		for _, tc := range []struct {
+			name    string
+			outcome zqic.DatagramOutcome
+		}{{"known zero", zqic.DatagramUnsent}, {"unknown", zqic.DatagramIndeterminate}} {
+			t.Run(space+"/"+tc.name, func(t *testing.T) {
+				now := time.Unix(100, 0)
+				var buf [1200]byte
+				closeFrame := []byte{byte(zqic.FrameConnectionClose), 17, 0, 0}
+				var attempt zqic.DatagramAttempt
+				var state func() zqic.ConnState
+				var deadline func() (time.Time, bool)
+				if space == "opening" {
+					c, _ := handshakePeers(t, 64)
+					writeHandshake(t, c.f, zqic.PNSpaceInitial, "hello")
+					p, _ := prepareHandshake(t, c.f, buf[:], now)
+					attempt = publishHandshake(t, p, now)
+					if err := c.f.Receive(zqic.PNSpaceHandshake, 0, closeFrame, now); err != (zqic.TransportCloseError{Code: 17, Remote: true}) {
+						t.Fatal(err)
+					}
+					state, deadline = c.f.State, c.f.NextDeadline
+				} else {
+					f := appFlight(t, zqic.ClientRole, appParams(), appParams(), nil)
+					if err := f.QueueDatagram(nil); err != nil {
+						t.Fatal(err)
+					}
+					p, _ := appPrepare(t, f, buf[:], now)
+					attempt = appPublish(t, p, now)
+					if err := f.Receive(0, closeFrame, now); err != nil {
+						t.Fatal(err)
+					}
+					state, deadline = f.State, func() (time.Time, bool) { return f.NextDeadline(now) }
+				}
+				until, ok := deadline()
+				if !ok || state() != zqic.ConnDraining {
+					t.Fatal("missing draining deadline", until, state())
+				}
+				if retry, err := attempt.Release(tc.outcome, 0); err != nil || retry != (zqic.PreparedDatagram{}) {
+					t.Fatal("settling an old send", retry, err)
+				}
+				if at, ok := deadline(); !ok || !at.Equal(until) || state() != zqic.ConnDraining {
+					t.Fatal("lost draining deadline", at, state())
+				}
+			})
+		}
+	}
+}
+
 func TestEndpointCloseAfterPublication(t *testing.T) {
 	c, s := handshakePeers(t, 64)
 	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil)

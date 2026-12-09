@@ -255,6 +255,10 @@ func (f *HandshakeFlight) deadlines() (lossAt, probeAt time.Time, haveLoss, have
 // In closing or draining the only timer is retirement. Newly queued CRYPTO,
 // an immediate ACK and an armed probe are send work.
 func (f *HandshakeFlight) NextDeadline() (time.Time, bool) {
+	return f.nextDeadline(true)
+}
+
+func (f *HandshakeFlight) nextDeadline(writable bool) (time.Time, bool) {
 	if f.closing != nil && f.err == nil {
 		return f.closing.until, true
 	}
@@ -262,7 +266,7 @@ func (f *HandshakeFlight) NextDeadline() (time.Time, bool) {
 	if hasLoss {
 		probe, hasProbe = loss, true
 	}
-	if f.tx.paceWait && f.err == nil && f.tx.phase == 0 && !f.inputHeld() &&
+	if writable && f.tx.paceWait && f.err == nil && f.tx.phase == 0 && !f.inputHeld() &&
 		(f.application == nil || f.application.tx.phase == 0) && (!hasProbe || f.cc.nextSend.Before(probe)) {
 		return f.cc.nextSend, true
 	}

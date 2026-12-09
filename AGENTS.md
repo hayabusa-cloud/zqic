@@ -2,7 +2,7 @@
 
 ## Package role
 
-Go callers import `code.hybscloud.com/zqic` on Go 1.27 or later. On Linux, `Service` drives established QUIC v1 connections on one urex UDP socket. Its owner handles packet input, physical sends, deadlines and guarded writes. The caller supplies a TLS-authenticated flight on a validated path after retiring the opening packet spaces and settling its last host send. [Running on urex](transport.md#running-on-urex) · [Module](go.mod)
+Go callers import `code.hybscloud.com/zqic` on Go 1.27 or later. On Linux, `Service` opens QUIC v1 connections on one urex UDP socket using prepared TLS. The owner handles packet input, physical sends, deadlines and guarded writes. Callers with an independently authenticated flight can use `Adopt` after retiring its opening packet spaces and settling its last host send. [Running on urex](transport.md#running-on-urex) · [Module](go.mod)
 
 | Working on | Start here |
 | --- | --- |

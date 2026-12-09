@@ -47,6 +47,7 @@ var (
 	ErrDatagramUnsupported = errors.New("zqic: peer did not enable DATAGRAM")
 	ErrDatagramTooLarge    = errors.New("zqic: DATAGRAM payload exceeds send limit")
 	ErrIdleTimeout         = errors.New("zqic: idle timeout")
+	ErrStatelessReset      = errors.New("zqic: peer sent a stateless reset")
 	ErrDatagramPath        = errors.New("zqic: invalid UDP path")
 	ErrH3SettingsReserved  = errors.New("zqic: reserved HTTP/2 setting in HTTP/3 SETTINGS")
 )

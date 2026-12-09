@@ -1,0 +1,298 @@
+// ©Hayabusa Cloud Co., Ltd. 2026. All rights reserved.
+// Use of this source code is governed by a MIT-style
+// license that can be found in the LICENSE file.
+
+package zqic
+
+import (
+	"bytes"
+	"crypto/tls"
+	"encoding/binary"
+	"errors"
+	"slices"
+	"time"
+
+	"code.hybscloud.com/iox"
+)
+
+func (o *tlsOpening) advance(now time.Time) {
+	if o.ref.ep.stopErr != nil {
+		return
+	}
+	if o.h == nil {
+		if o.cfg.Role == ServerRole {
+			return
+		}
+		client, server, err := InitialPacketKeys(o.original.Bytes())
+		if err == nil {
+			err = o.start(client, server, now)
+		}
+		if err != nil && err != iox.ErrWouldBlock {
+			if o.h == nil {
+				o.retire(err)
+				return
+			}
+			o.handle(err, now)
+		}
+	}
+	if o.expire(now) {
+		return
+	}
+	h := o.h
+	if h.application == nil {
+		h.Service(now)
+	}
+	if h.err != nil && h.application == nil {
+		o.retire(h.err)
+		return
+	}
+	o.handle(o.drive(now), now)
+}
+
+// urex can deliver a packet before the due timer on the same owner turn.
+func (o *tlsOpening) expire(now time.Time) bool {
+	if o.until.IsZero() || now.Before(o.until) || o.h.State() != ConnHandshake {
+		return false
+	}
+	o.retire(ErrIdleTimeout)
+	return true
+}
+
+func (o *tlsOpening) retire(err error) {
+	if o.ref.Abort(err) == nil {
+		o.notify(err)
+	}
+}
+
+func (o *tlsOpening) deadline(writable bool) (time.Time, bool) {
+	if o == nil || o.h == nil {
+		return time.Time{}, false
+	}
+	h := o.h
+	if h.closing != nil {
+		return h.closing.until, true
+	}
+	at := o.until
+	if t, ok := h.nextDeadline(writable); ok && (at.IsZero() || t.Before(at)) {
+		at = t
+	}
+	return at, !at.IsZero()
+}
+
+func (o *tlsOpening) notify(err error) {
+	if !o.reported && o.ref.ep != nil {
+		o.reported = true
+		if report := o.ref.ep.openError; report != nil {
+			report(o.ref, err)
+		}
+	}
+}
+
+func (o *tlsOpening) handle(err error, now time.Time) {
+	if err == nil || err == iox.ErrWouldBlock {
+		return
+	}
+	h := o.h
+	if h != nil && h.application == nil && h.err != nil {
+		o.retire(h.err)
+		return
+	}
+	if h != nil && h.err == nil && h.closing == nil && h.State() < ConnDraining {
+		code := InternalError
+		var transport TransportCloseError
+		var alert tls.AlertError
+		switch {
+		case errors.As(err, &transport):
+			code = transport.Code
+		case errors.As(err, &alert):
+			code = TLSAlertCode(uint8(alert))
+		case err == ErrTransportParam:
+			code = TransportParameterError
+		}
+		_ = h.CloseTransport(code, now)
+	}
+	o.closeTLS()
+	o.notify(err)
+}
+
+func matchesOpeningPath(bound, incoming DatagramPath) bool {
+	return bound.Local == incoming.Local && bound.Peer == incoming.Peer && (bound.Interface == 0 || bound.Interface == incoming.Interface)
+}
+
+// openingDatagram handles long headers on active openings and assigns the
+// first authenticated client Initial to an armed accept. Established short
+// headers continue through the endpoint's ordinary CID and path checks.
+func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time.Time) bool {
+	if len(wire) < 7 || !IsLongHeader(wire[0]) {
+		return false
+	}
+	var header PacketHeader
+	if _, err := header.readConnectionIDs(wire, 20); err != nil {
+		return false
+	}
+	path, ok := path.canonical()
+	if !ok {
+		return true
+	}
+	dest, _ := NewConnID(header.DCID)
+	if r, ok := e.routes[dest]; ok {
+		s := &e.slots[r.slot]
+		o := s.opening
+		if o == nil || s.flight != nil && o.h.SpaceDiscarded(PNSpaceHandshake) {
+			return false
+		}
+		if s.path.Local.IsValid() {
+			if matchesOpeningPath(s.path, path) && len(wire) <= int(o.localParams.MaxUDPPayloadSize) {
+				o.input(dst, wire, path, now, dest, len(wire))
+				o.ref.wake()
+			}
+			return true
+		}
+	}
+	if binary.BigEndian.Uint32(wire[1:5]) != Version1 || wire[0]&0xf0 != 0xc0 || len(wire) < MaxDatagramSize || dest.Len() < 8 {
+		return false
+	}
+	// A server's first Initials can use the client's original destination
+	// until the peer has received its first reply. Scope that ID to its path.
+	key := initialRoute{path, dest}
+	if o := e.initials[key]; o != nil {
+		if !o.h.SpaceDiscarded(PNSpaceInitial) && len(wire) <= int(o.localParams.MaxUDPPayloadSize) {
+			o.input(dst, wire, path, now, dest, len(wire))
+			o.ref.wake()
+		}
+		return true
+	}
+	i := slices.IndexFunc(e.waiting, func(o *tlsOpening) bool { return len(wire) <= int(o.localParams.MaxUDPPayloadSize) })
+	if i < 0 {
+		return false
+	}
+	accept := e.waiting[i]
+	h, part, err := ParseProtectedPacket(wire, e.cidLength)
+	if err != nil {
+		return true
+	}
+	client, server, err := InitialPacketKeys(h.DCID)
+	if err != nil {
+		return true
+	}
+	payload, pn, err := client.OpenTo(dst, part, h.PacketNumOff, -1)
+	if err != nil {
+		return true
+	}
+	accept.original = dest
+	accept.peer, _ = NewConnID(h.SCID)
+	e.slots[accept.ref.slot].path = path
+	e.initials[key] = accept
+	e.waiting = slices.Delete(e.waiting, i, i+1)
+	err = accept.start(client, server, now)
+	if err == nil || err == iox.ErrWouldBlock {
+		accept.h.RecordReceived(uint64(len(part)))
+		accept.largest[0] = pn
+		err = accept.h.Receive(PNSpaceInitial, pn, payload, now)
+		if err == nil {
+			err = accept.drive(now)
+		}
+	}
+	accept.handle(err, now)
+	if accept.q != nil && len(part) < len(wire) {
+		accept.input(dst, wire[len(part):], path, now, dest, len(wire))
+	}
+	accept.ref.wake()
+	return true
+}
+
+func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time, destination ConnID, udpSize int) {
+	if o.h == nil || o.expire(now) {
+		return
+	}
+	if len(wire) == udpSize && len(wire) >= 7 && IsLongHeader(wire[0]) && o.cfg.Role == ClientRole {
+		version := binary.BigEndian.Uint32(wire[1:5])
+		switch {
+		case version == 0:
+			o.handle(o.h.ReceiveVersionNegotiation(wire), now)
+			return
+		case version == Version1 && wire[0]&0xf0 == 0xf0:
+			if o.retry == nil {
+				return
+			}
+			cid, key, err := o.h.ReceiveRetry(wire, o.retry)
+			if key != nil {
+				o.peer, o.retrySource, o.read[0] = cid, cid.Bytes(), key
+				o.retry = nil
+			}
+			o.handle(err, now)
+			return
+		}
+	}
+	for len(wire) > 0 {
+		h, part, err := ParseProtectedPacket(wire, o.local.Len())
+		if err != nil {
+			return
+		}
+		wire = wire[len(part):]
+		if !bytes.Equal(h.DCID, destination.Bytes()) {
+			continue
+		}
+		if h.Form == HeaderShort {
+			if o.h.application != nil {
+				ref, err := o.ref.ep.OpenPacket(dst, part, path, now)
+				if ref == o.ref {
+					o.handle(err, now)
+				}
+			}
+			return
+		}
+		if h.Version != Version1 || part[0]&0x40 == 0 {
+			continue
+		}
+		initial := h.Type == PacketInitial
+		if !initial && h.Type != PacketHandshake {
+			continue
+		}
+		if !bytes.Equal(h.DCID, o.local.Bytes()) && !(initial && o.cfg.Role == ServerRole && bytes.Equal(h.DCID, o.original.Bytes())) {
+			continue
+		}
+		if initial && o.cfg.Role == ServerRole && udpSize < MaxDatagramSize {
+			continue
+		}
+		space := PNSpaceHandshake
+		if initial {
+			space = PNSpaceInitial
+		}
+		if o.read[space] == nil || o.h.SpaceDiscarded(space) {
+			continue
+		}
+		if o.cfg.Role == ServerRole || o.largest[0] >= 0 {
+			if !bytes.Equal(h.SCID, o.peer.Bytes()) {
+				continue
+			}
+		}
+		plain, pn, err := o.read[space].OpenTo(dst, part, h.PacketNumOff, o.largest[space])
+		switch err {
+		case nil:
+		case ErrReservedBits:
+			o.handle(TransportCloseError{Code: ProtocolViolation}, now)
+			return
+		case ErrKeyLimit:
+			o.handle(TransportCloseError{Code: AEADLimitReached}, now)
+			return
+		default:
+			continue
+		}
+		if initial && o.cfg.Role == ClientRole && o.largest[0] < 0 {
+			o.peer, _ = NewConnID(h.SCID)
+			o.h.SetPeerCID(o.peer)
+			o.retry = nil
+		}
+		o.largest[space] = max(o.largest[space], pn)
+		o.h.RecordReceived(uint64(len(part)))
+		err = o.h.Receive(space, pn, plain, now)
+		if err == nil {
+			err = o.drive(now)
+		}
+		o.handle(err, now)
+		if o.ref.ep.slots[o.ref.slot].opening != o || o.ref.ep.stopErr != nil {
+			return
+		}
+	}
+}

@@ -1,14 +1,53 @@
 # Driving a connection
 
-Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` drives established QUIC v1 connections on a urex runtime. `ApplicationFlight` exposes the underlying packet operations, and `Conn` provides the synchronous plaintext interface. [Packet protection](protection.md)
+Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` opens and drives QUIC v1 connections on a urex runtime. `ApplicationFlight` exposes the underlying packet operations, and `Conn` provides the synchronous plaintext interface. [Packet protection](protection.md)
 
 ## Running on urex
 
 Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port. [Runnable socket example](example_linux_test.go)
 
+To open a new connection, prepare a single TLS exchange before entering the runtime owner. Use a Go 1.27+ stack compiler with `crypto/tls.QUICConn.PrepareOwner`. A compiler that lacks this method returns `zqic.ErrOwnerTLS` from `PrepareOpening`. Supply ALPN and in-memory trust. Clients supply a server name and roots. Servers supply a static ECDSA or Ed25519 certificate. Use `TLS.ClientAuth` and `TLS.ClientCAs` for mutual authentication. The profile uses TLS 1.3, AES-GCM, and a full handshake for each connection. [Opening options](opening.go)
+
+```go
+client, err := zqic.PrepareOpening(zqic.OpeningConfig{
+	Role: zqic.ClientRole, TLS: clientTLS, OnEstablished: connected,
+})
+if err != nil {
+	return err
+}
+path := zqic.DatagramPath{Local: svc.LocalAddr(), Peer: serverAddr}
+_, err = svc.Dial(path, client)
+if err != nil {
+	client.Close()
+}
+return err
+```
+
+On the server, call `PrepareOpening` with `Role: zqic.ServerRole` and pass the result to `svc.Accept`. Each accept takes one new connection. Arm enough accepts for the desired concurrency. Each dial or accept reserves one endpoint slot. A refusal leaves the preparation with the caller. After admission, `ConnRef.Abort` cancels that incarnation. `OnEstablished(ref, state)` runs once authentication succeeds. Read the negotiated ALPN and peer certificates from `state`, and obtain the flight with `ref.Flight()`. A failed opening reports its error through `ServiceConfig.OnError`. For a wildcard client socket, supply the concrete local IP in `path.Local`. [Two-role socket tests](service_opening_linux_test.go)
+
+```go
+server, err := zqic.PrepareOpening(zqic.OpeningConfig{
+	Role: zqic.ServerRole, TLS: serverTLS, OnEstablished: connected,
+})
+if err != nil {
+	return err
+}
+_, err = svc.Accept(server)
+if err != nil {
+	server.Close()
+}
+return err
+```
+
+Run the two-role example on Linux with the prepared compiler. It binds two sockets, verifies both peer certificates, then sends a stream and a DATAGRAM over each IP family.
+
+```sh
+ZQIC_REQUIRE_OWNER_TLS=1 go test -v -run '^(TestPrepareOpening|TestServiceDirectOpening)$' .
+```
+
 Size `ServiceConfig.MaxPacket` for the largest UDP payload any flight on this socket can receive. Each flight uses its **local** `MaxUDPPayloadSize`, up to 65,527 bytes. The service defaults to 65,527. For example, a 1,500-byte service can adopt a flight with a local limit of 1,500 even if the peer advertises more. If the local limit is 1,501, `Adopt` returns `ErrTransportParam` and the caller keeps the flight. [Service handoff](service_linux.go) · [Flight configuration](application_flight.go)
 
-After TLS authenticates the peer, the path is validated, and the Initial and Handshake spaces retire, call `svc.Adopt(path, flight)` with an unregistered flight. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
+To transfer a connection opened elsewhere, call `svc.Adopt(path, flight)` after TLS authentication, path validation and retirement of the Initial and Handshake spaces. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
 
 For a guarded write, call `svc.Append(writer, data, grant, done)` on that owner. If the service accepts the request, keep `data` immutable until `done` runs. Copies of a writer share one outstanding request. If that writer is busy or the socket has reached `ServiceConfig.PendingAppends`, `Append` returns `iox.ErrWouldBlock` and the caller keeps the request. Other streams can use available slots. The completion callback can enqueue the next append on the same writer. [Guarded append](service_write_linux.go)
 
@@ -28,7 +67,7 @@ The protected flight uses one path for ordinary traffic. `NewApplicationFlight` 
 
 Use `OpenStream` or `OpenUniStream` and `SendStream` for reliable bytes and FIN. `MaxDatagramPayload` reflects the peer's grant and the current protected header size. `QueueDatagram` copies a whole message. `ReadCrypto` and `WriteCrypto` carry post-handshake TLS records at their own offsets. The owner checks the addressed path and destination CID, then passes each routed short-header packet to `OpenPacket` with writable scratch. `Receive` accepts plaintext that the owner has already authenticated.
 
-Give `Prepare` the whole writable UDP draft. After host admission call `Published`, then pass the released target's byte count and outcome to `Release`. The first full send commits flow grants, FIN and the exact protected flight charge. A confirmed zero-byte send permits an identical retry. Abandoning the seal preserves the reliable work for a new packet number. Loss reopens reliable information. A DATAGRAM leaves the queue after its full host send. A longer destination CID can also discard queued messages that exceed the new payload limit. [Host handle lifecycle](protection.md#sending-handshake-packets)
+Give `Prepare` the whole writable UDP draft. After host admission call `Published`, then pass the released target's byte count and outcome to `Release`. The first full send commits flow grants, FIN and the exact protected flight charge. A confirmed zero-byte send permits an identical retry while the connection can still transmit. Abandoning the seal preserves the reliable work for a new packet number. Loss reopens reliable information. A DATAGRAM leaves the queue after its full host send. A longer destination CID can also discard queued messages that exceed the new payload limit. [Host handle lifecycle](protection.md#sending-handshake-packets)
 
 Drive queued output until `Prepare` returns `iox.ErrWouldBlock`, then check `NextDeadline(now)`. After the first RTT sample, the opening and application packets share one pacing clock. A full send spaces the next ordinary datagram according to its protected wire length, the congestion window and the smoothed RTT at publication. An unpadded ACK can leave immediately. A due recovery probe can leave early and counts toward the next send. Each connection on a shared socket has its own clock. [QUIC packet pacing](https://www.rfc-editor.org/rfc/rfc9002.html#section-7.7)
 

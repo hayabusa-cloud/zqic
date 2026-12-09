@@ -48,30 +48,31 @@ func TestHandshakeInitialReceiptRoomAfterRetry(t *testing.T) {
 	if _, read, err := f.ReceiveRetry(retry, integrity); err != nil || read == nil {
 		t.Fatal("accept Retry", err)
 	}
-	key, err := zqic.NewPacketKeys(make([]byte, 32), 0x1301)
-	if err != nil {
-		t.Fatal(err)
-	}
-	if err := f.SetWriteKey(1, key); err != nil {
-		t.Fatal(err)
-	}
-
-	// ACK the Handshake part of each datagram so congestion room stays
-	// available while Initial packets 1 through 256 remain in flight.
-	data := string(bytes.Repeat([]byte{'h'}, 1024))
-	for i := range int64(256) {
+	// Grow the client window using acknowledged Initial flights. After the
+	// first client Handshake send it can no longer send padded Initial ACKs.
+	nextPN, peerPN := int64(1), int64(0)
+	sendInitial := func() {
+		t.Helper()
 		writeHandshake(t, f, 0, "x")
-		writeHandshake(t, f, 1, data)
-		p, wire = prepareHandshake(t, f, buf[:], now)
-		h, initial, err := zqic.ParseProtectedPacket(wire, 0)
-		if err != nil || h.Type != zqic.PacketInitial || len(initial) >= len(wire) {
-			t.Fatalf("post-Retry datagram %d missing a packet: %v, %v", i, h.Type, err)
-		}
+		p, wire := prepareHandshake(t, f, buf[:], now)
 		sentHandshake(t, publishHandshake(t, p, now), len(wire))
+		nextPN++
 		now = now.Add(time.Millisecond)
-		if err := f.Receive(1, i, appSingleACK(nil, i), now); err != nil {
+	}
+	for batch := 10; batch <= 160; batch *= 2 {
+		first := nextPN
+		for range batch {
+			sendInitial()
+		}
+		ack := peerACKBytes(zqic.FrameACK, 0, []zqic.ResolvedRange{{Smallest: first, Largest: nextPN - 1}})
+		if err := f.Receive(0, peerPN, ack, now); err != nil {
 			t.Fatal(err)
 		}
+		peerPN++
+	}
+	first := nextPN
+	for range 256 {
+		sendInitial()
 	}
 	due, _ := f.NextDeadline()
 	p, _ = prepareHandshake(t, f, buf[:], due)
@@ -79,7 +80,7 @@ func TestHandshakeInitialReceiptRoomAfterRetry(t *testing.T) {
 		t.Fatal(err)
 	}
 	now = due.Add(time.Millisecond)
-	if err := f.Receive(0, 0, handshakeACK(1, 1), now); err != nil {
+	if err := f.Receive(0, peerPN, appSingleACK(nil, first), now); err != nil {
 		t.Fatal(err)
 	}
 	writeHandshake(t, f, 0, "y")
@@ -87,13 +88,13 @@ func TestHandshakeInitialReceiptRoomAfterRetry(t *testing.T) {
 	sentHandshake(t, publishHandshake(t, p, now), len(wire))
 
 	now = now.Add(10 * time.Millisecond)
-	if err := f.Receive(0, 1, []byte{byte(zqic.FramePing)}, now); err != nil {
+	if err := f.Receive(0, peerPN+1, []byte{byte(zqic.FramePing)}, now); err != nil {
 		t.Fatal(err)
 	}
 	if _, n, err := f.Prepare(buf[:], now); n != 0 || err != iox.ErrWouldBlock {
 		t.Fatalf("padded Initial ACK with 256 live Initial packets = %d, %v", n, err)
 	}
-	if err := f.Receive(0, 2, handshakeACK(2, 2), now); err != nil {
+	if err := f.Receive(0, peerPN+2, appSingleACK(nil, first+1), now); err != nil {
 		t.Fatal(err)
 	}
 	before := f.BytesInFlight()

@@ -5,6 +5,7 @@
 package zqic
 
 import (
+	"net/netip"
 	"slices"
 	"time"
 
@@ -38,6 +39,9 @@ type ApplicationConfig struct {
 	// a stream on this owner. The Handler receives peer stop and close events.
 	OnWritable    func(StreamWriter)
 	EstablishedAt time.Time
+	// PeerCIDUsed records a completed send to PeerCID on the supplied path
+	// before an external handoff. A linked Handshake supplies its own evidence.
+	PeerCIDUsed bool
 }
 
 // ApplicationFlight drives 1-RTT streams, DATAGRAMs, control frames and
@@ -62,6 +66,7 @@ type ApplicationFlight struct {
 	receiveResetAt bool
 	closing        *flightClose
 	paths          *endpointPaths
+	resets         *resetHistory
 	nonProbingPN   int64
 	peerCIDLimit   uint64
 	sentCID        uint64 // greatest local sequence in a completed send, including the handshake CID
@@ -114,6 +119,10 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 			return nil, ErrTransportParam
 		}
 	}
+	preferred, hasPreferred := cfg.Peer.PreferredAddressCID()
+	if hasPreferred && (cfg.Role != ClientRole || !cfg.Peer.validPreferredCID(cfg.PeerCID.Bytes())) {
+		return nil, ErrTransportParam
+	}
 	c, err := NewConnWithParams(cfg.Handler, cfg.Local, cfg.Peer, cfg.StreamBufferSize)
 	if err != nil {
 		return nil, err
@@ -126,6 +135,11 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	initial := c.RemoteCIDs.entry(0)
 	initial.path = 1
 	initial.resetToken, initial.resetTokenActive = cfg.Peer.StatelessResetToken, cfg.Peer.HasStatelessResetToken
+	if hasPreferred {
+		// The handshake issued sequence 1. Every valid local limit admits
+		// these first two IDs, and sequence 0 remains selected.
+		c.RemoteCIDs.receive(1, 0, preferred, cfg.Peer.preferredResetToken, c.localActiveCIDLimit, nil)
+	}
 	c.CIDRot = NewCIDRotator(&c.LocalCIDs, &c.RemoteCIDs)
 	c.confirmed = cfg.Role == ServerRole
 	c.onReadable = cfg.OnReadable
@@ -160,6 +174,12 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 		if c.confirmed {
 			f.discardHandshake()
 		}
+	}
+	if initial.resetTokenActive && (h == nil && cfg.PeerCIDUsed || h != nil && h.sentPeer && h.lastPeer == cfg.PeerCID) {
+		f.resetPath(netip.AddrPort{}).remember(1)
+	}
+	if h != nil && h.tx.phase == datagramPublished {
+		h.tx.trackReset()
 	}
 	if cfg.Handler != nil {
 		cfg.Handler.OnConnection(&c.State)

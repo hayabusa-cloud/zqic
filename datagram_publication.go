@@ -24,13 +24,13 @@ const (
 )
 
 type datagramSender interface {
+	State() ConnState
 	Service(time.Time)
 	sendEligible() bool
 	sendInterval(int) time.Duration
 	abandonSend()
 	commitSend(time.Time, int)
 	resumeInput() error
-	sendError() error
 	failSend() error
 }
 
@@ -46,6 +46,7 @@ type datagramPublication struct {
 	eliciting bool
 	paceWait  bool // ordinary output was deferred on the last preparation
 	closing   *flightClose
+	reset     *resetPath
 	levels    uint8
 }
 
@@ -105,6 +106,7 @@ func (p PreparedDatagram) Published(at time.Time) (DatagramAttempt, error) {
 		return DatagramAttempt{}, ErrInvalidTransition
 	}
 	p.tx.phase, p.tx.at = datagramPublished, at
+	p.tx.trackReset()
 	p.tx.interval = p.tx.owner.sendInterval(p.tx.size)
 	if c := p.tx.closing; c != nil {
 		c.covered = p.tx.levels & c.due
@@ -115,14 +117,16 @@ func (p PreparedDatagram) Published(at time.Time) (DatagramAttempt, error) {
 	return DatagramAttempt{p.tx, p.id}, nil
 }
 
-// Release settles this target once. A confirmed zero-byte result yields a fresh
-// handle for the same ciphertext. Recover or return physical storage through
-// the host, including when a protocol error is reported.
+// Release settles this target once. A confirmed zero-byte result can yield a
+// fresh handle for the same ciphertext. A draining or closed connection keeps
+// its recorded result and yields no retry. Recover or return
+// physical storage through the host, including when a protocol error is reported.
 func (a DatagramAttempt) Release(outcome DatagramOutcome, written int) (PreparedDatagram, error) {
 	t := a.tx
 	if t == nil || t.id != a.id || t.phase != datagramPublished {
 		return PreparedDatagram{}, ErrInvalidTransition
 	}
+	t.phase = 0
 	var retry PreparedDatagram
 	sent := outcome == DatagramSent && written == t.size
 	t.idle.settled(sent)
@@ -132,16 +136,18 @@ func (a DatagramAttempt) Release(outcome DatagramOutcome, written int) (Prepared
 		}
 		c.covered = 0
 	}
-	switch {
-	case sent:
-		t.phase = 0
+	if sent {
 		t.owner.commitSend(t.at, written)
-	case outcome == DatagramUnsent && written == 0 && t.id < math.MaxUint64 && t.owner.sendError() == nil:
+	} else if state := t.owner.State(); state == ConnDraining || state == ConnClosed {
+		// Recovery has retired. Only the old draft still needs release.
+		t.owner.abandonSend()
+	} else if outcome == DatagramUnsent && written == 0 && t.id < math.MaxUint64 {
 		retry = t.prepare(t.size, t.eliciting, t.at)
-	default:
-		t.phase = 0
+	} else {
+		t.settleReset(false)
 		return PreparedDatagram{}, t.owner.failSend()
 	}
+	t.settleReset(sent)
 	if err := t.owner.resumeInput(); err != nil {
 		if retry.current() {
 			t.phase = 0

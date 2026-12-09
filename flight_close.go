@@ -84,7 +84,7 @@ func (f *ApplicationFlight) CloseTransport(code TransportError, now time.Time) e
 func (f *HandshakeFlight) startClosing(c *flightClose) {
 	f.closing = c
 	f.version = versionFinished
-	f.early.data, f.early.idleWait = f.early.inline[:0], false
+	f.early.data, f.early.wholePacket = f.early.inline[:0], false
 	for i := range f.space {
 		s := &f.space[i]
 		s.retireCrypto(f.cc)

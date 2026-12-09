@@ -207,7 +207,7 @@ func TestPacingHandoffAndCoalescing(t *testing.T) {
 			t.Fatal(err)
 		}
 	}
-	// The client Initial ACK needs padding. Its unpadded Handshake ACK can leave.
+	// The client retired Initial on its Handshake send. Its unpadded Handshake ACK can leave.
 	p, wire = prepareHandshake(t, h, buf[:], now)
 	header, packet, err := zqic.ParseProtectedPacket(wire, 0)
 	if err != nil || header.Type != zqic.PacketHandshake || len(packet) != len(wire) {
@@ -251,8 +251,9 @@ func TestPacingHandoffAndCoalescing(t *testing.T) {
 func TestPacingOpeningProbe(t *testing.T) {
 	for _, result := range []string{"sent", "obsolete"} {
 		t.Run(result, func(t *testing.T) {
-			client, _ := handshakePeers(t, 256)
-			h := client.f
+			_, server := handshakePeers(t, 256)
+			h := server.f
+			h.ValidateAddress()
 			var buf [1200]byte
 			start := time.Unix(5030, 0)
 			send := func(space zqic.PacketNumberSpace, at time.Time) {

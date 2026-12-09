@@ -18,6 +18,8 @@ type HandshakeFlight struct {
 	role              Role
 	localCID, peerCID ConnID
 	originalDCID      ConnID // destination in the client's first numbered Initial
+	lastPeer          ConnID // destination of the last fully sent opening datagram
+	sentPeer          bool
 	version           versionEvidence
 	retryToken        []byte // owned until the Initial space is discarded
 	space             [2]handshakeSpace
@@ -34,7 +36,7 @@ type HandshakeFlight struct {
 
 	tx        datagramPublication
 	output    handshakeOutput
-	early     earlyHandshakeACK
+	early     pendingHandshakeInput
 	ackRanges [MaxDatagramSize / 2]ResolvedRange
 }
 
@@ -70,14 +72,14 @@ type handshakeReceipt struct {
 	flight bool
 }
 
-type earlyHandshakeACK struct {
-	space     PacketNumberSpace
-	pn        int64
-	at        time.Time
-	eliciting bool
-	idleWait  bool
-	data      []byte
-	inline    [MaxDatagramSize]byte
+type pendingHandshakeInput struct {
+	space       PacketNumberSpace
+	pn          int64
+	at          time.Time
+	eliciting   bool
+	wholePacket bool // replay from the first frame, including an empty payload
+	data        []byte
+	inline      [MaxDatagramSize]byte
 }
 
 // NewHandshakeFlight provisions independent send and receive buffers of
@@ -85,6 +87,10 @@ type earlyHandshakeACK struct {
 // local and peer are the source and destination IDs for outbound packets.
 // The owner routes ingress and counts eligible UDP datagrams on this path.
 func NewHandshakeFlight(role Role, local, peer ConnID, cryptoCapacity int) (*HandshakeFlight, error) {
+	return newHandshakeFlight(role, local, peer, cryptoCapacity, cryptoCapacity)
+}
+
+func newHandshakeFlight(role Role, local, peer ConnID, cryptoCapacity, receiveCapacity int) (*HandshakeFlight, error) {
 	if role != ClientRole && role != ServerRole || cryptoCapacity <= 0 || cryptoCapacity&(cryptoCapacity-1) != 0 {
 		return nil, ErrTransportParam
 	}
@@ -100,7 +106,7 @@ func NewHandshakeFlight(role Role, local, peer ConnID, cryptoCapacity int) (*Han
 	for i := range f.space {
 		s := &f.space[i]
 		s.pn, s.ack = NewPNState(), *NewAckManager()
-		s.recv = NewCryptoState(cryptoCapacity)
+		s.recv = NewCryptoState(receiveCapacity)
 		s.data, s.carrier = make([]byte, cryptoCapacity), make([]int32, cryptoCapacity)
 		s.receipts = make([]handshakeReceipt, maxTrackedPackets)
 	}
@@ -187,6 +193,13 @@ func (f *HandshakeFlight) ReadCrypto(space PacketNumberSpace) []byte {
 	return f.space[space].recv.Read()
 }
 
+// SpaceDiscarded reports whether the flight has retired an Initial or Handshake
+// packet number space. The opening owner can then release its corresponding
+// read key. Other packet number spaces return false.
+func (f *HandshakeFlight) SpaceDiscarded(space PacketNumberSpace) bool {
+	return space <= PNSpaceHandshake && f.space[space].discarded
+}
+
 // DiscardSpace retires the level's keys, CRYPTO obligations and congestion
 // charge. A live host attempt still needs its target result and buffer return.
 func (f *HandshakeFlight) DiscardSpace(space PacketNumberSpace) {
@@ -211,7 +224,7 @@ func (f *HandshakeFlight) DiscardSpace(space PacketNumberSpace) {
 	}
 	if f.early.space == space {
 		f.early.data = f.early.inline[:0]
-		f.early.idleWait = false
+		f.early.wholePacket = false
 	}
 	f.backoff = 0
 	if space == PNSpaceHandshake {
@@ -244,10 +257,10 @@ func (f *HandshakeFlight) fail(err error) error {
 
 // Receive processes one authenticated Initial or Handshake payload. The owner
 // checks the connection, path, datagram size and packet protection first.
-// Subsequent packets are dropped while an earlier ACK or version reply awaits a local target
-// result. The input buffer can be reused immediately on every return. An
-// authenticated payload larger than the default send size can be processed
-// directly. If it must await a send result, the flight retains its full suffix.
+// When a packet or version reply must await a local send result, subsequent
+// packets are dropped. The input buffer can be reused immediately on every
+// return. The flight copies the pending packet or its unprocessed suffix,
+// including payloads larger than the default send size.
 func (f *HandshakeFlight) Receive(space PacketNumberSpace, pn int64, payload []byte, now time.Time) error {
 	if f.closing != nil {
 		f.Service(now)
@@ -266,6 +279,23 @@ func (f *HandshakeFlight) Receive(space PacketNumberSpace, pn int64, payload []b
 		return nil
 	}
 	f.version = versionFinished
+	// A full first Handshake send retires Initial. A proven zero leaves
+	// this packet admissible, even if it carries the peer's close.
+	waitForKeys := space == PNSpaceInitial && f.tx.phase == datagramPublished && f.sendsClientHandshake()
+	if waitForKeys || f.closing == nil && f.tx.idle.needsResult(now) {
+		e := &f.early
+		e.space, e.pn, e.at, e.wholePacket = space, pn, now, true
+		e.data = append(e.data[:0], payload...)
+		return nil
+	}
+	return f.processInput(space, pn, payload, now)
+}
+
+func (f *HandshakeFlight) inputHeld() bool {
+	return f.version == versionAwaitingSend || len(f.early.data) != 0 || f.early.wholePacket || f.application != nil && f.application.early.held()
+}
+
+func (f *HandshakeFlight) processInput(space PacketNumberSpace, pn int64, payload []byte, now time.Time) error {
 	if c := f.closing; c != nil {
 		if c.cause.Remote {
 			return c.cause
@@ -275,24 +305,13 @@ func (f *HandshakeFlight) Receive(space PacketNumberSpace, pn int64, payload []b
 		}
 		if space == PNSpaceHandshake {
 			f.amp.Validate()
+			if f.role == ServerRole {
+				f.DiscardSpace(PNSpaceInitial)
+			}
 		}
 		c.heard(now)
 		return nil
 	}
-	if f.tx.idle.needsResult(now) {
-		e := &f.early
-		e.space, e.pn, e.at, e.idleWait = space, pn, now, true
-		e.data = append(e.data[:0], payload...)
-		return nil
-	}
-	return f.processInput(space, pn, payload, now)
-}
-
-func (f *HandshakeFlight) inputHeld() bool {
-	return f.version == versionAwaitingSend || len(f.early.data) != 0 || f.early.idleWait || f.application != nil && f.application.early.held()
-}
-
-func (f *HandshakeFlight) processInput(space PacketNumberSpace, pn int64, payload []byte, now time.Time) error {
 	if len(payload) == 0 {
 		return f.reject(ProtocolViolation, payload, now)
 	}
@@ -355,6 +374,10 @@ func (f *HandshakeFlight) frames(space PacketNumberSpace, pn int64, payload []by
 	if eliciting {
 		s.ackEpoch++
 		s.ack.OnImmediateACK()
+	}
+	// A deferred ACK reaches this point only after its host send result.
+	if space == PNSpaceHandshake && f.role == ServerRole {
+		f.DiscardSpace(PNSpaceInitial)
 	}
 	return nil
 }

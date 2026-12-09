@@ -9,6 +9,7 @@ import (
 	"math"
 	"math/bits"
 	"net/netip"
+	"slices"
 	"time"
 
 	"code.hybscloud.com/iox"
@@ -43,24 +44,34 @@ type EndpointConfig struct {
 // port. One owner serializes admission, ingress, service and host completion.
 // Construct it with NewEndpoint and do not copy it.
 type Endpoint struct {
-	slots     []endpointSlot
-	occupied  []uint64 // one bit per live slot, ending at the highest occupied word
-	routes    map[ConnID]endpointRoute
-	cidLength int
-	next      int
-	wakeOwner func() error
-	stopErr   error // closes native admission before published sends settle
+	slots      []endpointSlot
+	occupied   []uint64 // one bit per live slot, ending at the highest occupied word
+	routes     map[ConnID]endpointRoute
+	resetPeers map[netip.AddrPort][]*resetPath
+	cidLength  int
+	next       int
+	wakeOwner  func() error
+	openError  func(ConnRef, error)
+	waiting    []*tlsOpening
+	initials   map[initialRoute]*tlsOpening
+	stopErr    error // closes native admission before published sends settle
 }
 
 type endpointSlot struct {
-	flight *ApplicationFlight
-	path   DatagramPath
-	gen    uint64
+	flight  *ApplicationFlight
+	opening *tlsOpening
+	path    DatagramPath
+	gen     uint64
 }
 
 type endpointRoute struct {
 	slot     int
 	sequence uint64
+}
+
+type initialRoute struct {
+	path        DatagramPath
+	destination ConnID
 }
 
 // ConnRef identifies one connection incarnation. It is comparable and safe
@@ -107,24 +118,47 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 	if !ok || cid.Len() != e.cidLength {
 		return ConnRef{}, ErrTransportParam
 	}
+	ref, err := e.reserve(path, cid)
+	if err != nil {
+		return ConnRef{}, err
+	}
+	e.attach(ref, flight)
+	ref.wake()
+	return ref, nil
+}
+
+func (e *Endpoint) attach(ref ConnRef, flight *ApplicationFlight) {
+	s := &e.slots[ref.slot]
+	s.flight, flight.conn.route = flight, ref
+	if r := flight.resets; r != nil {
+		for i := range r.paths {
+			p := &r.paths[i]
+			if p.flight != nil {
+				p.peer = s.path.Peer
+				p.link(e)
+			}
+		}
+	}
+	if flight.conn.initiator == StreamInitServer {
+		flight.adoptPath(s.path)
+	}
+}
+
+func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 	if _, exists := e.routes[cid]; exists {
 		return ConnRef{}, ErrInvalidTransition
 	}
 	for i := range e.slots {
 		s := &e.slots[i]
-		if s.flight == nil && s.gen < math.MaxUint64 {
-			*s = endpointSlot{flight: flight, path: path, gen: s.gen + 1}
+		if s.flight == nil && s.opening == nil && s.gen < math.MaxUint64 {
+			*s = endpointSlot{path: path, gen: s.gen + 1}
 			word := i / 64
 			if word >= len(e.occupied) {
 				e.occupied = e.occupied[:word+1]
 			}
 			e.occupied[word] |= uint64(1) << (i % 64)
 			ref := ConnRef{e, i, s.gen}
-			e.routes[cid], flight.conn.route = endpointRoute{slot: i}, ref
-			if flight.conn.initiator == StreamInitServer {
-				flight.adoptPath(path)
-			}
-			ref.wake()
+			e.routes[cid] = endpointRoute{slot: i}
 			return ref, nil
 		}
 	}
@@ -179,14 +213,35 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 
 func (e *Endpoint) remove(i int) {
 	s := &e.slots[i]
-	ids := &s.flight.conn.LocalCIDs
-	for _, entry := range ids.ids[:ids.count] {
-		if entry.active {
-			delete(e.routes, entry.cid)
+	ref := ConnRef{e, i, s.gen}
+	if o := s.opening; o != nil {
+		if o.cfg.Role == ServerRole && !s.path.Local.IsValid() {
+			i := slices.Index(e.waiting, o)
+			e.waiting = slices.Delete(e.waiting, i, i+1)
+		} else if o.cfg.Role == ServerRole {
+			delete(e.initials, initialRoute{s.path, o.original})
 		}
+		if s.flight == nil {
+			delete(e.routes, o.local)
+		}
+		o.closeTLS()
 	}
-	ref := s.flight.conn.route
-	s.flight.conn.route = ConnRef{}
+	if f := s.flight; f != nil {
+		if r := f.resets; r != nil {
+			for i := range r.paths {
+				if p := &r.paths[i]; p.flight != nil {
+					p.unlink(e)
+				}
+			}
+		}
+		ids := &f.conn.LocalCIDs
+		for _, entry := range ids.ids[:ids.count] {
+			if entry.active {
+				delete(e.routes, entry.cid)
+			}
+		}
+		f.conn.route = ConnRef{}
+	}
 	*s = endpointSlot{gen: s.gen}
 	e.occupied[i/64] &^= uint64(1) << (i % 64)
 	for n := len(e.occupied); n > 0 && e.occupied[n-1] == 0; n-- {
@@ -209,17 +264,11 @@ func (e *Endpoint) nextOccupied(start, end int) int {
 	return end
 }
 
-func (e *Endpoint) registered(yield func(int, *ApplicationFlight) bool) {
-	for i := 0; i < len(e.slots); {
-		f := e.slots[i].flight
-		if f == nil {
-			i = e.nextOccupied(i+1, len(e.slots))
-			continue
-		}
-		if !yield(i, f) {
+func (e *Endpoint) registered(yield func(int) bool) {
+	for i := e.nextOccupied(0, len(e.slots)); i < len(e.slots); i = e.nextOccupied(i+1, len(e.slots)) {
+		if !yield(i) {
 			return
 		}
-		i++
 	}
 }
 
@@ -228,12 +277,19 @@ func (e *Endpoint) registered(yield func(int, *ApplicationFlight) bool) {
 // close call ApplicationFlight.Close and service the retirement deadline.
 // The host must still return every outstanding physical target.
 func (r ConnRef) Abort(cause error) error {
-	f, ok := r.Flight()
-	if !ok || cause == nil {
+	if r.ep == nil || cause == nil {
 		return ErrInvalidTransition
 	}
+	s := &r.ep.slots[r.slot]
+	f := s.flight
+	if s.gen != r.gen || f == nil && s.opening == nil {
+		return ErrInvalidTransition
+	}
+	if f == nil && s.opening.h != nil {
+		s.opening.h.fail(cause)
+	}
 	r.ep.remove(r.slot)
-	if f.State() != ConnClosed {
+	if f != nil && f.State() != ConnClosed {
 		f.stop(cause)
 	}
 	return nil
@@ -243,15 +299,24 @@ func (r ConnRef) Abort(cause error) error {
 // Pass writable scratch of at least len(packet)-16 bytes. On a nil error,
 // a nonzero reference identifies the flight that opened the packet. Unknown
 // routes, unmatched paths and skipped packets return a zero reference.
-// A connection-specific error carries the original flight's reference. Return
-// truncated host datagrams to the host before calling this method.
+// A connection-specific error carries the affected flight's reference.
+// ErrStatelessReset identifies the connection whose token matched, even if
+// the header named a different connection. Return truncated datagrams to the host.
 // Supply each arrival once. A scratch-size error leaves it available to retry.
 func (e *Endpoint) OpenPacket(dst, packet []byte, path DatagramPath, now time.Time) (ConnRef, error) {
-	h, _, err := ParseShortHeader(packet, e.cidLength)
-	if err != nil || packet[0]&0x40 == 0 {
-		return ConnRef{}, nil
+	var ref ConnRef
+	var cause error
+	if h, _, err := ParseShortHeader(packet, e.cidLength); err == nil && packet[0]&0x40 != 0 {
+		var handled bool
+		ref, handled, cause = e.receiveDatagram(dst, packet, h.DCID, path, now, len(packet), len(packet))
+		if handled {
+			return ref, cause
+		}
 	}
-	return e.receiveDatagram(dst, packet, h.DCID, path, now, len(packet), len(packet))
+	if reset, err := e.detectReset(packet, path.Peer, now); err != nil {
+		return reset, err
+	}
+	return ref, cause
 }
 
 // Opening spaces have retired. Their packets can still add to the first
@@ -284,31 +349,41 @@ func (e *Endpoint) openDatagram(dst, wire []byte, path DatagramPath, now time.Ti
 	if received == 0 {
 		return ConnRef{}, nil
 	}
-	return e.receiveDatagram(dst, short, firstCID, path, now, len(wire), received)
+	// The service already checked the complete long-header datagram for a reset.
+	ref, _, err := e.receiveDatagram(dst, short, firstCID, path, now, len(wire), received)
+	return ref, err
 }
 
 // udpSize checks the negotiated receive limit. received counts only bytes
-// attributed to this destination. packet is its 1-RTT packet, if any.
-func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, now time.Time, udpSize, received int) (ConnRef, error) {
+// attributed to this destination. packet is its 1-RTT packet, if any. A
+// processed packet or a caller scratch retry completes routing. Otherwise
+// the datagram can still carry a reset for any connection at the peer.
+func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, now time.Time, udpSize, received int) (ConnRef, bool, error) {
 	cid, _ := NewConnID(dcid)
 	route, ok := e.routes[cid]
 	if !ok {
-		return ConnRef{}, nil
+		return ConnRef{}, false, nil
 	}
 	s := &e.slots[route.slot]
+	f := s.flight
+	if f == nil {
+		return ConnRef{}, false, nil
+	}
 	path, ok = path.canonical()
 	if !ok || s.path.Local != path.Local || s.path.Peer.Addr() != path.Peer.Addr() ||
-		s.flight.paths == nil && s.path.Peer != path.Peer ||
-		s.path.Interface != 0 && s.path.Interface != path.Interface || udpSize > len(s.flight.early.buf) {
-		return ConnRef{}, nil
+		f.paths == nil && s.path.Peer != path.Peer ||
+		s.path.Interface != 0 && s.path.Interface != path.Interface || udpSize > len(f.early.buf) {
+		return ConnRef{}, false, nil
+	}
+	if !f.canOpenPacket(now) {
+		return ConnRef{}, false, nil
 	}
 	ref := ConnRef{e, route.slot, s.gen}
 	off := 1 + e.cidLength
 	canOpen := len(packet)-off >= 20
 	if canOpen && len(dst) < len(packet)-16 {
-		return ref, ErrPacketTruncated
+		return ref, true, ErrPacketTruncated
 	}
-	f := s.flight
 	origin := packetOrigin{localSeq: route.sequence, addr: path, credit: receivedAllowance(uint64(received))}
 	credited := f.paths.creditKnown(path.Peer, origin.credit, now)
 	if credited {
@@ -319,14 +394,15 @@ func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, 
 		e.origin.credit.add(origin.credit)
 	}
 	if canOpen {
-		if opened, err := f.openPacket(dst, packet, off, origin, now); opened {
-			return ref, err
+		opened, err := f.openPacket(dst, packet, off, origin, now)
+		if opened || f.err != nil {
+			return ref, opened, err
 		}
 	}
 	if credited {
 		ref.wake()
 	}
-	return ConnRef{}, nil
+	return ConnRef{}, false, nil
 }
 
 // OutboundDatagram retains the chosen destination and issuing connection
@@ -348,7 +424,7 @@ func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) 
 		s := &e.slots[i]
 		f := s.flight
 		next := i + 1
-		if f == nil {
+		if f == nil && s.opening == nil {
 			// Skip only the empty part of this turn, up to the wrap point.
 			end := i + min(left, len(e.slots)-i)
 			next = e.nextOccupied(next, end)
@@ -359,6 +435,12 @@ func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) 
 			e.next = 0
 		}
 		if f == nil {
+			if o := s.opening; o != nil && o.h != nil && (o.h.State() == ConnHandshake || o.h.State() == ConnClosing) {
+				p, n, err := o.h.prepare(dst, now)
+				if err != iox.ErrWouldBlock {
+					return OutboundDatagram{p, o.ref, s.path, n}, err
+				}
+			}
 			continue
 		}
 		f.Service(now)
@@ -403,7 +485,15 @@ func (e *Endpoint) Service(now time.Time, writable bool) (time.Time, bool) {
 }
 
 func (e *Endpoint) advance(now time.Time) {
-	for i, f := range e.registered {
+	for i := range e.registered {
+		s := &e.slots[i]
+		if o := s.opening; o != nil {
+			o.advance(now)
+		}
+		f := s.flight
+		if f == nil {
+			continue
+		}
 		f.Service(now)
 		if f.State() == ConnClosed && e.slots[i].flight == f {
 			e.remove(i)
@@ -416,7 +506,15 @@ func (e *Endpoint) nextDeadline(now time.Time, writable bool) (time.Time, bool) 
 	// earlier flight. Choose the wake from the connections that remain.
 	var deadline time.Time
 	var armed bool
-	for i, f := range e.registered {
+	for i := range e.registered {
+		s := &e.slots[i]
+		f := s.flight
+		if f == nil {
+			if at, ok := s.opening.deadline(writable); ok && (!armed || at.Before(deadline)) {
+				deadline, armed = at, true
+			}
+			continue
+		}
 		if f.State() == ConnClosed {
 			e.remove(i)
 		} else if at, ok := f.nextDeadline(now, writable); ok && (!armed || at.Before(deadline)) {

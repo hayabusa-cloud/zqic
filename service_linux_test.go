@@ -51,19 +51,19 @@ func newServicePair(t *testing.T, network string, read func(zqic.StreamReader)) 
 
 func newServicePairWithParams(t *testing.T, network string, params zqic.TransportParams, read func(zqic.StreamReader)) *servicePair {
 	t.Helper()
-	return newServicePairWithLimits(t, network, params, read, 4, 0)
+	return newServicePairWithLimits(t, network, params, params, read, 4, 0)
 }
 
-func newServicePairWithLimits(t testing.TB, network string, params zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int) *servicePair {
+func boundServicePair(t testing.TB, network string, capacity, pendingAppends int, onError func(zqic.ConnRef, error)) *servicePair {
 	t.Helper()
 	p := new(servicePair)
 	for i := range p.ends {
 		var err error
 		p.ends[i], err = zqic.NewService(zqic.ServiceConfig{
-			EndpointConfig: zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2},
+			EndpointConfig: zqic.EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
 			MaxPacket:      serviceTestMaxPacket, Receives: 1,
 			PendingAppends: pendingAppends,
-			OnError:        func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) },
+			OnError:        onError,
 		})
 		if err != nil {
 			t.Fatal(err)
@@ -93,8 +93,18 @@ func newServicePairWithLimits(t testing.TB, network string, params zqic.Transpor
 			t.Fatal(err)
 		}
 	}
+	return p
+}
+
+func newServicePairWithLimits(t testing.TB, network string, client, server zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int) *servicePair {
+	t.Helper()
+	p := boundServicePair(t, network, 1, pendingAppends, func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) })
+	var err error
 	for i, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
-		local, peer := params, params
+		local, peer := client, server
+		if role == zqic.ServerRole {
+			local, peer = server, client
+		}
 		ids := [2]string{"cl", "sv"}
 		local.InitialSourceCID, peer.InitialSourceCID = []byte(ids[i]), []byte(ids[1-i])
 		cfg := appConfig(t, role, local, peer, &p.events[i])
@@ -112,7 +122,7 @@ func newServicePairWithLimits(t testing.TB, network string, params zqic.Transpor
 			t.Fatal(err)
 		}
 	}
-	if err := rt.Start(t.Context()); err != nil {
+	if err := p.runtime.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
 	return p
@@ -218,7 +228,8 @@ func TestServiceGuardedAppend(t *testing.T) {
 
 func TestServiceAppendIndependentWriters(t *testing.T) {
 	readers := make(map[zqic.StreamID]zqic.StreamReader)
-	p := newServicePairWithLimits(t, "udp4", appParams(), func(r zqic.StreamReader) {
+	params := appParams()
+	p := newServicePairWithLimits(t, "udp4", params, params, func(r zqic.StreamReader) {
 		readers[r.ID()] = r
 	}, 4, 2)
 	s := p.ends[0]
@@ -281,7 +292,7 @@ func BenchmarkServiceAppendBusyWriter(b *testing.B) {
 		b.Run(fmt.Sprintf("pending=%d", pending), func(b *testing.B) {
 			params := appParams()
 			params.InitialMaxStreamsUni = uint64(pending)
-			p := newServicePairWithLimits(b, "udp4", params, nil, 4, pending+1)
+			p := newServicePairWithLimits(b, "udp4", params, params, nil, 4, pending+1)
 			s := p.ends[0]
 			done := func(int, error) {}
 			var w zqic.StreamWriter
@@ -306,7 +317,7 @@ func TestServiceBlockedAppendAllocations(t *testing.T) {
 	const window = 512
 	params := appParams()
 	params.InitialMaxData = 0
-	p := newServicePairWithLimits(t, "udp4", params, nil, window, 2)
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, window, 2)
 	p.awaitIdle(t)
 	s, w := p.ends[0], p.writer(t)
 	grant := true
@@ -361,7 +372,7 @@ func TestServiceBlockedAppendAllocations(t *testing.T) {
 func TestServiceFreshAppendAllocations(t *testing.T) {
 	params := appParams()
 	params.InitialMaxData = 0
-	p := newServicePairWithLimits(t, "udp4", params, nil, 512, 0)
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 512, 0)
 	p.awaitIdle(t)
 	s, w := p.ends[0], p.writer(t)
 	data := []byte{'x'}
@@ -960,6 +971,33 @@ func TestServiceAbortWithParkedAppend(t *testing.T) {
 	}
 }
 
+func TestServiceHandoffPreferredAddressCID(t *testing.T) {
+	token := [16]byte{1, 2, 3, 4}
+	server := peerPreferredParams(t, "sv", token)
+	if err := server.ValidatePeer(zqic.ServerRole, []byte("sv"), []byte("original"), nil); err != nil {
+		t.Fatal(err)
+	}
+	p := newServicePairWithLimits(t, "udp4", appParams(), server, nil, 4, 0)
+	cid, ok := server.PreferredAddressCID()
+	if !ok {
+		t.Fatal("missing preferred-address CID")
+	}
+	if err := p.flights[0].SetPeerCID(cid); err != nil {
+		t.Fatal("select CID from the authenticated parameters before any NEW_CONNECTION_ID", err)
+	}
+	if seq, err := p.refs[1].IssueCID(cid, token); err != nil || seq != 1 {
+		t.Fatal("server route for sequence 1", seq, err)
+	}
+	if err := p.flights[0].QueueDatagram([]byte("same path")); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return len(p.events[1].datagramData) != 0 })
+	if got := string(p.events[1].datagramData); got != "same path" {
+		t.Fatalf("peer received %q", got)
+	}
+	p.awaitIdle(t)
+}
+
 func TestServiceHandoffRefusesLiveReservation(t *testing.T) {
 	p := newServicePair(t, "udp4", nil)
 	local, peer := appParams(), appParams()
@@ -1129,6 +1167,42 @@ func TestServiceWildcardSocketFamily(t *testing.T) {
 		_, err = s.Adopt(path, f)
 		if only && err != zqic.ErrDatagramPath || !only && err != nil {
 			t.Errorf("IPV6_V6ONLY %v, IPv4 handoff %v", only, err)
+		}
+	}
+}
+
+func TestServiceStatelessResetSharedPeer(t *testing.T) {
+	var reports []zqic.ConnRef
+	p := boundServicePair(t, "udp4", 2, 0, func(ref zqic.ConnRef, err error) {
+		if err != zqic.ErrStatelessReset {
+			t.Errorf("unexpected service error: %v", err)
+		}
+		reports = append(reports, ref)
+	})
+	peer, err := net.ListenUDP("udp4", &net.UDPAddr{IP: net.IPv4(127, 0, 0, 1)})
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer peer.Close()
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+	tokens := [2][16]byte{{1}, {2}}
+	for i, id := range []string{"aa", "bb"} {
+		p.flights[i] = resetFlight(t, id, tokens[i], time.Now(), 0)
+		p.refs[i], err = p.ends[0].Adopt(path, p.flights[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	for i, prefix := range []string{"xx", "aa"} {
+		if _, err := peer.WriteToUDPAddrPort(resetPacket(prefix, tokens[i]), path.Local); err != nil {
+			t.Fatal(err)
+		}
+		p.pollUntil(t, func() bool { return len(reports) > i })
+		if reports[i] != p.refs[i] || p.flights[i].State() != zqic.ConnDraining {
+			t.Fatalf("reset %d: reference %v, want %v, state %v", i, reports[i], p.refs[i], p.flights[i].State())
 		}
 	}
 }

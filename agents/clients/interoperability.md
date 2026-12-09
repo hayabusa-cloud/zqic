@@ -17,6 +17,6 @@ Each endpoint derives its own Initial keys from the example client's destination
 
 ## Exchange with an independent peer
 
-Run zqic once as the client and once as the server. Record the peer implementation and version, address family, negotiated parameters and which endpoint sends each application message. For the Linux service, authenticate the connection and validate the path before handing the established flight to urex. [Endpoint roles](../refs/endpoint-roles.md) · [Service handoff](../../protection.md#integration-boundary)
+Run zqic once as the client and once as the server. Record the peer implementation and version, address family, negotiated parameters and which endpoint sends each application message. Start each Linux service exchange from the first UDP packet with `Service.Dial` or `Service.Accept`. Check the negotiated ALPN and peer identity in `OnEstablished`. To exercise an external TLS owner, transfer its authenticated flight through `Service.Adopt` and continue a stream opened before the transfer. [Endpoint roles](../refs/endpoint-roles.md) · [Running on urex](../../transport.md#running-on-urex)
 
 On a bidirectional stream, have the receiver read through FIN and check the exact request bytes. Have it send a reply and check the bytes and FIN at the requester. For a case with reordering or retransmission, use the same expected byte sequence. If the application uses message framing, decode each message at the receiving endpoint. For DATAGRAM, check the boundaries and contents of each received payload and record any loss.

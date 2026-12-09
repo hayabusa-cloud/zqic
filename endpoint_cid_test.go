@@ -31,10 +31,17 @@ func newRoutedCIDTest(t *testing.T, limit uint64) *routedCIDTest {
 
 func routedCIDRole(t *testing.T, role zqic.Role, limit uint64) *routedCIDTest {
 	t.Helper()
-	x := &routedCIDTest{t: t, now: time.Unix(100, 0)}
-	local, peer := appParams(), appParams()
-	local.InitialSourceCID, peer.InitialSourceCID = []byte("aa"), []byte("pp")
+	peer := appParams()
+	peer.InitialSourceCID = []byte("pp")
 	peer.ActiveCIDLimit = limit
+	return routedPeer(t, role, peer)
+}
+
+func routedPeer(t *testing.T, role zqic.Role, peer zqic.TransportParams) *routedCIDTest {
+	t.Helper()
+	x := &routedCIDTest{t: t, now: time.Unix(100, 0)}
+	local := appParams()
+	local.InitialSourceCID = []byte("aa")
 	cfg := appConfig(t, role, local, peer, &x.handler)
 	cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
 	var err error
@@ -89,6 +96,93 @@ func (x *routedCIDTest) open(dst string, want zqic.ConnRef, wantErr error, paylo
 	if got != want || err != wantErr {
 		x.t.Fatalf("open on %q returned (%v, %v), want (%v, %v)", dst, got, err, want, wantErr)
 	}
+}
+
+func TestEndpointPreferredAddressCID(t *testing.T) {
+	token := [16]byte{1, 2, 3, 4}
+	peer := peerPreferredParams(t, "sv", token)
+	if err := peer.ValidatePeer(zqic.ServerRole, []byte("sv"), []byte("original"), nil); err != nil {
+		t.Fatal(err)
+	}
+	preferred, ok := peer.PreferredAddressCID()
+	if !ok || string(preferred.Bytes()) != "pa" {
+		t.Fatal("preferred CID from reused TLS buffer", preferred, ok)
+	}
+	for _, tc := range []struct {
+		name   string
+		seq    byte
+		retire byte
+		cid    string
+		token  [16]byte
+		want   error
+	}{
+		{"same ID and token", 1, 0, "pa", token, nil},
+		{"changed ID", 1, 0, "qq", token, zqic.TransportCloseError{Code: zqic.ProtocolViolation}},
+		{"changed token", 1, 0, "pa", [16]byte{9}, zqic.TransportCloseError{Code: zqic.ProtocolViolation}},
+		{"active ID limit", 2, 0, "qq", [16]byte{9}, zqic.TransportCloseError{Code: zqic.ConnectionIDLimitError}},
+		{"retire both IDs", 2, 2, "qq", [16]byte{9}, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedPeer(t, zqic.ClientRole, peer)
+			frame := append([]byte{byte(zqic.FrameNewConnectionID), tc.seq, tc.retire, byte(len(tc.cid))}, tc.cid...)
+			frame = append(frame, tc.token[:]...)
+			x.open("aa", x.ref, tc.want, frame...)
+			if tc.want == nil {
+				var want error
+				if tc.retire == 2 {
+					want = zqic.ErrInvalidTransition
+				}
+				if err := x.flight.SetPeerCID(preferred); err != want {
+					t.Fatalf("select sequence 1 after retire_prior_to %d: %v", tc.retire, err)
+				}
+			}
+		})
+	}
+}
+
+func TestEndpointRetiresUnusedPreferredAddressCID(t *testing.T) {
+	peer := peerPreferredParams(t, "sv", [16]byte{1})
+	x := routedPeer(t, zqic.ClientRole, peer)
+	if err := x.flight.QueueDatagram([]byte("original path")); err != nil {
+		t.Fatal(err)
+	}
+	first := x.outbound()
+	if first.dcid != "sv" || first.Path != endpointPath() {
+		t.Fatal("initial destination", first.dcid, first.Path)
+	}
+	x.sent(first)
+
+	// Withdraw both handshake IDs before the client uses sequence 1.
+	next := append([]byte{byte(zqic.FrameNewConnectionID), 2, 2, 2, 'q', 'q'}, make([]byte, 16)...)
+	x.open("aa", x.ref, nil, next...)
+	var wire, scratch [1200]byte
+	out, err := x.ep.Prepare(wire[:], x.now)
+	if err != nil || out.Path != endpointPath() || string(wire[1:3]) != "qq" {
+		t.Fatal("replacement destination", out.Path, wire[1:3], err)
+	}
+	payload, _, err := x.peer.OpenTo(scratch[:], wire[:out.Size], 3, x.now, time.Second)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var retired [2]int
+	for len(payload) != 0 {
+		frame, n, err := zqic.ParseFrame(payload)
+		if err != nil {
+			t.Fatal(err)
+		}
+		if frame.Type == zqic.FrameRetireConnectionID {
+			seq := frame.ParsedFrame().Sequence
+			if seq > 1 {
+				t.Fatal("unexpected RETIRE_CONNECTION_ID", seq)
+			}
+			retired[seq]++
+		}
+		payload = payload[n:]
+	}
+	if retired != [2]int{1, 1} {
+		t.Fatal("retirements for the initial and preferred IDs", retired)
+	}
+	appSent(t, appPublish(t, out.PreparedDatagram, x.now), out.Size)
 }
 
 func TestEndpointCIDLifecycle(t *testing.T) {

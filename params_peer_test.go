@@ -10,6 +10,50 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
+func peerPreferredParams(t *testing.T, source string, token [16]byte) zqic.TransportParams {
+	t.Helper()
+	p := appParams()
+	p.InitialSourceCID, p.OrigDestCID = []byte(source), []byte("original")
+	p.HasStatelessResetToken, p.StatelessResetToken = true, [16]byte{0xab}
+	wire := make([]byte, zqic.MarshalTransportParamsSize(&p))
+	zqic.MarshalTransportParams(&p, wire)
+	// 192.0.2.1:443, no IPv6 address, two-byte CID, and a reset token.
+	var preferred [43]byte
+	copy(preferred[:6], []byte{192, 0, 2, 1, 1, 187})
+	preferred[24] = 2
+	copy(preferred[25:27], "pa")
+	copy(preferred[27:], token[:])
+	wire = append(wire, transportField(zqic.ParamPreferredAddress, preferred[:])...)
+	peer, err := zqic.ParseTransportParams(wire)
+	if err != nil {
+		t.Fatal(err)
+	}
+	clear(wire) // The TLS event buffer can be reused as soon as parsing returns.
+	return peer
+}
+
+func TestTransportParametersPreferredAddressSource(t *testing.T) {
+	for _, tc := range []struct {
+		source string
+		token  [16]byte
+		want   error
+	}{
+		{"", [16]byte{}, zqic.ErrTransportParam},
+		{"pa", [16]byte{}, zqic.ErrTransportParam},
+		{"sv", [16]byte{0xab}, zqic.ErrTransportParam},
+		{"sv", [16]byte{}, nil},
+	} {
+		p := peerPreferredParams(t, tc.source, tc.token)
+		if err := p.ValidatePeer(zqic.ServerRole, []byte(tc.source), []byte("original"), nil); err != tc.want {
+			t.Errorf("server source ID %q, preferred token %x: got %v, want %v", tc.source, tc.token, err, tc.want)
+		}
+	}
+	p := zqic.DefaultTransportParams()
+	if cid, ok := p.PreferredAddressCID(); ok || cid.Len() != 0 {
+		t.Fatalf("absent preferred address returned %v, %t", cid, ok)
+	}
+}
+
 func TestTransportParametersPeerIdentity(t *testing.T) {
 	scid, odcid, retry := []byte("source"), []byte("original"), []byte("retry")
 	client := transportField(zqic.ParamInitialSourceCID, scid)
