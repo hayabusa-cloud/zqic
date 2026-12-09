@@ -51,7 +51,9 @@ When the local TLS handshake completes, `OnEstablished(ref, state)` receives the
 
 On the client, `OnEstablished` means the client has authenticated the server. The server can still decline the client's certificate. A write started in the callback can accept bytes locally even if the server never delivers them. If the client receives that close, a pending `Service.Append` reports its accepted byte count and the peer's transport error. `flight.HandshakeConfirmed()` becomes true when the client receives HANDSHAKE_DONE. Use an application reply when the outcome of a particular request matters. [Handshake completion and confirmation](https://www.rfc-editor.org/rfc/rfc9001.html#section-4.1)
 
-For client accounts authenticated by certificate, configure `tls.RequireAndVerifyClientCert` and map the verified leaf in `state.VerifiedChains[0][0]` to the account in `OnEstablished`. Under `tls.RequestClientCert` or `tls.RequireAnyClientCert`, a presented certificate can appear in `PeerCertificates` with empty `VerifiedChains`. A reconnect gets a fresh `ConnRef`. The application decides which renewed credentials identify the same account. [Client authentication policies](https://pkg.go.dev/crypto/tls#ClientAuthType)
+For client accounts authenticated by certificate, configure `tls.RequireAndVerifyClientCert` and map the verified leaf in `state.VerifiedChains[0][0]` to the account in `OnEstablished`. Under `tls.RequestClientCert` or `tls.RequireAnyClientCert`, a presented certificate can appear in `PeerCertificates` with empty `VerifiedChains`. [Client authentication policies](https://pkg.go.dev/crypto/tls#ClientAuthType)
+
+A reconnect gets a fresh `ConnRef`. The application decides which renewed credentials identify the same account. To support retries across connections, retain the decision under a stable application identity and request ID. Check the caller's current permission before accepting a command or returning a retained decision.
 
 Run the Linux socket tests to exercise mutual TLS, streams and DATAGRAMs over IPv4 and IPv6. The client-authentication test also starts a write before the server accepts or declines the client's certificate.
 

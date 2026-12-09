@@ -44,6 +44,8 @@ type EndpointConfig struct {
 // Construct it with NewEndpoint and do not copy it.
 type Endpoint struct {
 	slots      []endpointSlot
+	firstFree  int      // every slot below this index is occupied or permanently retired
+	freeSlots  int      // unoccupied slots whose generation can advance
 	active     []uint64 // slots to service, ending at the highest active word
 	routes     map[ConnID]endpointRoute
 	resetPeers map[netip.AddrPort][]*resetPath
@@ -96,6 +98,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	}
 	return &Endpoint{
 		slots:     make([]endpointSlot, cfg.Capacity),
+		freeSlots: cfg.Capacity,
 		active:    make([]uint64, 0, 1+(cfg.Capacity-1)/64),
 		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
 		cidLength: cfg.LocalCIDLength,
@@ -147,10 +150,15 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 	if _, exists := e.routes[cid]; exists {
 		return ConnRef{}, ErrInvalidTransition
 	}
-	for i := range e.slots {
+	for i := e.firstFree; i < len(e.slots); i++ {
 		s := &e.slots[i]
 		if s.flight == nil && s.opening == nil && s.gen < math.MaxUint64 {
 			*s = endpointSlot{path: path, gen: s.gen + 1}
+			e.freeSlots--
+			e.firstFree = i + 1
+			if e.freeSlots == 0 {
+				e.firstFree = len(e.slots)
+			}
 			if path.Local.IsValid() {
 				e.activate(i)
 			}
@@ -252,6 +260,10 @@ func (e *Endpoint) remove(i int) {
 		f.conn.route = ConnRef{}
 	}
 	*s = endpointSlot{gen: s.gen}
+	if s.gen < math.MaxUint64 {
+		e.freeSlots++
+		e.firstFree = min(e.firstFree, i)
+	}
 	if waiting {
 		return
 	}

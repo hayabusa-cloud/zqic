@@ -22,6 +22,12 @@ To measure the cost of a urex owner turn on a listening socket, run the same wak
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceArmedAccepts$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
+To measure connection admission, run the slot benchmarks at capacities 1, 64 and 1,024. They time filling and retiring the entire table, retrying a fresh connection ID at capacity, and retrying after the lowest slot has been released and claimed again. The timed paths use the shared endpoint registry and exclude socket setup and TLS.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointAdmission$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job uploads its statement coverage profile as `zqic-coverage-<arch>-<go-version>`. The test binaries embed the RFC 9001 client and server Initial packet vectors. [CI matrix](../.github/workflows/ci.yml)
 
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
