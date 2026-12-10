@@ -1,13 +1,14 @@
 # zqic
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zqic.svg)](https://pkg.go.dev/code.hybscloud.com/zqic)
+[![CI](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml)
-[![Coverage](https://img.shields.io/badge/coverage-CI_artifacts-blue)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zqic/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zqic)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` 在 `urex` 事件循环中处理 QUIC 连接。Go 客户端和服务端都可以通过 Linux io_uring 在同一个 UDP 套接字上处理多个连接。需要应答的请求可以走可靠字节流，能被下一次更新替代的位置信息则可以用 QUIC DATAGRAM 发送。两端都导入 `code.hybscloud.com/zqic`。
+`zqic` 在 `urex` 事件循环上运行 QUIC 客户端和服务端。通过 Linux io_uring，一个 UDP 套接字就能处理多个连接。请求和应答可以走可靠字节流，而能被下一次更新替代的位置信息则可以用 QUIC DATAGRAM 发送。[urex 运行时](https://pkg.go.dev/code.hybscloud.com/urex)
 
 ## 用 urex 运行 QUIC 服务端
 
@@ -80,13 +81,19 @@ return nil
 
 ## 在缓冲区写满时发送应答
 
-在 `OnEstablished` 中，用 `flight, ok := ref.Flight()` 取得连接对应的 `flight`。如果 `ok` 为 `true`，就可以调用 `flight.OpenUniStream()` 为应答打开一条流。下面的代码向这条流写入六字节。应用的发送权限 `session.mayReply` 初始为 `true`，事件循环每次恢复写入时都会重新检查它。
+如果服务端在握手后继续运行，可在 `OnEstablished` 中通过 `flight, ok := ref.Flight()` 取得连接。`ok` 为 `true` 时，下面的辅助函数会打开一条用于应答的单向流，并返回它的写入句柄。
 
 ```go
-w, err := flight.StreamWriter(stream.ID)
+stream, err := flight.OpenUniStream()
 if err != nil {
-	return err
+	return zqic.StreamWriter{}, err
 }
+return flight.StreamWriter(stream.ID)
+```
+
+保留返回的写入句柄 `w`。发送 `abcdef` 时，先将 `session.mayReply` 设为 `true`。事件循环在每次尝试写入前都会检查这个值。
+
+```go
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
@@ -96,7 +103,7 @@ return svc.Append(w, []byte("abcdef"), grant, done)
 
 `Append` 返回 `nil` 表示服务已经接下请求。在 `done` 被调用之前，请保持数据不变。若将 `OpeningConfig.StreamSendBufferSize` 设为 `4`，第一次写入可以接纳 `abcd`。当缓冲区腾出空间时，如果仍有发送权限，`done` 会记录已接纳的六字节和 `nil` 错误。如果应用在接纳四字节后撤销权限，请在事件循环中调用 `svc.Wake()`。此时 `done` 会收到 `4` 和 `zqic.ErrAppendDenied`。
 
-这个计数表示本地已接纳的字节数。如果同一写入句柄上还有未完成的请求，或写入队列已满，`Append` 会立即返回 `iox.ErrWouldBlock`。整个请求仍归调用方，可在之后重试。只有接纳了请求，服务才会调用 `done`。若直接调用 `w.Write`，请根据返回的字节数，只重试 `data[n:]`。[检查权限的写入](service_write_linux.go) · [用 iox 恢复写入](transport.md#resuming-a-write-with-iox)
+这个计数表示本地已接纳的字节数。如果同一写入句柄上还有未完成的请求，或写入队列已满，`Append` 会立即返回 `iox.ErrWouldBlock`。有可用容量时，在同一个 `w` 上重试整个请求。只有接纳了请求，服务才会调用 `done`。若直接调用 `w.Write`，请根据返回的字节数，只重试 `data[n:]`。[检查权限的写入](service_write_linux.go) · [用 iox 恢复写入](transport.md#resuming-a-write-with-iox)
 
 ## 接收消息
 
@@ -108,7 +115,7 @@ return svc.Append(w, []byte("abcdef"), grant, done)
 
 ## 安装与示例
 
-本模块要求 Go 1.27 或更高版本。`urex` 服务需要启用 io_uring 的 Linux 6.18 或更高版本。请为上例使用的默认环预留 64 MiB 可锁定内存。
+本模块要求 Go 1.27 或更高版本。urex 服务运行在启用了 io_uring 的 Linux 6.18 或更高版本上。默认的 arm64 构建要求 CPU 支持 FEAT_LSE2。请为示例使用的默认环预留 64 MiB 可锁定内存。
 
 ```sh
 go get code.hybscloud.com/zqic
@@ -117,10 +124,10 @@ go get code.hybscloud.com/zqic
 在 `zqic` 仓库根目录运行以下命令。第一条运行套接字示例，并验证保留和撤销写入权限两种情形。第二条验证客户端和服务端通过 IPv4 和 IPv6 完成双向认证、交换流数据和 DATAGRAM，也会检查服务端拒绝 ALPN 不匹配的客户端后，能否继续在同一个套接字上接入下一个客户端。[套接字示例](example_linux_test.go) · [客户端与服务端测试](service_opening_linux_test.go)
 
 ```sh
-go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
+go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
-[验证](agents/verification.md) · [数据包保护](protection.md) · [MIT](LICENSE)
+[验证](agents/verification.md) · [复现基准测试](agents/verification.md#hosted-benchmarks) · [数据包保护](protection.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

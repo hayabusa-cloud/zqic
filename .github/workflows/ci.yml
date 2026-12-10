@@ -45,7 +45,6 @@ jobs:
       - name: Check formatting, dependencies and vet
         run: |
           go version
-          go list -m all
           files=$(gofmt -l .)
           if [[ -n "$files" ]]; then
             printf '%s\n' "$files"
@@ -66,6 +65,8 @@ jobs:
           bundle="$RUNNER_TEMP/zqic-tests"
           mkdir -p "$bundle/normal" "$bundle/race"
           go version > "$bundle/go-version.txt"
+          go list -m all > "$bundle/modules.txt"
+          git rev-parse HEAD > "$bundle/revision.txt"
           go test -c -o "$bundle/normal/" ./...
           go test -race -covermode=atomic -c -o "$bundle/race/" ./...
       - uses: actions/upload-artifact@v7
@@ -89,6 +90,8 @@ jobs:
       - name: Run the native suites and collect statement coverage
         working-directory: ${{ runner.temp }}/zqic-tests
         run: |
+          set -euo pipefail
+          cat revision.txt go-version.txt
           uname -srmo
           kernel=$(uname -r)
           if ! dpkg --compare-versions "${kernel%%-*}" ge 6.18; then
@@ -104,15 +107,52 @@ jobs:
             sudo prlimit --pid "$$" --memlock=67108864:67108864
           fi
           chmod u+x normal/*.test race/*.test
+          run_suite() {
+            local binary=$1
+            shift
+            "$binary" -test.v "$@" 2>&1 | tee "$RUNNER_TEMP/suite.log"
+            if grep -Eq '^[[:space:]]*--- SKIP:' "$RUNNER_TEMP/suite.log"; then
+              echo "A required test was skipped in $binary." >&2
+              return 1
+            fi
+          }
           for binary in normal/*.test; do
-            "$binary" -test.v -test.timeout=120s
+            run_suite "$binary" -test.timeout=120s
           done
-          GODEBUG=cpu.aes=off normal/zqic.test -test.run '^TestServiceDirectOpening$' -test.timeout=120s
+          GODEBUG=cpu.aes=off run_suite normal/zqic.test -test.run '^TestServiceDirectOpening$' -test.timeout=120s
+          grep -q '^--- PASS: TestServiceDirectOpening (' "$RUNNER_TEMP/suite.log"
           for binary in race/*.test; do
-            "$binary" -test.v -test.timeout=4m -test.coverprofile="${binary%.test}.cover"
+            run_suite "$binary" -test.timeout=4m -test.coverprofile="${binary%.test}.cover"
+            grep '^coverage: ' "$RUNNER_TEMP/suite.log" >> "$GITHUB_STEP_SUMMARY"
           done
+          grep -q '^code\.hybscloud\.com/zqic/' race/zqic.cover
       - uses: actions/upload-artifact@v7
         with:
           name: zqic-coverage-${{ matrix.target.arch }}-${{ matrix.go-version }}
           path: ${{ runner.temp }}/zqic-tests/race/*.cover
           if-no-files-found: error
+
+  coverage:
+    name: Publish package coverage
+    needs: native
+    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    permissions:
+      contents: read
+      id-token: write
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: zqic-coverage-amd64-1.27.x
+          path: ${{ runner.temp }}/zqic-coverage
+      - uses: codecov/codecov-action@v7
+        with:
+          use_oidc: true
+          files: ${{ runner.temp }}/zqic-coverage/zqic.cover
+          disable_search: true
+          flags: linux-amd64
+          fail_ci_if_error: true

@@ -1,13 +1,14 @@
 # zqic
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zqic.svg)](https://pkg.go.dev/code.hybscloud.com/zqic)
+[![CI](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml)
-[![Coverage](https://img.shields.io/badge/coverage-CI_artifacts-blue)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zqic/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zqic)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` gestiona conexiones QUIC en el bucle de eventos de `urex`. Un cliente o servidor escrito en Go puede atender varias conexiones en un mismo socket UDP mediante io_uring de Linux. Usa un flujo fiable para una petición que necesita respuesta o un DATAGRAM de QUIC para una actualización de posición que la siguiente pueda sustituir. Tanto el cliente como el servidor importan `code.hybscloud.com/zqic`.
+`zqic` ejecuta clientes y servidores QUIC en el bucle de eventos de `urex`. Con io_uring de Linux, un socket UDP puede atender muchas conexiones. Usa un flujo fiable para una petición y su respuesta, o un DATAGRAM de QUIC para una actualización de posición que la siguiente pueda sustituir. [Entorno de ejecución urex](https://pkg.go.dev/code.hybscloud.com/urex)
 
 ## Un servidor QUIC con urex
 
@@ -80,13 +81,19 @@ Un servidor compartido puede seguir atendiendo las demás conexiones cuando fall
 
 ## Enviar una respuesta cuando el búfer se llena
 
-En `OnEstablished`, obtén la conexión de transporte con `flight, ok := ref.Flight()`. Si `ok` vale `true`, llama a `flight.OpenUniStream()` para abrir un flujo para la respuesta. El código siguiente escribe seis bytes en ese flujo. El permiso de la aplicación, `session.mayReply`, empieza en `true` y el bucle de eventos lo consulta cada vez que reanuda la escritura.
+Si el servidor sigue en marcha después de la negociación, obtén la conexión con `flight, ok := ref.Flight()` en `OnEstablished`. Cuando `ok` vale `true`, esta función abre un flujo unidireccional para la respuesta y devuelve su escritor.
 
 ```go
-w, err := flight.StreamWriter(stream.ID)
+stream, err := flight.OpenUniStream()
 if err != nil {
-	return err
+	return zqic.StreamWriter{}, err
 }
+return flight.StreamWriter(stream.ID)
+```
+
+Guarda el escritor devuelto como `w`. Para enviar `abcdef`, asigna a `session.mayReply` el valor inicial `true`. El bucle de eventos comprueba el permiso antes de cada intento de escritura.
+
+```go
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
@@ -96,7 +103,7 @@ return svc.Append(w, []byte("abcdef"), grant, done)
 
 Si `Append` devuelve `nil`, el servicio se encarga de la petición. Conserva sus bytes sin cambios hasta que se ejecute `done`. Con `OpeningConfig.StreamSendBufferSize` en `4`, el primer intento puede aceptar `abcd`. Si el permiso sigue vigente cuando queda espacio, `done` registra seis bytes aceptados y un error `nil`. Si la aplicación revoca el permiso después de cuatro bytes, llama a `svc.Wake()` desde el bucle de eventos. En ese caso, `done` indica `4` y `zqic.ErrAppendDenied`.
 
-El recuento indica cuántos bytes se han aceptado localmente. Si el escritor está ocupado o la cola de escrituras está llena, `Append` devuelve `iox.ErrWouldBlock` de inmediato. La petición completa sigue en manos de quien llama y se puede reintentar más adelante. Solo las peticiones admitidas dan lugar a una llamada a `done`. Si llamas directamente a `w.Write`, usa el recuento devuelto y vuelve a enviar solo `data[n:]`. [Escritura con comprobación de permisos](service_write_linux.go) · [Reanudar una escritura con iox](transport.md#resuming-a-write-with-iox)
+El recuento indica cuántos bytes se han aceptado localmente. Si el escritor está ocupado o la cola de escrituras está llena, `Append` devuelve `iox.ErrWouldBlock` de inmediato. Cuando haya capacidad, vuelve a enviar la petición completa al mismo escritor `w`. Solo las peticiones admitidas dan lugar a una llamada a `done`. Si llamas directamente a `w.Write`, usa el recuento devuelto y vuelve a enviar solo `data[n:]`. [Escritura con comprobación de permisos](service_write_linux.go) · [Reanudar una escritura con iox](transport.md#resuming-a-write-with-iox)
 
 ## Recibir mensajes
 
@@ -108,7 +115,7 @@ Cada DATAGRAM lleva un mensaje completo y puede perderse en tránsito. Cuando el
 
 ## Instalación y ejemplos
 
-El módulo requiere Go 1.27 o posterior. Ejecuta el servicio de `urex` en Linux 6.18 o posterior con io_uring habilitado. El anillo predeterminado que usa el ejemplo necesita un límite de memoria bloqueada de al menos 64 MiB.
+El módulo requiere Go 1.27 o posterior. El servicio de urex se ejecuta en Linux 6.18 o posterior con io_uring habilitado. La compilación predeterminada para arm64 requiere FEAT_LSE2. El anillo predeterminado del ejemplo necesita un límite de memoria bloqueada de al menos 64 MiB.
 
 ```sh
 go get code.hybscloud.com/zqic
@@ -117,10 +124,10 @@ go get code.hybscloud.com/zqic
 Desde una copia del repositorio `zqic`, el primer comando ejecuta el ejemplo del socket y comprueba los dos resultados de la escritura con permiso. El segundo comprueba la autenticación mutua y el intercambio de datos de flujo y DATAGRAM por IPv4 e IPv6. También verifica que el servidor compartido pueda rechazar el ALPN de un cliente y aceptar al siguiente en el mismo socket. [Ejemplo del socket](example_linux_test.go) · [Pruebas de cliente y servidor](service_opening_linux_test.go)
 
 ```sh
-go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
+go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
-[Verificación](agents/verification.md) · [Protección de paquetes](protection.md) · [MIT](LICENSE)
+[Verificación](agents/verification.md) · [Reproducir las mediciones](agents/verification.md#hosted-benchmarks) · [Protección de paquetes](protection.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

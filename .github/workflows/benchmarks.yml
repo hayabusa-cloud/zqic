@@ -12,46 +12,91 @@ permissions:
 
 jobs:
   benchmarks:
-    if: github.event.workflow_run.conclusion == 'success' && github.event.workflow_run.event == 'push' && github.event.workflow_run.head_repository.full_name == github.repository
-    runs-on: ubuntu-latest
+    name: Linux/${{ matrix.arch }}
+    if: github.event.workflow_run.conclusion == 'success' && (github.event.workflow_run.event == 'push' || github.event.workflow_run.event == 'workflow_dispatch') && github.event.workflow_run.head_repository.full_name == github.repository
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - {arch: amd64, runner: ubuntu-latest}
+          - {arch: arm64, runner: ubuntu-26.04-arm}
+    runs-on: ${{ matrix.runner }}
     timeout-minutes: 5
+    env:
+      GOMAXPROCS: '1'
     steps:
       - uses: actions/download-artifact@v8
         with:
-          name: zqic-tests-amd64-1.27.x
+          name: zqic-tests-${{ matrix.arch }}-1.27.x
           run-id: ${{ github.event.workflow_run.id }}
           github-token: ${{ github.token }}
           path: tests
       - name: Measure packet protection, stream scheduling and guarded appends
         env:
           SOURCE_SHA: ${{ github.event.workflow_run.head_sha }}
+        shell: bash
         run: |
           set -euo pipefail
+          test "$(<tests/revision.txt)" = "$SOURCE_SHA"
           kernel=$(uname -r)
           dpkg --compare-versions "${kernel%%-*}" ge 6.18
+          if [[ $(uname -m) == aarch64 ]] && ! grep -qw uscat /proc/cpuinfo; then
+            echo 'The arm64 service requires FEAT_LSE2.' >&2
+            exit 1
+          fi
           memlock_kib=$(ulimit -l)
           if [[ $memlock_kib != unlimited ]] && (( memlock_kib < 65536 )); then
             sudo prlimit --pid "$$" --memlock=67108864:67108864
           fi
           binary=tests/normal/zqic.test
           chmod u+x "$binary"
+          cases=(
+            BenchmarkProtectedDatagramSendAndACK
+            BenchmarkSchedulerBuildPacketStreamFragment
+            BenchmarkServiceAppendBusyWriter/pending=1
+            BenchmarkServiceAppendBusyWriter/pending=64
+            BenchmarkServiceAppendBusyWriter/pending=1024
+            BenchmarkServiceAppendAndACK/direct
+            BenchmarkServiceAppendAndACK/guarded
+          )
+          families=$(printf '%s\n' "${cases[@]}" | cut -d/ -f1 | sort -u | paste -sd'|' -)
+          mkdir results
+          cp tests/{revision,go-version,modules}.txt results/
           {
-            echo "$SOURCE_SHA"
             uname -srmo
-            cat tests/go-version.txt
-            "$binary" -test.run='^$' -test.bench='^(BenchmarkProtectedDatagramSendAndACK|BenchmarkSchedulerBuildPacketStreamFragment|BenchmarkServiceAppendBusyWriter|BenchmarkServiceAppendAndACK)$' -test.benchmem -test.benchtime=200ms -test.count=10 -test.cpu=1
-          } | tee measurements.txt
+            lscpu
+            taskset -pc "$$"
+            echo "GOMAXPROCS=$GOMAXPROCS"
+          } > results/environment.txt
+          "$binary" -test.run='^$' -test.bench="^($families)$" -test.benchmem \
+            -test.benchtime=200ms -test.count=10 -test.cpu=1 -test.timeout=120s 2>&1 | tee results/measurements.txt
           {
-            echo '### Linux amd64, single CPU'
-            echo
-            echo 'One sample per benchmark is shown below. The artifact contains all ten samples.'
-            echo
-            echo '```text'
-            awk '/^Benchmark/ && !seen[$1]++' measurements.txt
-            echo '```'
-          } >> "$GITHUB_STEP_SUMMARY"
+            printf 'Mean of ten samples per workload at `%s`.\n\n' "$SOURCE_SHA"
+            echo '| Workload | ns/op | B/op | allocs/op |'
+            echo '| --- | ---: | ---: | ---: |'
+            for name in "${cases[@]}"; do
+              awk -v name="$name" '
+                function number(x) { return x ~ /^[0-9]+([.][0-9]+)?([eE][+-]?[0-9]+)?$/ }
+                ($1 == name || $1 == name "-1") && $2 ~ /^[1-9][0-9]*$/ {
+                  delete metric
+                  for (i = 4; i <= NF; i += 2) metric[$i] = $(i-1)
+                  if (!(number(metric["ns/op"]) && number(metric["B/op"]) && number(metric["allocs/op"]))) next
+                  n++; ns += metric["ns/op"]; bytes += metric["B/op"]; allocs += metric["allocs/op"]
+                }
+                END {
+                  if (n != 10) {
+                    printf "%s produced %d of 10 samples\n", name, n > "/dev/stderr"
+                    exit 1
+                  }
+                  printf "| `%s` | %.2f | %.2f | %.2f |\n", name, ns/n, bytes/n, allocs/n
+                }' results/measurements.txt
+            done
+          } > results/summary.md
+          cat results/summary.md >> "$GITHUB_STEP_SUMMARY"
       - uses: actions/upload-artifact@v7
+        if: always()
         with:
-          name: zqic-benchmarks-amd64
-          path: measurements.txt
-          if-no-files-found: error
+          name: zqic-benchmarks-${{ matrix.arch }}
+          path: results/
+          if-no-files-found: warn
+          retention-days: 30

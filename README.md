@@ -1,13 +1,14 @@
 # zqic
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zqic.svg)](https://pkg.go.dev/code.hybscloud.com/zqic)
+[![CI](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml)
-[![Coverage](https://img.shields.io/badge/coverage-CI_artifacts-blue)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zqic/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zqic)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` runs QUIC connections on the `urex` event loop. A Go client or server can use one UDP socket for many connections through Linux io_uring. Use a reliable stream for a request that needs an answer, or a QUIC DATAGRAM for a position update that the next one can replace. Both roles import `code.hybscloud.com/zqic`.
+`zqic` runs QUIC clients and servers on the `urex` event loop. One Linux UDP socket can serve many connections through io_uring. Use a reliable stream for a request and its reply, or a QUIC DATAGRAM for a position update that the next update can replace. [urex runtime](https://pkg.go.dev/code.hybscloud.com/urex)
 
 ## A QUIC server on urex
 
@@ -80,13 +81,19 @@ A shared server can keep other connections running after one opening fails. Use 
 
 ## Sending a reply under backpressure
 
-In `OnEstablished`, the connection reference gives you `flight, ok := ref.Flight()`. When `ok` is true, use `flight.OpenUniStream()` to open a stream for the reply. The following code writes six bytes on that stream. The application’s `session.mayReply` flag starts out true, and the owner reads it again each time the write resumes.
+For a server that keeps running after the handshake, get `flight, ok := ref.Flight()` in `OnEstablished`. When `ok` is true, this helper opens a unidirectional reply stream and returns its writer.
 
 ```go
-w, err := flight.StreamWriter(stream.ID)
+stream, err := flight.OpenUniStream()
 if err != nil {
-	return err
+	return zqic.StreamWriter{}, err
 }
+return flight.StreamWriter(stream.ID)
+```
+
+Keep the returned writer as `w`. To send `abcdef`, start with `session.mayReply` set to `true`. The owner checks it before each write attempt.
+
+```go
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
@@ -96,7 +103,7 @@ return svc.Append(w, []byte("abcdef"), grant, done)
 
 If `Append` returns `nil`, the service keeps the request. Keep its bytes unchanged until `done` runs. With `OpeningConfig.StreamSendBufferSize` set to `4`, the first attempt can accept `abcd`. If the grant still holds when space opens, `done` records six accepted bytes and a nil error. If the application revokes the grant after four bytes, call `svc.Wake()` on the owner. `done` then reports `4` and `zqic.ErrAppendDenied`.
 
-The count measures bytes accepted locally. A busy writer or a full append queue makes `Append` return `iox.ErrWouldBlock` immediately. The caller keeps the whole request and can retry it later. Only an admitted request receives `done`. When calling `w.Write` directly, use the returned count and retry only `data[n:]`. [Guarded append](service_write_linux.go) · [Resuming a write with iox](transport.md#resuming-a-write-with-iox)
+The count measures bytes accepted locally. A busy writer or a full append queue makes `Append` return `iox.ErrWouldBlock` immediately. Retry the whole request on `w` when capacity is available. Only an admitted request receives `done`. When calling `w.Write` directly, use the returned count and retry only `data[n:]`. [Guarded append](service_write_linux.go) · [Resuming a write with iox](transport.md#resuming-a-write-with-iox)
 
 ## Receiving messages
 
@@ -108,7 +115,7 @@ A DATAGRAM preserves one message boundary and delivery is best effort. When the 
 
 ## Installation and examples
 
-The module requires Go 1.27 or later. Run the `urex` service on Linux 6.18 or later with io_uring enabled. Allow 64 MiB of locked memory for the default ring used above.
+The module requires Go 1.27 or later. The urex service runs on Linux 6.18 or later with io_uring enabled. The default arm64 build requires FEAT_LSE2. Allow 64 MiB of locked memory for the default ring in this example.
 
 ```sh
 go get code.hybscloud.com/zqic
@@ -117,10 +124,10 @@ go get code.hybscloud.com/zqic
 From a `zqic` checkout, the first command runs the socket example and both outcomes of the guarded write. The second checks mutual TLS, streams, and DATAGRAMs over IPv4 and IPv6. It also checks that a shared server can reject one client’s ALPN and accept the next client on the same socket. [Socket example](example_linux_test.go) · [Client and server tests](service_opening_linux_test.go)
 
 ```sh
-go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
+go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
-[Verification](agents/verification.md) · [Packet protection](protection.md) · [MIT](LICENSE)
+[Verification](agents/verification.md) · [Reproduce the benchmarks](agents/verification.md#hosted-benchmarks) · [Packet protection](protection.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

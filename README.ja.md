@@ -1,13 +1,14 @@
 # zqic
 
 [![Go Reference](https://pkg.go.dev/badge/code.hybscloud.com/zqic.svg)](https://pkg.go.dev/code.hybscloud.com/zqic)
+[![CI](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml/badge.svg?branch=main&event=push)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
 [![Benchmarks](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml/badge.svg?branch=main)](https://github.com/hayabusa-cloud/zqic/actions/workflows/benchmarks.yml)
-[![Coverage](https://img.shields.io/badge/coverage-CI_artifacts-blue)](https://github.com/hayabusa-cloud/zqic/actions/workflows/ci.yml)
+[![Coverage](https://codecov.io/gh/hayabusa-cloud/zqic/branch/main/graph/badge.svg)](https://codecov.io/gh/hayabusa-cloud/zqic)
 [![License: MIT](https://img.shields.io/badge/License-MIT-blue.svg)](LICENSE)
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-`zqic` は `urex` のイベントループで QUIC 接続を処理します。Go で書いたクライアントやサーバーは、Linux の io_uring を使って 1 つの UDP ソケットで複数の接続を扱えます。応答が必要な要求には信頼性のあるストリームを、次の更新で置き換えられる位置情報には QUIC DATAGRAM を使えます。クライアントもサーバーも `code.hybscloud.com/zqic` をインポートします。
+`zqic` は `urex` のイベントループ上で QUIC クライアントとサーバーを動かします。Linux の io_uring を使い、1 つの UDP ソケットで複数の接続を扱えます。要求と応答には信頼性のあるストリームを、次の更新で置き換えられる位置情報には QUIC DATAGRAM を使えます。[urex ランタイム](https://pkg.go.dev/code.hybscloud.com/urex)
 
 ## urex で QUIC サーバーを動かす
 
@@ -80,13 +81,19 @@ return nil
 
 ## バッファが埋まったときの応答の書き込み
 
-`OnEstablished` で受け取った接続参照から `flight, ok := ref.Flight()` で `flight` を取得します。`ok` が `true` なら `flight.OpenUniStream()` で応答用のストリームを開けます。次のコードはそのストリームに 6 バイトを書き込みます。アプリケーションの送信許可 `session.mayReply` の初期値は `true` とし、イベントループが書き込みを再開するたびに値を確認します。
+ハンドシェイク後も動作を続けるサーバーでは、`OnEstablished` 内で `flight, ok := ref.Flight()` を呼びます。`ok` が `true` なら、次の関数で応答用の単方向ストリームを開き、そのライターを取得できます。
 
 ```go
-w, err := flight.StreamWriter(stream.ID)
+stream, err := flight.OpenUniStream()
 if err != nil {
-	return err
+	return zqic.StreamWriter{}, err
 }
+return flight.StreamWriter(stream.ID)
+```
+
+返されたライターを `w` として保持します。`abcdef` を送るには `session.mayReply` の初期値を `true` にします。イベントループは書き込みを試みるたびにこの値を確認します。
+
+```go
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
@@ -96,7 +103,7 @@ return svc.Append(w, []byte("abcdef"), grant, done)
 
 `Append` が `nil` を返したら、要求はサービスが引き受けています。`done` が呼ばれるまでデータを変更せずに保持します。`OpeningConfig.StreamSendBufferSize` が `4` なら、最初の書き込みでは `abcd` までを受理できます。空きができた時点でも許可が有効なら、`done` は受理したバイト数に `6`、エラーに `nil` を記録します。4 バイトを受理した後でアプリケーションが許可を取り消した場合は、イベントループ上で `svc.Wake()` を呼びます。この場合、`done` には `4` と `zqic.ErrAppendDenied` が渡されます。
 
-この数はローカルで受理されたバイト数です。同じ書き込みハンドルで別の要求を処理中の場合や、書き込みキューが満杯の場合、`Append` はすぐに `iox.ErrWouldBlock` を返します。要求全体は呼び出し元に残り、後で再試行できます。`done` が呼ばれるのは要求が受理された場合だけです。`w.Write` を直接呼んだ場合は、戻り値のバイト数を使って `data[n:]` から再開します。 [許可を確認する書き込み](service_write_linux.go) · [iox による書き込みの再開](transport.md#resuming-a-write-with-iox)
+この数はローカルで受理されたバイト数です。同じ書き込みハンドルで別の要求を処理中の場合や、書き込みキューが満杯の場合、`Append` はすぐに `iox.ErrWouldBlock` を返します。空きができたら、同じ `w` で要求全体を再試行します。`done` が呼ばれるのは要求が受理された場合だけです。`w.Write` を直接呼んだ場合は、戻り値のバイト数を使って `data[n:]` から再開します。 [許可を確認する書き込み](service_write_linux.go) · [iox による書き込みの再開](transport.md#resuming-a-write-with-iox)
 
 ## メッセージを受信する
 
@@ -108,7 +115,7 @@ DATAGRAM は 1 つのメッセージの境界を保ち、ベストエフォー�
 
 ## インストールと実行例
 
-このモジュールには Go 1.27 以降が必要です。`urex` のサービスは io_uring を有効にした Linux 6.18 以降で実行します。この例のように既定のリングを使う場合は、64 MiB のメモリをロックできるようにしてください。
+このモジュールには Go 1.27 以降が必要です。urex サービスは io_uring を有効にした Linux 6.18 以降で動作します。arm64 の既定ビルドには FEAT_LSE2 が必要です。この例の既定のリングには 64 MiB のメモリをロックできるようにしてください。
 
 ```sh
 go get code.hybscloud.com/zqic
@@ -117,10 +124,10 @@ go get code.hybscloud.com/zqic
 `zqic` のチェックアウトで最初のコマンドを実行すると、ソケットの使用例と、書き込み許可を維持した場合・取り消した場合の両方を確認できます。2 番目のコマンドでは、IPv4 と IPv6 での相互認証、ストリームデータと DATAGRAM の交換に加え、サーバーが ALPN の一致しない接続を拒否した後も同じソケットで次のクライアントを受け入れられることを確認します。 [ソケットの実行例](example_linux_test.go) · [クライアントとサーバーのテスト](service_opening_linux_test.go)
 
 ```sh
-go test -v -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
+go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 ```
 
-[検証](agents/verification.md) · [パケット保護](protection.md) · [MIT](LICENSE)
+[検証](agents/verification.md) · [ベンチマークの再現](agents/verification.md#hosted-benchmarks) · [パケット保護](protection.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

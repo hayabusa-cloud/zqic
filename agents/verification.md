@@ -46,8 +46,6 @@ The idle-turn benchmark calls `Endpoint.Service` and `Endpoint.Prepare` with est
 GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointIdleTurn$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
-CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job uploads its statement coverage profile as `zqic-coverage-<arch>-<go-version>`. The test binaries embed the RFC 9001 client and server Initial packet vectors. [CI matrix](../.github/workflows/ci.yml)
-
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
 
 To check coalesced service input, withdrawal of a blocked write grant, plaintext path selection and the WebTransport Boolean setting, run the corresponding public tests.
@@ -73,3 +71,19 @@ For a parser change, compare a valid frame, a partial input and a malformed comp
 `TestServiceGuardedAppendsShareReceiveCredit` fills one connection window with two incomplete records. It checks that returning one byte lets both records finish on the urex owner. The `TestStreamReaderReadable` tests cover replacing a pending wait, consuming through another reader handle and receiving a short FIN or reset.
 
 For documentation changes, check relative links, heading fragments and exported identifiers against the module. An optional dependency check with a compatible scanner uses `GOWORK=off govulncheck .` and the scanner's current vulnerability database.
+
+## Continuous integration
+
+CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job also repeats the IPv4 and IPv6 opening tests with hardware AES disabled. The workers run compiled binaries with embedded RFC 9001 vectors. Each job reports Go statement coverage in its summary and retains the profile as `zqic-coverage-<arch>-<go-version>`. After all four jobs pass on `main`, CI sends the amd64 Go 1.27.x profile to Codecov for the coverage badge. [CI workflow](../.github/workflows/ci.yml)
+
+## Hosted benchmarks
+
+When CI succeeds on `main` after a push or a manual run, the benchmark jobs download that run’s Go 1.27.x binaries for amd64 and arm64. Each job reports the mean of ten samples per workload with `GOMAXPROCS=1`. Download `zqic-benchmarks-<arch>` for the raw measurements, commit, Go version, module versions and runner details. [Benchmark workflow](../.github/workflows/benchmarks.yml)
+
+To collect the same samples on a Linux host, run this command from the module root.
+
+```sh
+GOWORK=off GOMAXPROCS=1 go test -run '^$' \
+  -bench '^(BenchmarkProtectedDatagramSendAndACK|BenchmarkSchedulerBuildPacketStreamFragment|BenchmarkServiceAppendBusyWriter|BenchmarkServiceAppendAndACK)$' \
+  -benchmem -benchtime=200ms -count=10 -cpu=1 -timeout=120s .
+```
