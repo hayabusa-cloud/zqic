@@ -74,7 +74,9 @@ For documentation changes, check relative links, heading fragments and exported 
 
 ## Continuous integration
 
-CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job also repeats the IPv4 and IPv6 opening tests with hardware AES disabled. The workers run compiled binaries with embedded RFC 9001 vectors. Each job reports Go statement coverage in its summary and retains the profile as `zqic-coverage-<arch>-<go-version>`. After all four jobs pass on `main`, CI sends the amd64 Go 1.27.x profile to Codecov for the coverage badge. [CI workflow](../.github/workflows/ci.yml)
+CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job also repeats the IPv4 and IPv6 opening tests with hardware AES disabled. The workers run compiled binaries with embedded RFC 9001 vectors. Each job reports Go statement coverage in its summary and retains the profile as `zqic-coverage-<arch>-<go-version>`. [CI workflow](../.github/workflows/ci.yml)
+
+After all four native jobs pass, CI calls the coverage workflow with that run’s amd64 Go 1.27.x profile. Pushes to `main`, pull requests targeting `main`, and manual runs report to Codecov. Pull requests from forks of a private repository retain their results in GitHub Actions only. [Coverage workflow](../.github/workflows/coverage.yml)
 
 ## Hosted benchmarks
 

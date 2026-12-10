@@ -133,26 +133,11 @@ jobs:
           if-no-files-found: error
 
   coverage:
-    name: Publish package coverage
+    name: Coverage
     needs: native
-    if: github.ref == 'refs/heads/main' && github.event_name != 'pull_request'
-    runs-on: ubuntu-latest
-    timeout-minutes: 5
     permissions:
       contents: read
       id-token: write
-    steps:
-      - uses: actions/checkout@v7
-        with:
-          persist-credentials: false
-      - uses: actions/download-artifact@v8
-        with:
-          name: zqic-coverage-amd64-1.27.x
-          path: ${{ runner.temp }}/zqic-coverage
-      - uses: codecov/codecov-action@v7
-        with:
-          use_oidc: true
-          files: ${{ runner.temp }}/zqic-coverage/zqic.cover
-          disable_search: true
-          flags: linux-amd64
-          fail_ci_if_error: true
+    uses: ./.github/workflows/coverage.yml
+    with:
+      artifact: zqic-coverage-amd64-1.27.x

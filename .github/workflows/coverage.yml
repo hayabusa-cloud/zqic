@@ -1,0 +1,34 @@
+name: Coverage
+
+on:
+  workflow_call:
+    inputs:
+      artifact:
+        description: Native CI artifact containing zqic.cover
+        type: string
+        required: true
+
+jobs:
+  upload:
+    name: Upload to Codecov
+    if: >-
+      github.event_name != 'pull_request' ||
+      github.event.pull_request.head.repo.full_name == github.repository ||
+      github.event.repository.private == false
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - uses: actions/checkout@v7
+        with:
+          persist-credentials: false
+      - uses: actions/download-artifact@v8
+        with:
+          name: ${{ inputs.artifact }}
+          path: coverage
+      - uses: codecov/codecov-action@v7
+        with:
+          files: coverage/zqic.cover
+          flags: linux-amd64
+          disable_search: true
+          use_oidc: true
+          fail_ci_if_error: true
