@@ -5,6 +5,7 @@
 package zqic_test
 
 import (
+	"bytes"
 	"testing"
 
 	"code.hybscloud.com/zqic"
@@ -517,6 +518,58 @@ func TestH3PriorityUpdateRoundTrip(t *testing.T) {
 	}
 	if string(parsed.Priority) != "u=0, i=?1" {
 		t.Errorf("priority = %q, want %q", parsed.Priority, "u=0, i=?1")
+	}
+}
+
+func TestH3PriorityUpdateInPlace(t *testing.T) {
+	const field = "u=5, i=?1"
+	for _, tc := range []struct {
+		name   string
+		typ    zqic.H3FrameType
+		id     uint64
+		offset int
+		header string
+	}{
+		{"request", zqic.H3FramePriorityUpdateRequest, 4, 0, "\x80\x0f\x07\x00\x0a\x04"},
+		{"push", zqic.H3FramePriorityUpdatePush, 64, 5, "\x80\x0f\x07\x01\x0b\x40\x40"},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want := tc.header + field
+			buf := bytes.Repeat([]byte{0xa5}, len(want)+1)
+			src := buf[tc.offset:]
+			n := zqic.MarshalH3Priority(src, zqic.H3Priority{Urgency: 5, Incremental: true})
+			if string(src[:n]) != field {
+				t.Fatalf("marshaled field = %q", src[:n])
+			}
+			update := zqic.H3PriorityUpdateFrame{ElementID: tc.id, Priority: src[:n]}
+			before := bytes.Clone(buf)
+			if n := zqic.EncodeH3PriorityUpdate(buf[:len(want)-1], tc.typ, update); n != 0 || !bytes.Equal(buf, before) {
+				t.Fatalf("short destination returned %d, buffer %x", n, buf)
+			}
+			n = zqic.EncodeH3PriorityUpdate(buf[:len(want)], tc.typ, update)
+			if n != len(want) || string(buf[:n]) != want || buf[len(want)] != 0xa5 {
+				t.Fatalf("encoded %d bytes: %x, want %x", n, buf, want)
+			}
+		})
+	}
+}
+
+func TestH3PriorityUpdateBorrowedField(t *testing.T) {
+	for _, field := range []string{"", "u=5, i"} {
+		const settings = "\x04\x00"
+		wire := []byte("\x40\x40" + field + settings)
+		end := len(wire) - len(settings)
+		update, err := zqic.ParseH3PriorityUpdate(wire[:end])
+		if err != nil || update.ElementID != 64 || string(update.Priority) != field {
+			t.Fatalf("decoded update = %+v, err %v", update, err)
+		}
+		if len(field) > 0 && &update.Priority[0] != &wire[2] {
+			t.Fatal("field does not borrow its input")
+		}
+		extended := append(update.Priority, '!')
+		if string(extended) != field+"!" || string(wire[end:]) != settings {
+			t.Errorf("after append: field %q, next frame %x", extended, wire[end:])
+		}
 	}
 }
 

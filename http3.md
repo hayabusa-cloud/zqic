@@ -22,6 +22,8 @@ The four HTTP/2 frame types reserved by HTTP/3 produce `H3FrameUnexpected` on re
 
 A PRIORITY_UPDATE carries a Structured Fields dictionary. For example, `u=5, i` sets urgency 5 and enables incremental delivery. Unknown members and unusable values take no effect. A malformed dictionary leaves the exchange's current priority in place. [HTTP priorities](https://www.rfc-editor.org/rfc/rfc9218.html#section-4)
 
+You can marshal the priority field into a buffer and pass the same buffer to `EncodeH3PriorityUpdate`. If the frame does not fit, the encoder returns zero and preserves the field for a retry. On input, pass one frame's payload to `ParseH3PriorityUpdate`. The returned priority bytes borrow that payload, and appending to them preserves the next frame in the buffer.
+
 `PushPriority` takes a push ID and `StreamPriority` takes a QUIC stream ID. The scheduler reads the current urgency when emitting queued stream data. For a zero maximum field-section size, set `HasMaxFieldSectionSize`. The zero-value settings struct omits the limit. [Priority updates](https://www.rfc-editor.org/rfc/rfc9218.html#section-7.2)
 
 ## WebTransport streams and datagrams

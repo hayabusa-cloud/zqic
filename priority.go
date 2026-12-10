@@ -71,9 +71,9 @@ type H3PriorityUpdateFrame struct {
 	Priority  []byte // Priority Field Value (structured header)
 }
 
-// ParseH3PriorityUpdate decodes a PRIORITY_UPDATE frame payload
-// (after the H3 frame header). elementID is a varint followed by
-// the Priority Field Value consuming the rest of the payload.
+// ParseH3PriorityUpdate decodes a PRIORITY_UPDATE payload after the HTTP/3
+// frame header. Priority borrows the bytes after the element ID. Its length
+// and capacity both end at the supplied payload boundary.
 func ParseH3PriorityUpdate(data []byte) (H3PriorityUpdateFrame, error) {
 	var f H3PriorityUpdateFrame
 	id, n := ConsumeVarint(data)
@@ -81,36 +81,26 @@ func ParseH3PriorityUpdate(data []byte) (H3PriorityUpdateFrame, error) {
 		return f, ErrFrameTruncated
 	}
 	f.ElementID = id
-	f.Priority = data[n:]
+	f.Priority = data[n:len(data):len(data)]
 	return f, nil
 }
 
-// EncodeH3PriorityUpdate writes a PRIORITY_UPDATE frame (header +
-// payload) into dst. Returns the number of bytes written, or 0 if dst
-// is too small or a varint operand is outside the QUIC 62-bit range.
+// EncodeH3PriorityUpdate writes a complete PRIORITY_UPDATE frame into dst
+// and returns its size. The priority field may overlap dst. A short
+// destination or an out-of-range varint returns 0 without writing.
 func EncodeH3PriorityUpdate(dst []byte, ft H3FrameType, f H3PriorityUpdateFrame) int {
-	ftLen := VarintLen(uint64(ft))
 	idLen := VarintLen(f.ElementID)
-	if ftLen < 0 || idLen < 0 {
+	if idLen < 0 {
 		return 0
 	}
-	priorityLen := len(f.Priority)
-	payloadSize := idLen + priorityLen
-	if payloadSize < priorityLen || uint64(payloadSize) > MaxVarint {
+	payloadLen := encodedFrameSize(idLen, len(f.Priority))
+	size := H3FrameSize(ft, payloadLen)
+	if size < 0 || size > len(dst) {
 		return 0
 	}
-	payloadLen := VarintLen(uint64(payloadSize))
-	if payloadLen < 0 {
-		return 0
-	}
-	headerLen := ftLen + payloadLen
-	if payloadSize > len(dst) || headerLen > len(dst)-payloadSize {
-		return 0
-	}
-	buf := dst[:0:len(dst)]
-	buf = AppendVarint(buf, uint64(ft))
-	buf = AppendVarint(buf, uint64(payloadSize))
-	buf = AppendVarint(buf, f.ElementID)
-	buf = append(buf, f.Priority...)
-	return len(buf)
+	copy(dst[size-len(f.Priority):size], f.Priority)
+	off := appendVarintAt(dst, uint64(ft))
+	off += appendVarintAt(dst[off:], uint64(payloadLen))
+	appendVarintAt(dst[off:], f.ElementID)
+	return size
 }
