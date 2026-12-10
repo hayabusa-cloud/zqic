@@ -34,6 +34,12 @@ To measure connection admission, run the slot benchmarks at capacities 1, 64 and
 GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointAdmission$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
+The idle-turn benchmark calls `Endpoint.Service` and `Endpoint.Prepare` with established client flights and no queued output. It uses full endpoints of 1, 64 and 256 slots, then places one active connection at the first or last slot of a 65,536-slot endpoint. The last-slot case reserves all preceding slots before timing starts.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointIdleTurn$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 CI runs the normal and race suites on Linux amd64 and arm64 with Go 1.27.x and the current stable release. Each native job uploads its statement coverage profile as `zqic-coverage-<arch>-<go-version>`. The test binaries embed the RFC 9001 client and server Initial packet vectors. [CI matrix](../.github/workflows/ci.yml)
 
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)

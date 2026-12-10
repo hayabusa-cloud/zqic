@@ -403,7 +403,7 @@ func (s *Service) sendError(ref ConnRef, err error) {
 
 func (s *Service) send(now time.Time) {
 	if s.packet == (urex.Packet{}) {
-		if len(s.endpoint.active) == 0 && s.version.size == 0 {
+		if s.endpoint.activeEnd == 0 && s.version.size == 0 {
 			return
 		}
 		d, err := s.host.Borrow(MaxDatagramSize)

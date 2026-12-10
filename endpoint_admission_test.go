@@ -73,7 +73,7 @@ func TestEndpointSlotReuse(t *testing.T) {
 func TestEndpointVacanciesAcrossWords(t *testing.T) {
 	for _, capacity := range []int{1, 63, 64, 65, 4095, 4096, 4097, 64*64*64 + 1} {
 		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
-			v := newSlotVacancies(capacity)
+			v := newSlotSet(capacity, true)
 			take := func(want int) {
 				t.Helper()
 				if v.root == 0 {

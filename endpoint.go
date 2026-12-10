@@ -6,7 +6,6 @@ package zqic
 
 import (
 	"math"
-	"math/bits"
 	"net/netip"
 	"time"
 
@@ -43,8 +42,9 @@ type EndpointConfig struct {
 // Construct it with NewEndpoint and do not copy it.
 type Endpoint struct {
 	slots      []endpointSlot
-	vacancies  slotVacancies
-	active     []uint64 // slots to service, ending at the highest active word
+	vacancies  slotSet
+	active     slotSet // flights and openings that need service
+	activeEnd  int     // one past the last active slot
 	routes     map[ConnID]endpointRoute
 	resetPeers map[netip.AddrPort][]*resetPath
 	cidLength  int
@@ -96,8 +96,8 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	}
 	return &Endpoint{
 		slots:     make([]endpointSlot, cfg.Capacity),
-		vacancies: newSlotVacancies(cfg.Capacity),
-		active:    make([]uint64, 0, 1+(cfg.Capacity-1)/64),
+		vacancies: newSlotSet(cfg.Capacity, true),
+		active:    newSlotSet(cfg.Capacity, false),
 		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
 		cidLength: cfg.LocalCIDLength,
 	}, nil
@@ -164,11 +164,18 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 
 // A server accept needs service once an Initial binds it, or shutdown retires it.
 func (e *Endpoint) activate(i int) {
-	word := i / 64
-	if word >= len(e.active) {
-		e.active = e.active[:word+1]
+	e.active.put(i)
+	e.activeEnd = max(e.activeEnd, i+1)
+}
+
+func (e *Endpoint) deactivate(i int) bool {
+	if !e.active.remove(i) {
+		return false
 	}
-	e.active[word] |= uint64(1) << (i % 64)
+	if i+1 == e.activeEnd {
+		e.activeEnd = e.active.end()
+	}
+	return true
 }
 
 // Flight returns the original flight while the connection is registered.
@@ -263,33 +270,23 @@ func (e *Endpoint) remove(i int) {
 	if s.gen < math.MaxUint64 {
 		e.vacancies.put(i)
 	}
-	word, bit := i/64, uint64(1)<<(i%64)
-	if word >= len(e.active) || e.active[word]&bit == 0 {
-		return
+	if e.deactivate(i) {
+		ref.wake()
 	}
-	e.active[word] &^= bit
-	for n := len(e.active); n > 0 && e.active[n-1] == 0; n-- {
-		e.active = e.active[:n-1]
-	}
-	ref.wake()
 }
 
 // nextActive returns the first slot needing service in [start, end), or end.
-// A service callback can change any slot, so look again after each visit.
 func (e *Endpoint) nextActive(start, end int) int {
-	for start < end && start/64 < len(e.active) {
-		base := start - start%64
-		word := e.active[start/64] & (^uint64(0) << (start % 64))
-		if word != 0 {
-			return min(end, base+bits.TrailingZeros64(word))
-		}
-		start = base + 64
+	if start >= end || start >= e.activeEnd {
+		return end
 	}
-	return end
+	return min(end, e.active.firstFrom(start))
 }
 
+// A service callback can change any slot, so look again after each visit.
 func (e *Endpoint) activeSlots(yield func(int) bool) {
-	for i := e.nextActive(0, len(e.slots)); i < len(e.slots); i = e.nextActive(i+1, len(e.slots)) {
+	for i := 0; i < e.activeEnd; i++ {
+		i = e.active.firstFrom(i)
 		if !yield(i) {
 			return
 		}
