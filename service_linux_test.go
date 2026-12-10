@@ -119,6 +119,15 @@ func newServicePairWithLimits(t testing.TB, network string, client, server zqic.
 		}
 		ids := [2]string{"cl", "sv"}
 		local.InitialSourceCID, peer.InitialSourceCID = []byte(ids[i]), []byte(ids[1-i])
+		// Give each flight the parameters its peer put on the wire.
+		wire := make([]byte, zqic.MarshalTransportParamsSize(&peer))
+		if n := zqic.MarshalTransportParams(&peer, wire); n != len(wire) {
+			t.Fatalf("wrote %d of %d peer parameter bytes", n, len(wire))
+		}
+		peer, err = zqic.ParseTransportParams(wire)
+		if err != nil {
+			t.Fatal(err)
+		}
 		cfg := appConfig(t, role, local, peer, &p.events[i])
 		cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
 		cfg.StreamSendBufferSize = window

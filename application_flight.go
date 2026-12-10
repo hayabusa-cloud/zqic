@@ -136,13 +136,13 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	c.LocalCIDs.add(localID, cfg.Local.StatelessResetToken, cfg.Local.HasStatelessResetToken)
 	var sentCID uint64
 	if hasLocalPreferred {
-		sentCID, _ = c.LocalCIDs.add(localPreferred, cfg.Local.preferredResetToken, true)
+		sentCID, _ = c.LocalCIDs.add(localPreferred, cfg.Local.preferredAddress.resetToken(), true)
 	}
 	c.RemoteCIDs.add(cfg.PeerCID, cfg.Peer.StatelessResetToken, cfg.Peer.HasStatelessResetToken)
 	initial := c.RemoteCIDs.entry(0)
 	initial.path = 1
 	if hasPeerPreferred {
-		c.RemoteCIDs.add(peerPreferred, cfg.Peer.preferredResetToken, true)
+		c.RemoteCIDs.add(peerPreferred, cfg.Peer.preferredAddress.resetToken(), true)
 	}
 	c.CIDRot = NewCIDRotator(&c.LocalCIDs, &c.RemoteCIDs)
 	c.confirmed = cfg.Role == ServerRole

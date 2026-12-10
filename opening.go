@@ -123,7 +123,7 @@ func PrepareOpening(cfg OpeningConfig) (*PreparedOpening, error) {
 	if cfg.Params != nil {
 		p = *cfg.Params
 	}
-	if p.InitialSourceCID != nil || p.OrigDestCID != nil || p.RetrySourceCID != nil || p.preferredCID.Len() != 0 ||
+	if p.InitialSourceCID != nil || p.OrigDestCID != nil || p.RetrySourceCID != nil || p.preferredAddress.bytes() != nil ||
 		p.ActiveCIDLimit < 2 || p.ActiveCIDLimit > 8 || p.MaxUDPPayloadSize < MaxDatagramSize || p.MaxUDPPayloadSize > 65527 ||
 		max(p.InitialMaxStreamDataBL, p.InitialMaxStreamDataBR, p.InitialMaxStreamDataUni) > win ||
 		p.hasPathLimit() || cfg.Role == ClientRole && p.HasStatelessResetToken {

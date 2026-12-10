@@ -56,12 +56,35 @@ const (
 	ParamReliableResetEnabled TransportParamID = 0x1d
 )
 
+// RFC 9000 §18.2 places both address/port pairs before the length-prefixed
+// connection ID and the 16-byte reset token.
+const preferredAddressCIDLenOffset = 4 + 2 + 16 + 2
+const preferredAddressFixedLen = preferredAddressCIDLenOffset + 1 + 16
+
+type preferredAddress [preferredAddressFixedLen + 20]byte
+
+func (a *preferredAddress) cid() []byte {
+	const start = preferredAddressCIDLenOffset + 1
+	return a[start : start+int(a[preferredAddressCIDLenOffset])]
+}
+
+func (a *preferredAddress) resetToken() [16]byte {
+	return [16]byte(a[preferredAddressCIDLenOffset+1+len(a.cid()):])
+}
+
+func (a *preferredAddress) bytes() []byte {
+	n := len(a.cid())
+	if n == 0 {
+		return nil
+	}
+	return a[:preferredAddressFixedLen+n]
+}
+
 // TransportParams holds the QUIC transport parameters exchanged during handshake.
 // Nil CIDs are absent; a non-nil empty CID encodes a present zero-length ID.
 type TransportParams struct {
 	present                 uint64
-	preferredCID            ConnID
-	preferredResetToken     [16]byte
+	preferredAddress        preferredAddress
 	OrigDestCID             []byte
 	MaxIdleTimeout          uint64
 	StatelessResetToken     [16]byte
@@ -103,13 +126,14 @@ type TransportParams struct {
 // parameter, if present. After ValidatePeer succeeds, a client can select
 // this ID on its current path with ApplicationFlight.SetPeerCID.
 func (tp *TransportParams) PreferredAddressCID() (ConnID, bool) {
-	return tp.preferredCID, tp.preferredCID.Len() != 0
+	id, _ := NewConnID(tp.preferredAddress.cid())
+	return id, id.Len() != 0
 }
 
 // An advertised second ID and its token must be distinct from sequence 0.
 func (tp *TransportParams) validPreferredCID(initial []byte) bool {
-	return len(initial) != 0 && !bytes.Equal(initial, tp.preferredCID.Bytes()) &&
-		(!tp.HasStatelessResetToken || tp.StatelessResetToken != tp.preferredResetToken)
+	return len(initial) != 0 && !bytes.Equal(initial, tp.preferredAddress.cid()) &&
+		(!tp.HasStatelessResetToken || tp.StatelessResetToken != tp.preferredAddress.resetToken())
 }
 
 func (tp *TransportParams) hasPathLimit() bool {
@@ -161,6 +185,9 @@ func MarshalTransportParamsSize(tp *TransportParams) int {
 	}
 	if tp.HasStatelessResetToken {
 		n = addTransportParamSize(n, marshalParamBytesSize(ParamStatelessResetToken, tp.StatelessResetToken[:]))
+	}
+	if addr := tp.preferredAddress.bytes(); addr != nil {
+		n = addTransportParamSize(n, marshalParamBytesSize(ParamPreferredAddress, addr))
 	}
 	if tp.MinAckDelay > 0 || tp.present&transportParamBit(ParamMinAckDelay) != 0 {
 		n = addTransportParamSize(n, marshalParamUintSize(ParamMinAckDelay, tp.MinAckDelay))
@@ -217,6 +244,9 @@ func MarshalTransportParams(tp *TransportParams, dst []byte) int {
 	if tp.HasStatelessResetToken {
 		off += marshalParamBytes(dst[off:], ParamStatelessResetToken, tp.StatelessResetToken[:])
 	}
+	if addr := tp.preferredAddress.bytes(); addr != nil {
+		off += marshalParamBytes(dst[off:], ParamPreferredAddress, addr)
+	}
 	if tp.MinAckDelay > 0 || tp.present&transportParamBit(ParamMinAckDelay) != 0 {
 		off += marshalParamUint(dst[off:], ParamMinAckDelay, tp.MinAckDelay)
 	}
@@ -235,7 +265,8 @@ func MarshalTransportParams(tp *TransportParams, dst []byte) int {
 }
 
 // ParseTransportParams decodes transport params from the wire format. Returned
-// CIDs and compatible versions are owned copies; a present empty CID is non-nil.
+// CIDs, preferred address and compatible versions are owned copies. A present
+// empty CID is non-nil. Re-encoding preserves the entire preferred address.
 // Recognized scalar values must consume their entire field. Duplicate IDs in
 // the base parameter range and duplicate recognized extensions are rejected.
 // Parsing does not authenticate the peer; use ValidatePeer with TLS-authenticated
@@ -298,11 +329,7 @@ func ParseTransportParams(data []byte) (TransportParams, error) {
 		case ParamDisableActiveMigration:
 			tp.DisableActiveMigration = true
 		case ParamPreferredAddress:
-			// The first 24 bytes carry the addresses and ports. The validated
-			// length byte precedes the CID, followed by the 16-byte token.
-			end := len(val) - len(tp.preferredResetToken)
-			tp.preferredCID, _ = NewConnID(val[25:end])
-			copy(tp.preferredResetToken[:], val[end:])
+			copy(tp.preferredAddress[:], val)
 		case ParamActiveCIDLimit:
 			tp.ActiveCIDLimit = value
 		case ParamInitialSourceCID:
@@ -381,7 +408,11 @@ func transportParamValue(id TransportParamID, val []byte) (uint64, bool) {
 	case ParamDisableActiveMigration, ParamReliableResetEnabled:
 		return 0, len(val) == 0
 	case ParamPreferredAddress:
-		return 0, len(val) >= 41 && val[24] != 0 && val[24] <= 20 && len(val) == 41+int(val[24])
+		if len(val) < preferredAddressFixedLen {
+			return 0, false
+		}
+		cidLen := int(val[preferredAddressCIDLenOffset])
+		return 0, cidLen >= 1 && cidLen <= 20 && len(val) == preferredAddressFixedLen+cidLen
 	case ParamVersionInformation:
 		if len(val) < 4 || len(val)%4 != 0 {
 			return 0, false
@@ -418,7 +449,7 @@ func (tp *TransportParams) ValidatePeer(peer Role, initialSourceCID, originalDes
 		}
 		return nil
 	}
-	if tp.preferredCID.Len() != 0 && !tp.validPreferredCID(initialSourceCID) ||
+	if tp.preferredAddress.bytes() != nil && !tp.validPreferredCID(initialSourceCID) ||
 		tp.OrigDestCID == nil || !bytes.Equal(tp.OrigDestCID, originalDestCID) ||
 		(tp.RetrySourceCID == nil) != (retrySourceCID == nil) || !bytes.Equal(tp.RetrySourceCID, retrySourceCID) {
 		return ErrTransportParam

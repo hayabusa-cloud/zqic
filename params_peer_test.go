@@ -5,6 +5,8 @@
 package zqic_test
 
 import (
+	"bytes"
+	"encoding/hex"
 	"testing"
 
 	"code.hybscloud.com/zqic"
@@ -51,6 +53,69 @@ func TestTransportParametersPreferredAddressSource(t *testing.T) {
 	p := zqic.DefaultTransportParams()
 	if cid, ok := p.PreferredAddressCID(); ok || cid.Len() != 0 {
 		t.Fatalf("absent preferred address returned %v, %t", cid, ok)
+	}
+}
+
+func TestTransportParametersPreferredAddressRoundTrip(t *testing.T) {
+	const v4 = "c000020701bb"
+	const v6 = "20010db8000000000000000000000011ce11"
+	const noV4 = "000000000000"
+	const noV6 = "000000000000000000000000000000000000"
+	const token = "000102030405060708090a0b0c0d0e0f"
+	for _, tc := range []struct{ name, value string }{
+		{"absent", ""},
+		{"IPv4", v4 + noV6 + "01ad" + token},
+		{"IPv6", noV4 + v6 + "080102030405060708" + token},
+		{"both", v4 + v6 + "080102030405060708" + token},
+		{"longest CID", v4 + v6 + "14000102030405060708090a0b0c0d0e0f10111213" + token},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			want, err := hex.DecodeString(tc.value)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var wire []byte
+			if len(want) != 0 {
+				wire = transportField(zqic.ParamPreferredAddress, want)
+			}
+			params, err := zqic.ParseTransportParams(wire)
+			if err != nil {
+				t.Fatal(err)
+			}
+			clear(wire)
+			params.MaxIdleTimeout = 123
+			base := zqic.DefaultTransportParams()
+			base.MaxIdleTimeout = params.MaxIdleTimeout
+			size := zqic.MarshalTransportParamsSize(&base) + len(wire)
+			if got := zqic.MarshalTransportParamsSize(&params); got != size {
+				t.Fatalf("encoded size = %d, want %d", got, size)
+			}
+			fill := bytes.Repeat([]byte{0x5a}, size)
+			dst := bytes.Clone(fill)
+			if n := zqic.MarshalTransportParams(&params, dst[:size-1]); n != 0 || !bytes.Equal(dst, fill) {
+				t.Fatal("short destination was modified")
+			}
+			if n := zqic.MarshalTransportParams(&params, dst); n != size {
+				t.Fatalf("wrote %d bytes, want %d", n, size)
+			}
+			got, err := zqic.ParseTransportParams(dst)
+			if err != nil || got.MaxIdleTimeout != params.MaxIdleTimeout {
+				t.Fatal("reparsing encoded parameters", got.MaxIdleTimeout, err)
+			}
+			var preferred []byte
+			for len(dst) != 0 {
+				id, i := zqic.ConsumeVarint(dst)
+				length, j := zqic.ConsumeVarint(dst[i:])
+				dst = dst[i+j:]
+				if id == uint64(zqic.ParamPreferredAddress) {
+					preferred = dst[:length]
+				}
+				dst = dst[length:]
+			}
+			if !bytes.Equal(preferred, want) {
+				t.Fatalf("preferred_address = %x, want %x", preferred, want)
+			}
+		})
 	}
 }
 
