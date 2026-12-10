@@ -186,6 +186,7 @@ func (b *BBR) ack(size int, sent time.Duration, now time.Time, sample *bbrDelive
 		b.nextRoundDel = b.delivered
 		b.btlBwFilterAt = (b.btlBwFilterAt + 1) % len(b.btlBwFilter)
 		b.btlBwFilter[b.btlBwFilterAt] = 0
+		b.btlBw = slices.Max(b.btlBwFilter[:])
 	}
 	measured := b.updateBtlBw(sent, sample)
 	switch b.mode {
@@ -240,7 +241,8 @@ func (b *BBR) Mode() bbrMode {
 	return b.mode
 }
 
-// BtlBw returns the estimated bottleneck bandwidth in bytes/sec.
+// BtlBw returns the highest delivery rate measured in the last ten packet-timed
+// rounds, in bytes per second. It returns zero if those rounds have no samples.
 func (b *BBR) BtlBw() uint64 {
 	return b.btlBw
 }
@@ -260,7 +262,7 @@ func (b *BBR) updateBtlBw(sent time.Duration, sample *bbrDelivery) bool {
 	}
 	bw := bbrMulDiv(b.delivered-sample.delivered, uint64(time.Second), uint64(interval))
 	b.btlBwFilter[b.btlBwFilterAt] = max(b.btlBwFilter[b.btlBwFilterAt], bw)
-	b.btlBw = slices.Max(b.btlBwFilter[:])
+	b.btlBw = max(b.btlBw, bw)
 	return true
 }
 

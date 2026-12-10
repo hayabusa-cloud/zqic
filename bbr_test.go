@@ -53,6 +53,35 @@ func TestBBRBandwidthEstimation(t *testing.T) {
 	}
 }
 
+func TestBBRBandwidthWindow(t *testing.T) {
+	b := zqic.NewBBR()
+	p := zqic.NewPath(0, b)
+	now := time.Unix(1, 0)
+	round := func(rtt time.Duration, want uint64) {
+		t.Helper()
+		pn, ok := p.RecordSent(1200, true, now)
+		if !ok {
+			t.Fatal("path refused packet")
+		}
+		now = now.Add(rtt)
+		p.OnACK(&zqic.AckFrame{LargestAcked: pn, Ranges: []zqic.ResolvedRange{{Smallest: pn, Largest: pn}}}, now)
+		if got := b.BtlBw(); got != want {
+			t.Errorf("packet %d: bandwidth %d, want %d bytes/s", pn, got, want)
+		}
+	}
+
+	round(time.Millisecond, 1_200_000)
+	round(2*time.Millisecond, 1_200_000)
+	// Each packet sent on the idle path starts another round when ACKed,
+	// even if both events share a clock reading.
+	for range 8 {
+		round(0, 1_200_000)
+	}
+	round(0, 600_000)
+	round(0, 0)
+	round(4*time.Millisecond, 300_000)
+}
+
 func TestBBRRTpropEstimation(t *testing.T) {
 	b := zqic.NewBBR()
 	now := time.Now()
@@ -214,15 +243,18 @@ func TestBBRSharedSendTimeNeedsRateForStartupPlateau(t *testing.T) {
 	b.OnPacketAcked(1200, start, start.Add(time.Millisecond))
 	rate := b.BtlBw()
 	previous := start
-	for i := 1; i <= 6; i++ {
+	for i := 1; i <= 10; i++ {
 		at := start.Add(time.Duration(i) * 10 * time.Millisecond)
 		b.OnPacketSent(1200, at)
 		b.OnPacketAcked(1200, previous, at)
 		b.OnPacketSent(1200, at)
 		b.OnPacketAcked(1200, at, at.Add(time.Millisecond))
 		previous = at
+		if i < 10 && b.BtlBw() != rate {
+			t.Fatalf("after %d rounds with ambiguous rates: bandwidth %d, want %d", i, b.BtlBw(), rate)
+		}
 	}
-	if !b.InSlowStart() || b.BtlBw() != rate || b.BytesInFlight() != 1200 {
+	if !b.InSlowStart() || b.BtlBw() != 0 || b.BytesInFlight() != 1200 {
 		t.Fatalf("rounds with ambiguous rates: mode %d, rate %d, flight %d", b.Mode(), b.BtlBw(), b.BytesInFlight())
 	}
 }
