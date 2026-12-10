@@ -214,6 +214,42 @@ func TestACKDeadlineSkipsFrameThatCannotFit(t *testing.T) {
 	}
 }
 
+func TestQueuedACKAtShortBudget(t *testing.T) {
+	c := ownerConn(t, zqic.DefaultTransportParams())
+	now := time.Unix(40, 0)
+	ping := []zqic.ParsedFrame{{Type: zqic.FramePing}}
+	c.OnPacketReceived(0, ping, now)
+	c.ScheduleACK(0, 0)
+	c.OnPacketReceived(2, ping, now)
+
+	// The queued ACK needs five bytes. Reporting both ranges needs seven.
+	if out, pn := c.TickPathWithLimit(0, now, 4); out != nil || pn != -1 {
+		t.Fatalf("four-byte budget returned %x, packet %d", out, pn)
+	}
+	out, pn := c.TickPathWithLimit(0, now, 5)
+	f, n, err := zqic.ParseFrame(out)
+	if err != nil || n != len(out) || pn != 0 || f.Type != zqic.FrameACK || f.LargestAcked != 0 {
+		t.Fatalf("queued ACK: packet %d, wire %x, error %v", pn, out, err)
+	}
+	wantDeadline(t, c, now, now)
+
+	// Filling the gap lets the current ACK cover all three packets in one range.
+	c.ScheduleACK(2, 0)
+	c.OnPacketReceived(1, ping, now)
+	out, pn = c.Tick(now)
+	f, n, err = zqic.ParseFrame(out)
+	if err != nil || n != len(out) || pn != 1 || f.Type != zqic.FrameACK ||
+		f.LargestAcked != 2 || f.NumAckRanges() != 1 || f.AckRange(0).Range != 2 {
+		t.Fatalf("current ACK: packet %d, wire %x, error %v", pn, out, err)
+	}
+	if _, armed := c.NextDeadline(now); armed {
+		t.Fatal("current ACK left the epoch due")
+	}
+	if out, pn := c.Tick(now); out != nil || pn != -1 {
+		t.Fatalf("superseded ACK returned %x, packet %d", out, pn)
+	}
+}
+
 func TestNextDeadlineLossAndRetirement(t *testing.T) {
 	start := time.Unix(50, 0)
 	c, p := contractPaths(t, start)

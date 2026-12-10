@@ -299,6 +299,8 @@ For example, with a local `max_ack_delay` of 7 ms, one incoming DATAGRAM can lea
 
 Use a validated sending path and enough plaintext capacity for the ACK. If the host is blocked, wait for writable capacity and use `c.LossDeadline()` to arm any independent loss or retirement. `c.TickPathWithLimit(pathID, now, 0)` services those timers while retaining pending ACKs in surviving spaces. On retry the helper uses the current ACK policy, ranges and measured delay. When multiple ACKs are eligible, it writes those that fit in order of their maximum-delay expiries and rotates among paths with equal expiries. On the protected path, `ApplicationFlight` services PTO, idle expiry and closing.
 
+A due ordinary ACK supersedes a report queued by `c.ScheduleACK` when `Conn` writes the current ACK. If only the queued report fits, `TickPathWithLimit` can return it and the current ACK stays due.
+
 ## Unreliable DATAGRAMs
 
 Pass `MaxDatagramFrameSize` in each endpoint's parameters to `NewConnWithParams`. The peer's value permits sends. The local value permits receives. Each limit includes the frame type, optional Length field and payload. A zero or omitted value disables that direction. `NewConn` leaves both directions disabled. Reliable streams can operate independently. [RFC 9221 §3](https://www.rfc-editor.org/rfc/rfc9221.html#section-3)
