@@ -68,6 +68,10 @@ type connIDEntry struct {
 // Add inserts a new connection ID with the next sequence number.
 // Returns the assigned sequence number or ErrCIDSetFull on overflow.
 func (s *ConnIDSet) Add(cid ConnID) (uint64, error) {
+	return s.add(cid, [16]byte{}, false)
+}
+
+func (s *ConnIDSet) add(cid ConnID, token [16]byte, hasToken bool) (uint64, error) {
 	if s.count == len(s.ids) {
 		s.Compact()
 	}
@@ -78,7 +82,7 @@ func (s *ConnIDSet) Add(cid ConnID) (uint64, error) {
 		s.nextSeqNum = s.retirePriorTo
 	}
 	seq := s.nextSeqNum
-	s.ids[s.count] = connIDEntry{cid: cid, seqNum: seq, active: true}
+	s.ids[s.count] = connIDEntry{cid: cid, seqNum: seq, active: true, resetToken: token, resetTokenActive: hasToken}
 	s.count++
 	s.nextSeqNum++
 	return seq, nil
@@ -158,6 +162,15 @@ func (s *ConnIDSet) entry(seqNum uint64) *connIDEntry {
 	for i := 0; i < s.count; i++ {
 		if s.ids[i].seqNum == seqNum && s.ids[i].active {
 			return &s.ids[i]
+		}
+	}
+	return nil
+}
+
+func (s *ConnIDSet) byCID(cid ConnID) *connIDEntry {
+	for i := range s.count {
+		if e := &s.ids[i]; e.active && e.cid == cid {
+			return e
 		}
 	}
 	return nil

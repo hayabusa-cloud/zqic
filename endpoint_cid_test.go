@@ -191,6 +191,139 @@ func TestEndpointRetiresUnusedPreferredAddressCID(t *testing.T) {
 	appSent(t, appPublish(t, out.PreparedDatagram, x.now), out.Size)
 }
 
+func TestServerPreferredCIDHandoff(t *testing.T) {
+	token := [16]byte{1}
+	newServer := func(t *testing.T, source string) *zqic.ApplicationFlight {
+		t.Helper()
+		local := peerPreferredParams(t, source, token)
+		client := appParams()
+		client.InitialSourceCID = []byte("cl")
+		cfg := appConfig(t, zqic.ServerRole, local, client, nil)
+		cfg.PeerCID, _ = zqic.NewConnID(client.InitialSourceCID)
+		f, err := zqic.NewApplicationFlight(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		return f
+	}
+	now := time.Unix(100, 0)
+	for _, tc := range []struct {
+		carrier, retired string
+		sequence         byte
+	}{
+		{"sv", "pa", 1},
+		{"pa", "sv", 0},
+	} {
+		for _, when := range []string{"before handoff", "after handoff"} {
+			t.Run(tc.retired+"/"+when, func(t *testing.T) {
+				f := newServer(t, "sv")
+				ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+				if err != nil {
+					t.Fatal(err)
+				}
+				x := &routedCIDTest{t: t, ep: ep, now: now, peer: appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys}
+				retire := []byte{byte(zqic.FrameRetireConnectionID), tc.sequence}
+				if when == "before handoff" {
+					var scratch [1200]byte
+					if err := f.OpenPacket(scratch[:], x.packet(tc.carrier, retire...), 3, now); err != nil {
+						t.Fatal("retire before adoption", err)
+					}
+				}
+				x.ref, err = ep.Adopt(endpointPath(), f)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if when == "after handoff" {
+					x.issue("bb", 3, 0, iox.ErrWouldBlock)
+					x.open(tc.carrier, x.ref, nil, retire...)
+				}
+				x.open(tc.retired, zqic.ConnRef{}, nil, byte(zqic.FramePing))
+				x.open(tc.carrier, x.ref, nil, byte(zqic.FramePing))
+				if tc.sequence == 0 {
+					x.issue("bb", token[0], 0, zqic.ErrInvalidTransition)
+				}
+				x.issue("bb", 3, 2, nil)
+			})
+		}
+	}
+
+	t.Run("retirement on its own preferred ID", func(t *testing.T) {
+		f := newServer(t, "sv")
+		peer := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+		packet := sealApplicationPacket(t, peer, "pa", 0, []byte{byte(zqic.FrameRetireConnectionID), 1})
+		var scratch [1200]byte
+		if err := f.OpenPacket(scratch[:], packet, 3, now); err != (zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+			t.Fatal("retiring the packet's destination", err)
+		}
+	})
+
+	t.Run("conflict and retry", func(t *testing.T) {
+		x := newRoutedCIDTest(t, 2)
+		x.issue("pa", 8, 1, nil)
+		f := newServer(t, "sv")
+		if ref, err := x.ep.Adopt(endpointPath(), f); err != zqic.ErrInvalidTransition || ref != (zqic.ConnRef{}) {
+			t.Fatalf("conflicting preferred ID returned %v, %v", ref, err)
+		}
+		x.open("pa", x.ref, nil, byte(zqic.FramePing))
+		x.open("sv", zqic.ConnRef{}, nil, byte(zqic.FramePing))
+		if err := x.ref.Abort(errors.New("retired")); err != nil {
+			t.Fatal(err)
+		}
+		ref, err := x.ep.Adopt(endpointPath(), f)
+		if err != nil {
+			t.Fatal("retry after conflict", err)
+		}
+		if err := ref.Abort(errors.New("done")); err != nil {
+			t.Fatal(err)
+		}
+		if _, err := x.ep.Adopt(endpointPath(), newServer(t, "sv")); err != nil {
+			t.Fatal("both routes should be free", err)
+		}
+	})
+	t.Run("preferred ID length", func(t *testing.T) {
+		ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 3})
+		if err != nil {
+			t.Fatal(err)
+		}
+		if ref, err := ep.Adopt(endpointPath(), newServer(t, "srv")); err != zqic.ErrTransportParam || ref != (zqic.ConnRef{}) {
+			t.Fatalf("two-byte preferred ID on three-byte endpoint returned %v, %v", ref, err)
+		}
+		if _, err := ep.Adopt(endpointPath(), routedFlight(t, zqic.ServerRole, "srv", "cl", 0, nil)); err != nil {
+			t.Fatal("refusal consumed the reservation", err)
+		}
+	})
+}
+
+func TestApplicationLocalPreferredCID(t *testing.T) {
+	for _, tc := range []struct {
+		name   string
+		role   zqic.Role
+		source string
+		token  byte
+		limit  uint64
+	}{
+		{"client parameter", zqic.ClientRole, "sv", 1, 2},
+		{"empty source ID", zqic.ServerRole, "", 1, 2},
+		{"duplicate ID", zqic.ServerRole, "pa", 1, 2},
+		{"duplicate token", zqic.ServerRole, "sv", 0xab, 2},
+		{"insufficient peer limit", zqic.ServerRole, "sv", 1, 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := peerPreferredParams(t, tc.source, [16]byte{tc.token})
+			peer := appParams()
+			peer.ActiveCIDLimit = tc.limit
+			cfg := appConfig(t, tc.role, local, peer, nil)
+			if f, err := zqic.NewApplicationFlight(cfg); err != zqic.ErrTransportParam || f != nil {
+				t.Fatal("invalid handoff", f, err)
+			}
+			*cfg.Local, *cfg.Peer = appParams(), appParams()
+			if _, err := zqic.NewApplicationFlight(cfg); err != nil {
+				t.Fatal("failed handoff consumed the keys", err)
+			}
+		})
+	}
+}
+
 func TestEndpointCIDLifecycle(t *testing.T) {
 	x := newRoutedCIDTest(t, 2)
 	sibling, err := x.ep.Adopt(endpointPath(), routedFlight(t, zqic.ServerRole, "zz", "qq", 0, nil))

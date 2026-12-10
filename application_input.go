@@ -42,21 +42,29 @@ func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.
 		return err
 	}
 	origin := packetOrigin{credit: receivedAllowance(uint64(len(wire)))}
-	if ref := f.conn.route; ref.ep != nil {
-		ep := ref.ep
+	ref := f.conn.route
+	if ep := ref.ep; ep != nil {
 		origin.addr = ep.slots[ref.slot].path
-		if pnOffset != 1+ep.cidLength || len(wire) < pnOffset {
+		if pnOffset != 1+ep.cidLength {
 			return ErrPacketHeader
 		}
-		cid, _ := NewConnID(wire[1:pnOffset])
-		route, ok := ep.routes[cid]
-		if !ok || route.slot != ref.slot {
+	}
+	if ids := &f.conn.LocalCIDs; ref.ep != nil || ids.nextSeqNum > 1 {
+		if pnOffset < 1 || pnOffset > len(wire) {
+			return ErrPacketHeader
+		}
+		cid, err := NewConnID(wire[1:pnOffset])
+		if err != nil {
+			return ErrPacketHeader
+		}
+		entry := ids.byCID(cid)
+		if entry == nil {
 			if f.matchReset(wire, origin.addr.Peer, now) {
 				return ErrStatelessReset
 			}
 			return ErrPacketHeader
 		}
-		origin.localSeq = route.sequence
+		origin.localSeq = entry.seqNum
 	}
 	if !f.canOpenPacket(now) {
 		return f.err

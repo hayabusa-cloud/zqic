@@ -1437,9 +1437,6 @@ func TestServiceHandoffPreferredAddressCID(t *testing.T) {
 	if err := p.flights[0].SetPeerCID(cid); err != nil {
 		t.Fatal("select CID from the authenticated parameters before any NEW_CONNECTION_ID", err)
 	}
-	if seq, err := p.refs[1].IssueCID(cid, token); err != nil || seq != 1 {
-		t.Fatal("server route for sequence 1", seq, err)
-	}
 	if err := p.flights[0].QueueDatagram([]byte("same path")); err != nil {
 		t.Fatal(err)
 	}

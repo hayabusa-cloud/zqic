@@ -55,12 +55,10 @@ func (c *Conn) advertiseCID(cid ConnID, token [16]byte) (uint64, error) {
 	if s.nNewCID == len(s.newCID) || c.LocalCIDs.nextSeqNum > MaxVarint {
 		return 0, ErrCIDSetFull
 	}
-	seq, err := c.LocalCIDs.Add(cid)
+	seq, err := c.LocalCIDs.add(cid, token, true)
 	if err != nil {
 		return 0, err
 	}
-	entry := c.LocalCIDs.entry(seq)
-	entry.resetToken, entry.resetTokenActive = token, true
 	s.newCID[s.nNewCID] = seq
 	s.nNewCID++
 	return seq, nil

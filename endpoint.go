@@ -104,8 +104,9 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 }
 
 // Adopt registers a TLS-authenticated flight and its validated path. Supply
-// fresh keys and a fresh local CID for each incarnation. An error leaves the
-// flight with the caller. Capacity pressure returns iox.ErrWouldBlock.
+// fresh keys and fresh local CIDs of the endpoint's length for each incarnation.
+// An error leaves the flight with the caller. Capacity pressure returns
+// iox.ErrWouldBlock.
 func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef, error) {
 	path, ok := path.canonical()
 	if !ok {
@@ -114,13 +115,32 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 	if flight == nil || flight.conn == nil || flight.conn.route.ep != nil || flight.State() != ConnEstablished {
 		return ConnRef{}, ErrInvalidTransition
 	}
-	cid, ok := flight.conn.LocalCIDs.Find(0)
-	if !ok || cid.Len() != e.cidLength {
+	ids := &flight.conn.LocalCIDs
+	entries := ids.ids[:ids.count]
+	hasRoute := false
+	for _, entry := range entries {
+		if !entry.active {
+			continue
+		}
+		if entry.cid.Len() != e.cidLength {
+			return ConnRef{}, ErrTransportParam
+		}
+		if _, exists := e.routes[entry.cid]; exists {
+			return ConnRef{}, ErrInvalidTransition
+		}
+		hasRoute = true
+	}
+	if !hasRoute {
 		return ConnRef{}, ErrTransportParam
 	}
-	ref, err := e.reserve(path, cid)
+	ref, err := e.reserveSlot(path)
 	if err != nil {
 		return ConnRef{}, err
+	}
+	for _, entry := range entries {
+		if entry.active {
+			e.routes[entry.cid] = endpointRoute{slot: ref.slot, sequence: entry.seqNum}
+		}
 	}
 	e.attach(ref, flight)
 	ref.wake()
@@ -148,6 +168,14 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 	if _, exists := e.routes[cid]; exists {
 		return ConnRef{}, ErrInvalidTransition
 	}
+	ref, err := e.reserveSlot(path)
+	if err == nil {
+		e.routes[cid] = endpointRoute{slot: ref.slot}
+	}
+	return ref, err
+}
+
+func (e *Endpoint) reserveSlot(path DatagramPath) (ConnRef, error) {
 	if e.vacancies.root == 0 {
 		return ConnRef{}, iox.ErrWouldBlock
 	}
@@ -157,9 +185,7 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 	if path.Local.IsValid() {
 		e.activate(i)
 	}
-	ref := ConnRef{e, i, s.gen}
-	e.routes[cid] = endpointRoute{slot: i}
-	return ref, nil
+	return ConnRef{e, i, s.gen}, nil
 }
 
 // A server accept needs service once an Initial binds it, or shutdown retires it.

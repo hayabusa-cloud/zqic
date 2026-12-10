@@ -70,7 +70,7 @@ type ApplicationFlight struct {
 	resets         *resetHistory
 	nonProbingPN   int64
 	peerCIDLimit   uint64
-	sentCID        uint64 // greatest local sequence in a completed send, including the handshake CID
+	sentCID        uint64 // greatest local sequence issued by the handshake or a completed send
 	writeSize      int
 	onWritable     func(StreamWriter)
 }
@@ -120,8 +120,12 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 			return nil, ErrTransportParam
 		}
 	}
-	preferred, hasPreferred := cfg.Peer.PreferredAddressCID()
-	if hasPreferred && (cfg.Role != ClientRole || !cfg.Peer.validPreferredCID(cfg.PeerCID.Bytes())) {
+	localPreferred, hasLocalPreferred := cfg.Local.PreferredAddressCID()
+	if hasLocalPreferred && (cfg.Role != ServerRole || !cfg.Local.validPreferredCID(localID.Bytes()) || cfg.Peer.ActiveCIDLimit < 2) {
+		return nil, ErrTransportParam
+	}
+	peerPreferred, hasPeerPreferred := cfg.Peer.PreferredAddressCID()
+	if hasPeerPreferred && (cfg.Role != ClientRole || !cfg.Peer.validPreferredCID(cfg.PeerCID.Bytes())) {
 		return nil, ErrTransportParam
 	}
 	c, err := NewConnWithParams(cfg.Handler, cfg.Local, cfg.Peer, cfg.StreamBufferSize)
@@ -129,17 +133,16 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 		return nil, err
 	}
 	c.State = ConnEstablished
-	c.LocalCIDs.Add(localID)
-	localEntry := c.LocalCIDs.entry(0)
-	localEntry.resetToken, localEntry.resetTokenActive = cfg.Local.StatelessResetToken, cfg.Local.HasStatelessResetToken
-	c.RemoteCIDs.Add(cfg.PeerCID)
+	c.LocalCIDs.add(localID, cfg.Local.StatelessResetToken, cfg.Local.HasStatelessResetToken)
+	var sentCID uint64
+	if hasLocalPreferred {
+		sentCID, _ = c.LocalCIDs.add(localPreferred, cfg.Local.preferredResetToken, true)
+	}
+	c.RemoteCIDs.add(cfg.PeerCID, cfg.Peer.StatelessResetToken, cfg.Peer.HasStatelessResetToken)
 	initial := c.RemoteCIDs.entry(0)
 	initial.path = 1
-	initial.resetToken, initial.resetTokenActive = cfg.Peer.StatelessResetToken, cfg.Peer.HasStatelessResetToken
-	if hasPreferred {
-		// The handshake issued sequence 1. Every valid local limit admits
-		// these first two IDs, and sequence 0 remains selected.
-		c.RemoteCIDs.receive(1, 0, preferred, cfg.Peer.preferredResetToken, c.localActiveCIDLimit, nil)
+	if hasPeerPreferred {
+		c.RemoteCIDs.add(peerPreferred, cfg.Peer.preferredResetToken, true)
 	}
 	c.CIDRot = NewCIDRotator(&c.LocalCIDs, &c.RemoteCIDs)
 	c.confirmed = cfg.Role == ServerRole
@@ -150,7 +153,7 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	}
 	maxInput := int(min(cfg.Local.MaxUDPPayloadSize, 65527))
 	f := &ApplicationFlight{conn: c, keys: cfg.Keys, peer: cfg.PeerCID, handshake: h, receiveResetAt: cfg.Local.ReliableResetEnabled,
-		writeSize: writeSize, onWritable: cfg.OnWritable, peerCIDLimit: cfg.Peer.ActiveCIDLimit, nonProbingPN: -1}
+		writeSize: writeSize, onWritable: cfg.OnWritable, peerCIDLimit: cfg.Peer.ActiveCIDLimit, sentCID: sentCID, nonProbingPN: -1}
 	f.tx.owner = f
 	if h != nil {
 		f.tx.idle = h.tx.idle
@@ -218,26 +221,25 @@ func (f *ApplicationFlight) BytesInFlight() int { return f.conn.Congestion.Bytes
 // the current reservation settles.
 func (f *ApplicationFlight) SetPeerCID(peer ConnID) error {
 	c := f.conn
-	if !c.applicationClosed() {
-		for i := range c.RemoteCIDs.count {
-			e := &c.RemoteCIDs.ids[i]
-			if e.active && e.cid == peer {
-				if r := f.paths; r != nil {
-					p := r.active
-					if e.path != 0 && e.path != p.id && !(p.hasPeer && p.peerSeq == e.seqNum) {
-						return ErrDatagramPath
-					}
-					p.useCID(e)
-				} else {
-					e.path = 1
-				}
-				c.CIDRot.SetActiveSeq(e.seqNum)
-				f.setPeerCID(peer)
-				return nil
-			}
-		}
+	if c.applicationClosed() {
+		return ErrInvalidTransition
 	}
-	return ErrInvalidTransition
+	e := c.RemoteCIDs.byCID(peer)
+	if e == nil {
+		return ErrInvalidTransition
+	}
+	if r := f.paths; r != nil {
+		p := r.active
+		if e.path != 0 && e.path != p.id && !(p.hasPeer && p.peerSeq == e.seqNum) {
+			return ErrDatagramPath
+		}
+		p.useCID(e)
+	} else {
+		e.path = 1
+	}
+	c.CIDRot.SetActiveSeq(e.seqNum)
+	f.setPeerCID(peer)
+	return nil
 }
 
 func (f *ApplicationFlight) setPeerCID(peer ConnID) {
