@@ -34,6 +34,7 @@ type portPacket struct {
 	challenge  []byte
 	response   []byte
 	largestACK int64
+	ackDelay   uint64
 	ordinary   bool
 }
 
@@ -74,6 +75,7 @@ func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now
 			p.ordinary = true
 			if f.Type == zqic.FrameACK {
 				p.largestACK = int64(f.LargestAcked)
+				p.ackDelay = f.AckDelay
 			}
 		}
 		b = b[n:]
@@ -468,6 +470,72 @@ func (x *routedCIDTest) paddedDatagram(size int, value byte) []byte {
 	body := make([]byte, size-overhead)
 	body[0], body[1], body[2] = byte(zqic.FrameDatagramLen), 1, value
 	return x.packet("aa", body...)
+}
+
+func TestEndpointPortDelayedACKAllowance(t *testing.T) {
+	const overhead = 1 + 2 + 4 + 16 // first byte, CID, packet number and tag
+	const maxDelay = 25 * time.Millisecond
+	// With the default exponent of three, ACK Delay first needs four bytes here.
+	const wider = (1 << 14) * 8 * time.Microsecond
+	for _, tc := range []struct {
+		name    string
+		left    int
+		wake    time.Duration
+		ackSize int
+	}{
+		{"too small at deadline", 28, maxDelay, 29},
+		{"last two-byte delay", 29, wider - time.Microsecond, 29},
+		{"one byte short after widening", 30, wider, 31},
+		{"exact fit after widening", 31, wider, 31},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedCIDRole(t, zqic.ServerRole, 2)
+			x.sent(x.outbound()) // HANDSHAKE_DONE on the original port
+			next := portPath(4000)
+			wire := x.paddedDatagram(32, 'x')
+			x.ingress(next, wire, x.ref)
+			challenge := x.outbound()
+			if challenge.Path != next || len(challenge.challenge) != 8 {
+				t.Fatal("new port challenge", challenge)
+			}
+			x.sent(challenge)
+			x.sent(x.outbound()) // challenge on the original port
+			spend := 3*len(wire) - challenge.Size - tc.left
+			if err := x.flight.QueueDatagram(make([]byte, spend-overhead-2)); err != nil {
+				t.Fatal(err)
+			}
+			data := x.outbound()
+			if data.Size != spend || data.Path != next {
+				t.Fatal("send to new port", data.Size, data.Path)
+			}
+			x.sent(data)
+
+			due := x.now.Add(maxDelay)
+			at, ok := x.ep.Service(x.now, true)
+			if !ok || at.Before(due) || at.Equal(due) != (tc.left >= 29) {
+				t.Fatalf("%d bytes left, next wake in %v (armed %t)", tc.left, at.Sub(x.now), ok)
+			}
+			x.now = x.now.Add(tc.wake)
+			if tc.left < tc.ackSize {
+				var buf [1200]byte
+				if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+					t.Fatal("prepare at insufficient allowance", err)
+				}
+				if at, ok := x.ep.Service(x.now, true); !ok || !at.After(x.now) {
+					t.Errorf("blocked ACK rearmed the owner at %v (armed %t), want a future deadline", at.Sub(x.now), ok)
+				}
+				x.ingress(next, wire, x.ref) // replenish allowance without restarting ACK Delay
+			}
+			if at, ok := x.ep.Service(x.now, true); !ok || !at.Equal(x.now) {
+				t.Fatal("sendable ACK deadline", at.Sub(x.now), ok)
+			}
+			ack := x.outbound()
+			if ack.Path != next || ack.Size != tc.ackSize || ack.largestACK != 0 || ack.ackDelay != uint64(tc.wake.Microseconds())>>3 {
+				t.Fatal("delayed ACK", ack.Path, ack.Size, ack.largestACK, ack.ackDelay)
+			}
+			x.sent(ack)
+		})
+	}
 }
 
 func TestEndpointPortReceiptDoesNotRepeatDatagram(t *testing.T) {

@@ -104,7 +104,7 @@ func (f *ApplicationFlight) nextDeadline(now time.Time, writable bool) (time.Tim
 				(!ok || c.Congestion.nextSend.Before(a)) {
 				a, ok = c.Congestion.nextSend, true
 			}
-			if ack, on := c.AckMgr.deadline(now); on && (!ok || ack.Before(a)) && f.canSendACK(ack) {
+			if ack, on := c.AckMgr.deadline(now); on && (!ok || ack.Before(a)) && f.canSendACK(ack, now) {
 				a, ok = ack, true
 			}
 		}
@@ -144,7 +144,7 @@ func (f *ApplicationFlight) nextDeadline(now time.Time, writable bool) (time.Tim
 	return a, ok
 }
 
-func (f *ApplicationFlight) canSendACK(at time.Time) bool {
+func (f *ApplicationFlight) canSendACK(due, now time.Time) bool {
 	if f.paths == nil {
 		return true
 	}
@@ -155,7 +155,11 @@ func (f *ApplicationFlight) canSendACK(at time.Time) bool {
 	if p.amp.IsValidated() {
 		return true
 	}
-	af := f.conn.AckMgr.ackFrame(at, f.conn.localAckExponent)
+	// A late wake can widen the encoded ACK Delay beyond the path allowance.
+	if due.Before(now) {
+		due = now
+	}
+	af := f.conn.AckMgr.ackFrame(due, f.conn.localAckExponent)
 	return p.amp.CanSend(uint64(applicationOverhead(f.peer) + AckFrameSize(af)))
 }
 
