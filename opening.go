@@ -36,8 +36,10 @@ var ErrOwnerTLS = errors.New("zqic: owner-driven TLS unavailable")
 //
 // With nil Params the service advertises its socket receive size, allows 16
 // streams in each direction and grants 64 KiB of connection credit. Supply
-// Params to select other limits or enable DATAGRAM. The opening supplies the
-// handshake connection IDs. OnEstablished runs after local TLS completion,
+// Params to select other limits or enable DATAGRAM. The default client offers
+// QUIC v1 in Version Information. A server sends its configured Version
+// Information only when the client includes the parameter. The opening supplies
+// the handshake connection IDs. OnEstablished runs after local TLS completion,
 // when the reference owns the flight and exposes the negotiated ALPN and peer
 // identity. A client can write here before the server accepts its certificate.
 // A client observes server confirmation through [ApplicationFlight.HandshakeConfirmed].
@@ -213,19 +215,21 @@ func (o *tlsOpening) start(client, server *PacketKeys, now time.Time) error {
 	}
 	o.h, o.now, o.until = h, now, now.Add(o.cfg.Timeout)
 	write, read := client, server
+	var offer []byte
 	if o.cfg.Role == ServerRole {
 		write, read = server, client
 		o.localParams.OrigDestCID = o.original.Bytes()
+	} else {
+		offer, err = openingParams(&o.localParams)
+		if err != nil {
+			return err
+		}
 	}
 	o.read[PNSpaceInitial] = read
 	if err = h.SetWriteKey(PNSpaceInitial, write); err != nil {
 		return err
 	}
-	b, err := openingParams(&o.localParams)
-	if err != nil {
-		return err
-	}
-	if err = o.q.start(b); err != nil {
+	if err = o.q.start(offer); err != nil {
 		return err
 	}
 	return o.events(now)
@@ -274,6 +278,17 @@ func (o *tlsOpening) events(now time.Time) error {
 				return TransportCloseError{Code: TransportParameterError}
 			}
 			o.peerParams, o.hasParams = p, true
+		case tls.QUICTransportParametersRequired:
+			if o.peerParams.ChosenVersion == 0 {
+				o.localParams.ChosenVersion, o.localParams.CompatibleVersions = 0, nil
+			}
+			reply, err := openingParams(&o.localParams)
+			if err != nil {
+				return err
+			}
+			if err := o.q.serverFlight(reply); err != nil {
+				return err
+			}
 		case tls.QUICHandshakeDone:
 			return o.install(now)
 		default:

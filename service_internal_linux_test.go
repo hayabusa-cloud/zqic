@@ -23,6 +23,18 @@ func ExhaustInitialWriteKeyForTest(ref ConnRef) {
 	ref.ep.slots[ref.slot].opening.h.space[PNSpaceInitial].key.sealed = aesSealLimit
 }
 
+// PeerOpeningVersionForTest reads the peer's authenticated parameters at handoff.
+func PeerOpeningVersionForTest(ref ConnRef) (uint32, []uint32) {
+	p := &ref.ep.slots[ref.slot].opening.peerParams
+	return p.ChosenVersion, p.CompatibleVersions
+}
+
+// OpeningCloseTimerForTest returns the deadline and PTO at the first local refusal.
+func OpeningCloseTimerForTest(ref ConnRef) (time.Time, time.Duration) {
+	c := ref.pendingOpening().h.closing
+	return c.until, c.interval
+}
+
 func TestServicePhysicalSendResult(t *testing.T) {
 	for _, tc := range []struct {
 		written int

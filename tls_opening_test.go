@@ -293,16 +293,18 @@ func runTLSExchange(t *testing.T, role Role, local, remote *tls.Config, change b
 	}
 	t.Cleanup(q.close)
 	config := &tls.QUICConfig{TLSConfig: remote}
+	params := [2][]byte{{0, 1, 2}, {3, 4}}
+	var offer []byte
 	var peer *tls.QUICConn
 	if role == ClientRole {
+		offer = params[0]
 		peer = tls.QUICServer(config)
 	} else {
 		peer = tls.QUICClient(config)
 	}
 	t.Cleanup(func() { peer.Close() })
-	params := [2][]byte{{0, 1, 2}, {3, 4}}
 	peer.SetTransportParameters(params[1])
-	if err := q.start(params[0]); err != nil {
+	if err := q.start(offer); err != nil {
 		t.Fatal(err)
 	}
 	if err := peer.Start(t.Context()); err != nil {
@@ -363,6 +365,13 @@ func runTLSExchange(t *testing.T, role Role, local, remote *tls.Config, change b
 						t.Fatalf("peer parameters %x", e.Data)
 					}
 					gotParams[i] = true
+				case tls.QUICTransportParametersRequired:
+					if i != 0 || role != ServerRole || !gotParams[i] {
+						t.Fatal("server requested transport parameters before receiving the client offer")
+					}
+					if err := q.serverFlight(params[i]); err != nil {
+						return q, tls.ConnectionState{}, err
+					}
 				case tls.QUICHandshakeDone:
 					if done[i] {
 						t.Fatal("duplicate handshake completion", i)

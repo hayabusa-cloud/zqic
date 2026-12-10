@@ -32,7 +32,7 @@ func (o *tlsOpening) advance(now time.Time) {
 				o.retire(err)
 				return
 			}
-			o.handle(err, now)
+			o.handle(err)
 		}
 	}
 	if o.expire(now) {
@@ -46,7 +46,7 @@ func (o *tlsOpening) advance(now time.Time) {
 		o.retire(h.err)
 		return
 	}
-	o.handle(o.drive(now), now)
+	o.handle(o.drive(now))
 }
 
 // urex can deliver a packet before the due timer on the same owner turn.
@@ -88,7 +88,7 @@ func (o *tlsOpening) notify(err error) {
 	}
 }
 
-func (o *tlsOpening) handle(err error, now time.Time) {
+func (o *tlsOpening) handle(err error) {
 	if err == nil || err == iox.ErrWouldBlock || err == errOpeningWithdrawn {
 		return
 	}
@@ -109,7 +109,9 @@ func (o *tlsOpening) handle(err error, now time.Time) {
 		case err == ErrTransportParam:
 			code = TransportParameterError
 		}
-		_ = h.CloseTransport(code, now)
+		// Verification can take several PTOs after packet receipt. The local
+		// closing period starts when the owner decides to send the alert.
+		_ = h.CloseTransport(code, time.Now())
 	}
 	o.closeTLS()
 	o.notify(err)
@@ -287,7 +289,7 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 				err = accept.drive(now)
 			}
 		}
-		accept.handle(err, now)
+		accept.handle(err)
 		if accept.q != nil && len(d.remaining) != 0 {
 			accept.inputPackets(dst, d, path, now, len(wire))
 		}
@@ -313,7 +315,7 @@ func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time) {
 		version := binary.BigEndian.Uint32(wire[1:5])
 		switch {
 		case version == 0:
-			o.handle(o.h.ReceiveVersionNegotiation(wire), now)
+			o.handle(o.h.ReceiveVersionNegotiation(wire))
 			return
 		case version == Version1 && wire[0]&0xf0 == 0xf0:
 			if o.retry == nil {
@@ -324,7 +326,7 @@ func (o *tlsOpening) input(dst, wire []byte, path DatagramPath, now time.Time) {
 				o.peer, o.retrySource, o.read[0] = cid, cid.Bytes(), key
 				o.retry = nil
 			}
-			o.handle(err, now)
+			o.handle(err)
 			return
 		}
 	}
@@ -338,7 +340,7 @@ func (o *tlsOpening) inputPackets(dst []byte, d coalescedDatagram, path Datagram
 			if o.h.application != nil {
 				ref, err := o.ref.ep.OpenPacket(dst, part, path, now)
 				if ref == o.ref {
-					o.handle(err, now)
+					o.handle(err)
 				}
 			}
 			return
@@ -372,10 +374,10 @@ func (o *tlsOpening) inputPackets(dst []byte, d coalescedDatagram, path Datagram
 		switch err {
 		case nil:
 		case ErrReservedBits:
-			o.handle(TransportCloseError{Code: ProtocolViolation}, now)
+			o.handle(TransportCloseError{Code: ProtocolViolation})
 			return
 		case ErrKeyLimit:
-			o.handle(TransportCloseError{Code: AEADLimitReached}, now)
+			o.handle(TransportCloseError{Code: AEADLimitReached})
 			return
 		default:
 			continue
@@ -390,7 +392,7 @@ func (o *tlsOpening) inputPackets(dst []byte, d coalescedDatagram, path Datagram
 		if err == nil {
 			err = o.drive(now)
 		}
-		o.handle(err, now)
+		o.handle(err)
 		if o.ref.ep.slots[o.ref.slot].opening != o || o.ref.ep.stopErr != nil {
 			return
 		}

@@ -519,7 +519,7 @@ func (s *Service) reap(now time.Time) {
 			// An ACK can defer the rest of its packet until this send settles.
 			// Dispatch its result to the same opening, even while it drains.
 			if o := ref.pendingOpening(); o != nil {
-				o.handle(err, now)
+				o.handle(err)
 			}
 		} else {
 			s.report(ref, err)

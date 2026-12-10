@@ -90,6 +90,71 @@ func TestServiceDirectOpening(t *testing.T) {
 	}
 }
 
+func TestServiceOpeningVersionInformation(t *testing.T) {
+	absent := appParams()
+	empty := absent
+	empty.ChosenVersion = zqic.Version1
+	deployed := empty
+	deployed.CompatibleVersions = []uint32{0x2a2a2a2a, zqic.Version1}
+	for _, tc := range []struct {
+		name           string
+		client, server *zqic.TransportParams
+		chosen         uint32
+		available      []uint32
+	}{
+		{"default", nil, nil, zqic.Version1, []uint32{zqic.Version1}},
+		{"client omits", &absent, nil, 0, nil},
+		{"server omits", nil, &absent, 0, nil},
+		{"both omit", &absent, &absent, 0, nil},
+		{"empty server list", nil, &empty, zqic.Version1, nil},
+		{"configured server list", nil, &deployed, zqic.Version1, deployed.CompatibleVersions},
+		{"unoffered server list", &absent, &deployed, 0, nil},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			var failure error
+			p := boundServicePair(t, "udp4", 1, 0, func(_ zqic.ConnRef, err error) { failure = err })
+			creds := openingCredentials(t)
+			var established [2]bool
+			var chosen uint32
+			var available []uint32
+			for i, cfg := range []zqic.OpeningConfig{
+				{Role: zqic.ClientRole, TLS: creds, Params: tc.client},
+				{Role: zqic.ServerRole, TLS: creds, Params: tc.server},
+			} {
+				cfg.LocalCIDLength = 2
+				cfg.OnEstablished = func(ref zqic.ConnRef, _ zqic.PeerState) {
+					established[i] = true
+					if i == 0 {
+						chosen, available = zqic.PeerOpeningVersionForTest(ref)
+					}
+				}
+				open, err := zqic.PrepareOpening(cfg)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if cfg.Role == zqic.ClientRole {
+					_, err = p.ends[i].Dial(zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: p.ends[1].LocalAddr()}, open)
+				} else {
+					_, err = p.ends[i].Accept(open)
+				}
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return failure != nil || established[0] && established[1] })
+			if failure != nil {
+				t.Fatalf("opening failed: %v", failure)
+			}
+			if chosen != tc.chosen || !slices.Equal(available, tc.available) {
+				t.Fatalf("server sent (%#x, %x), want (%#x, %x)", chosen, available, tc.chosen, tc.available)
+			}
+		})
+	}
+}
+
 func TestServiceOpeningClientAuthentication(t *testing.T) {
 	ca := openingCertificate(t, &x509.Certificate{SerialNumber: big.NewInt(2), Subject: pkix.Name{CommonName: "Client issuer"},
 		IsCA: true, BasicConstraintsValid: true, KeyUsage: x509.KeyUsageCertSign}, nil)
@@ -102,6 +167,7 @@ func TestServiceOpeningClientAuthentication(t *testing.T) {
 		t.Run(tc.name, func(t *testing.T) {
 			// Both servers advertise the same issuer. Only the local policy differs.
 			checked := false
+			var refusedAt time.Time
 			server := server.Clone()
 			server.ClientCAs = x509.NewCertPool()
 			server.ClientCAs.AddCertWithConstraint(ca.Leaf, func(chain []*x509.Certificate) error {
@@ -110,12 +176,22 @@ func TestServiceOpeningClientAuthentication(t *testing.T) {
 					t.Fatal("unexpected client certificate")
 				}
 				if !tc.admit {
+					refusedAt = time.Now()
 					return errors.New("client admission declined")
 				}
 				return nil
 			})
 			reports := make(map[zqic.ConnRef]error)
-			p := boundServicePair(t, "udp4", 1, 1, func(ref zqic.ConnRef, err error) { reports[ref] = err })
+			const unknownCA tls.AlertError = 48
+			p := boundServicePair(t, "udp4", 1, 1, func(ref zqic.ConnRef, err error) {
+				reports[ref] = err
+				if !refusedAt.IsZero() && errors.Is(err, unknownCA) {
+					until, pto := zqic.OpeningCloseTimerForTest(ref)
+					if until.Before(refusedAt.Add(3 * pto)) {
+						t.Errorf("closing period from certificate refusal = %v, want at least %v", until.Sub(refusedAt), 3*pto)
+					}
+				}
+			})
 			const payload = "abcde"
 			const window = 4
 			var established [2]int
@@ -176,7 +252,6 @@ func TestServiceOpeningClientAuthentication(t *testing.T) {
 				}
 				return
 			}
-			const unknownCA tls.AlertError = 48
 			want := zqic.TransportCloseError{Code: zqic.TLSAlertCode(uint8(unknownCA)), Remote: true}
 			if established[1] != 0 || len(p.events[1].streamData) != 0 || !errors.Is(reports[p.refs[1]], unknownCA) ||
 				accepted != window || result != want || p.flights[0].CloseCause() != want {

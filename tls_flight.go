@@ -116,10 +116,12 @@ func (q *openingTLS) applicationTraffic() error {
 	return err
 }
 
-func (q *openingTLS) serverFlight(cert *tls.Certificate, scheme tls.SignatureScheme) error {
+func (q *openingTLS) serverFlight(params []byte) error {
+	cert, scheme := q.serverCert, q.serverScheme
+	q.serverCert, q.serverScheme = nil, 0
 	alpn := tlsVector(nil, 1, []byte(q.state.NegotiatedProtocol))
 	ext := tlsExtension(nil, extALPN, tlsVector(nil, 2, alpn))
-	ext = tlsExtension(ext, extQUICParameters, q.params)
+	ext = tlsExtension(ext, extQUICParameters, params)
 	if q.state.ServerName != "" {
 		ext = tlsExtension(ext, extServerName, nil)
 	}
@@ -167,7 +169,7 @@ func (q *openingTLS) receiveFinished(msg []byte) error {
 	clear(q.clientFinishedKey)
 	clear(q.serverFinishedKey)
 	q.clientFinishedKey, q.serverFinishedKey, q.transcript = nil, nil, nil
-	q.request, q.config, q.params = nil, nil, nil
+	q.request, q.config, q.clientParams = nil, nil, nil
 	q.phase = tlsEstablished
 	q.events = append(q.events, tls.QUICEvent{Kind: tls.QUICHandshakeDone})
 	return nil

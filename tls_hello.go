@@ -67,7 +67,7 @@ func (q *openingTLS) clientHello(cookie []byte) ([]byte, error) {
 		protos = tlsVector(protos, 1, []byte(p))
 	}
 	ext = tlsExtension(ext, extALPN, tlsVector(nil, 2, protos))
-	ext = tlsExtension(ext, extQUICParameters, q.params)
+	ext = tlsExtension(ext, extQUICParameters, q.clientParams)
 	if cookie != nil {
 		ext = tlsExtension(ext, extCookie, tlsVector(nil, 2, cookie))
 	}
@@ -364,8 +364,8 @@ func (q *openingTLS) receiveClientHello(msg []byte) error {
 		return alertNoALPN
 	}
 	q.state.ServerName = h.name
-	cert, scheme := q.serverCertificate(h.name, h.signatures)
-	if cert == nil {
+	q.serverCert, q.serverScheme = q.serverCertificate(h.name, h.signatures)
+	if q.serverCert == nil {
 		return alertHandshakeFailure
 	}
 	public := q.keys[group].PublicKey().Bytes()
@@ -375,8 +375,12 @@ func (q *openingTLS) receiveClientHello(msg []byte) error {
 	if err := q.exchange(group, h.shares[group]); err != nil {
 		return err
 	}
-	q.events = append(q.events, tls.QUICEvent{Kind: tls.QUICTransportParameters, Data: h.params})
-	return q.serverFlight(cert, scheme)
+	// The owner selects the parameters for EncryptedExtensions from this offer.
+	q.phase = tlsWantServerParams
+	q.events = append(q.events,
+		tls.QUICEvent{Kind: tls.QUICTransportParameters, Data: h.params},
+		tls.QUICEvent{Kind: tls.QUICTransportParametersRequired})
+	return nil
 }
 
 func (q *openingTLS) serverHello(group tls.CurveID, public []byte, retry bool) []byte {

@@ -40,6 +40,7 @@ type tlsPhase uint8
 const (
 	tlsPrepared tlsPhase = iota
 	tlsWantClientHello
+	tlsWantServerParams
 	tlsWantServerHello
 	tlsWantExtensions
 	tlsWantRequestOrCert
@@ -64,7 +65,9 @@ type openingTLS struct {
 	state                                        PeerState
 	random                                       [32]byte
 	keys                                         map[tls.CurveID]*ecdh.PrivateKey
-	params                                       []byte
+	clientParams                                 []byte
+	serverCert                                   *tls.Certificate
+	serverScheme                                 tls.SignatureScheme
 	partial                                      []byte
 	transcript                                   hash.Hash
 	suite                                        packetSuite
@@ -156,12 +159,12 @@ func prepareTLS(role Role, cfg *tls.Config) (*openingTLS, error) {
 	return q, nil
 }
 
-func (q *openingTLS) start(params []byte) error {
-	q.params = params
+func (q *openingTLS) start(clientParams []byte) error {
 	if q.role == ServerRole {
 		q.phase = tlsWantClientHello
 		return nil
 	}
+	q.clientParams = clientParams
 	q.phase = tlsWantServerHello
 	hello, err := q.clientHello(nil)
 	if err != nil {

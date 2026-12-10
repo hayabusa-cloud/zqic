@@ -24,7 +24,9 @@ The opening flight uses QUIC v1. After routing known connections, a server can p
 
 On the client's opening path, pass a complete long-header datagram with version zero to `flight.ReceiveVersionNegotiation` before interpreting packet-type bits. A matching reply that omits v1 ends the attempt with `ErrNoCompatibleVersion`. When the first Initial still has an outstanding UDP send, report the target result to `Release`. A full send settles the refusal. A proven zero permits another publication of the same ciphertext. The input buffer can be reused as soon as the receive call returns. An accepted Retry or protected peer packet ends version negotiation for that attempt.
 
-To send Version Information through TLS, set `ChosenVersion` to `zqic.Version1` and include v1 in `CompatibleVersions` for the v1-only deployment. Pass the parameters actually exchanged to `NewApplicationFlight` after peer validation. A conflicting authenticated choice returns a local `TransportCloseError` with code `VersionNegotiationError`. Give that code to the opening flight's `CloseTransport` to send the protected error. [Authenticated version checks](https://www.rfc-editor.org/rfc/rfc9368.html#section-4)
+With default opening parameters, the client offers v1 in Version Information. To offer it with explicit `OpeningConfig.Params`, set `ChosenVersion` to `zqic.Version1` and include v1 in `CompatibleVersions`. A zero `ChosenVersion` omits the parameter. The server replies with its configured Version Information only when the client offered the parameter. Its `CompatibleVersions` list describes the server's fully deployed versions and can be empty. [Version Information](https://www.rfc-editor.org/rfc/rfc9368.html#section-3)
+
+When driving TLS separately, pass the parameters actually exchanged to `NewApplicationFlight` after peer validation. A conflicting authenticated choice returns a local `TransportCloseError` with code `VersionNegotiationError`. Give that code to the opening flight's `CloseTransport` to send the protected error. [Authenticated version checks](https://www.rfc-editor.org/rfc/rfc9368.html#section-4)
 
 ## Retry packets
 
