@@ -70,6 +70,43 @@ func TestEndpointSlotReuse(t *testing.T) {
 	}
 }
 
+func TestEndpointVacanciesAcrossWords(t *testing.T) {
+	for _, capacity := range []int{1, 63, 64, 65, 4095, 4096, 4097, 64*64*64 + 1} {
+		t.Run(fmt.Sprint(capacity), func(t *testing.T) {
+			v := newSlotVacancies(capacity)
+			take := func(want int) {
+				t.Helper()
+				if v.root == 0 {
+					t.Fatalf("no vacancy for slot %d", want)
+				}
+				if got := v.takeFirst(); got != want {
+					t.Fatalf("took slot %d, want %d", got, want)
+				}
+			}
+			for slot := range capacity {
+				take(slot)
+			}
+			if v.root != 0 {
+				t.Fatal("vacancy past capacity")
+			}
+
+			// Return every third slot in reverse order, including the last.
+			for slot := capacity - 1; slot >= 0; slot -= 3 {
+				v.put(slot)
+			}
+			for slot := (capacity - 1) % 3; slot < capacity; slot += 3 {
+				take(slot)
+				// A new low vacancy must win even with later blocks still marked.
+				v.put(0)
+				take(0)
+			}
+			if v.root != 0 {
+				t.Fatal("vacancy after reclaiming all returned slots")
+			}
+		})
+	}
+}
+
 func TestAcceptQueueOrder(t *testing.T) {
 	// A high slot makes the link table grow while a lower slot is waiting.
 	initial := []int{1, 64, 3, 0}
@@ -190,6 +227,20 @@ func BenchmarkEndpointAdmission(b *testing.B) {
 					retire()
 				}
 			})
+			if capacity > 1 {
+				b.Run("reuse-distant", func(b *testing.B) {
+					fill(b)
+					b.Cleanup(retire)
+					last := capacity - 1
+					b.ReportAllocs()
+					for b.Loop() {
+						ep.remove(last)
+						ep.remove(0)
+						claim(b, &openings[0])
+						claim(b, &openings[last])
+					}
+				})
+			}
 			for _, name := range []string{"full", "reuse-and-retry"} {
 				b.Run(name, func(b *testing.B) {
 					fill(b)

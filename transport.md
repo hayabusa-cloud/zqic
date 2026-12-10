@@ -45,7 +45,9 @@ if err != nil {
 return err
 ```
 
-Each successful `Dial` or `Accept` reserves one endpoint slot and takes ownership of the preparation. If admission fails, the caller can retry or close the preparation. After admission, use the returned `ConnRef` to abort the opening. `ServiceConfig.OnError` identifies a failed opening by that reference. Other pending accepts can still take clients after an ALPN mismatch. A zero reference reports a terminal host error. [Socket tests](service_opening_linux_test.go)
+Pending accepts, outbound openings and adopted connections share `EndpointConfig.Capacity`. Each successful `Dial` or `Accept` reserves one slot and takes ownership of the preparation. A conflicting local connection ID returns `ErrInvalidTransition`, including at capacity. If all slots are taken, an otherwise valid opening returns `iox.ErrWouldBlock`. On failure the caller retains the preparation and can retry or close it.
+
+After admission, use the returned `ConnRef` to abort the opening. `ServiceConfig.OnError` identifies a failed opening by that reference. Other pending accepts can still take clients after an ALPN mismatch. A zero reference reports a terminal host error. [Socket tests](service_opening_linux_test.go)
 
 When the local TLS handshake completes, `OnEstablished(ref, state)` receives the negotiated ALPN, cipher suite, key-exchange group, peer certificates and verified chains in `zqic.PeerState`. Call `ref.Flight()` to use the connection.
 

@@ -28,7 +28,7 @@ To measure listener turnover, the benchmark cancels the oldest or newest reserva
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAcceptQueue$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
-To measure connection admission, run the slot benchmarks at capacities 1, 64 and 1,024. They time filling and retiring the entire table, retrying a fresh connection ID at capacity, and retrying after the lowest slot has been released and claimed again. The timed paths use the shared endpoint registry and exclude socket setup and TLS.
+To measure connection admission, run the slot benchmarks at capacities 1, 64 and 1,024. They time filling and retiring all slots, a retry at capacity, and reuse of the lowest slot followed by a retry. At 64 and 1,024 slots, `reuse-distant` releases and reclaims the first and last slots of a full endpoint. These workloads exercise the shared endpoint registry directly.
 
 ```sh
 GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointAdmission$' -benchmem -benchtime=200ms -count=10 -cpu=1 .

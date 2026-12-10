@@ -43,8 +43,7 @@ type EndpointConfig struct {
 // Construct it with NewEndpoint and do not copy it.
 type Endpoint struct {
 	slots      []endpointSlot
-	firstFree  int      // every slot below this index is occupied or permanently retired
-	freeSlots  int      // unoccupied slots whose generation can advance
+	vacancies  slotVacancies
 	active     []uint64 // slots to service, ending at the highest active word
 	routes     map[ConnID]endpointRoute
 	resetPeers map[netip.AddrPort][]*resetPath
@@ -97,7 +96,7 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	}
 	return &Endpoint{
 		slots:     make([]endpointSlot, cfg.Capacity),
-		freeSlots: cfg.Capacity,
+		vacancies: newSlotVacancies(cfg.Capacity),
 		active:    make([]uint64, 0, 1+(cfg.Capacity-1)/64),
 		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
 		cidLength: cfg.LocalCIDLength,
@@ -149,24 +148,18 @@ func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
 	if _, exists := e.routes[cid]; exists {
 		return ConnRef{}, ErrInvalidTransition
 	}
-	for i := e.firstFree; i < len(e.slots); i++ {
-		s := &e.slots[i]
-		if s.flight == nil && s.opening == nil && s.gen < math.MaxUint64 {
-			*s = endpointSlot{path: path, gen: s.gen + 1}
-			e.freeSlots--
-			e.firstFree = i + 1
-			if e.freeSlots == 0 {
-				e.firstFree = len(e.slots)
-			}
-			if path.Local.IsValid() {
-				e.activate(i)
-			}
-			ref := ConnRef{e, i, s.gen}
-			e.routes[cid] = endpointRoute{slot: i}
-			return ref, nil
-		}
+	if e.vacancies.root == 0 {
+		return ConnRef{}, iox.ErrWouldBlock
 	}
-	return ConnRef{}, iox.ErrWouldBlock
+	i := e.vacancies.takeFirst()
+	s := &e.slots[i]
+	*s = endpointSlot{path: path, gen: s.gen + 1}
+	if path.Local.IsValid() {
+		e.activate(i)
+	}
+	ref := ConnRef{e, i, s.gen}
+	e.routes[cid] = endpointRoute{slot: i}
+	return ref, nil
 }
 
 // A server accept needs service once an Initial binds it, or shutdown retires it.
@@ -268,8 +261,7 @@ func (e *Endpoint) remove(i int) {
 	}
 	*s = endpointSlot{gen: s.gen}
 	if s.gen < math.MaxUint64 {
-		e.freeSlots++
-		e.firstFree = min(e.firstFree, i)
+		e.vacancies.put(i)
 	}
 	word, bit := i/64, uint64(1)<<(i%64)
 	if word >= len(e.active) || e.active[word]&bit == 0 {
