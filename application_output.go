@@ -110,6 +110,10 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 		if d.hasChallenge {
 			c.builder.WritePathChallenge(d.challenge)
 		}
+		// An ACK makes the response non-probing and binds it to the active path.
+		if d.hasResponse && d.path == f.paths.active && c.AckMgr.pending != 0 {
+			c.writeAutoACK(c.AckMgr, 0, false, now)
+		}
 	} else if c.State == ConnClosing {
 		if f.closing != nil && f.closing.due&(1<<PNSpaceApplication) != 0 {
 			c.Scheduler.buildConnectionClose(&c.builder)
@@ -156,7 +160,7 @@ func (f *ApplicationFlight) sendEligible() bool {
 	if p := d.path; p != nil {
 		e := c.RemoteCIDs.entry(p.peerSeq)
 		if !f.paths.contains(p) || !p.hasPeer || e == nil || e.cid != d.peer ||
-			!p.amp.CanSend(uint64(f.tx.size)) || !d.control && f.paths.active != p ||
+			!p.amp.CanSend(uint64(f.tx.size)) || (!d.control || d.autoACK) && f.paths.active != p ||
 			d.check != nil && p.check != d.check ||
 			d.control && f.tx.size < MaxDatagramSize && p.amp.CanSend(MaxDatagramSize) {
 			return false

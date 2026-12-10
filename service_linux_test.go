@@ -1502,8 +1502,8 @@ func TestServiceAdoptDuringPacket(t *testing.T) {
 	}
 	keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
 	reply := p.readPortPacket(t, peer, path.Local, keys)
-	if reply.dcid != "cl" || string(reply.response) != "original" || reply.Size != 1200 {
-		t.Fatalf("received %d bytes to CID %q with response %q", reply.Size, reply.dcid, reply.response)
+	if reply.dcid != "cl" || string(reply.response) != "original" || reply.Size != 1200 || reply.largestACK != 0 {
+		t.Fatalf("received %d bytes to CID %q with response %q and largest ACK %d", reply.Size, reply.dcid, reply.response, reply.largestACK)
 	}
 }
 

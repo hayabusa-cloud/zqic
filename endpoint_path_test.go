@@ -30,10 +30,11 @@ func (x *routedCIDTest) ingress(p zqic.DatagramPath, wire []byte, want zqic.Conn
 
 type portPacket struct {
 	zqic.OutboundDatagram
-	dcid      string
-	challenge []byte
-	response  []byte
-	ordinary  bool
+	dcid       string
+	challenge  []byte
+	response   []byte
+	largestACK int64
+	ordinary   bool
 }
 
 func (x *routedCIDTest) outbound() portPacket {
@@ -56,7 +57,7 @@ func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now
 	if err != nil {
 		t.Fatal(err)
 	}
-	p := portPacket{dcid: string(wire[1:3])}
+	p := portPacket{dcid: string(wire[1:3]), largestACK: -1}
 	p.Size = len(wire)
 	for len(b) > 0 {
 		f, n, err := zqic.ParseFrame(b)
@@ -71,6 +72,9 @@ func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now
 			p.response = bytes.Clone(f.ParsedFrame().Data)
 		default:
 			p.ordinary = true
+			if f.Type == zqic.FrameACK {
+				p.largestACK = int64(f.LargestAcked)
+			}
 		}
 		b = b[n:]
 	}
@@ -88,6 +92,126 @@ func (x *routedCIDTest) echo(token []byte, via zqic.DatagramPath) {
 		x.t.Fatal("missing challenge", token)
 	}
 	x.ingress(via, x.packet("aa", append([]byte{byte(zqic.FramePathResponse)}, token...)...), x.ref)
+}
+
+func TestEndpointPortResponseACK(t *testing.T) {
+	for _, when := range []string{"before adoption", "after adoption"} {
+		t.Run(when, func(t *testing.T) {
+			x := newPortHandoff(t, 0)
+			old := endpointPath()
+			var buf, scratch [1200]byte
+			p, wire := appPrepare(t, x.flight, buf[:], x.now)
+			appSent(t, appPublish(t, p, x.now), len(wire))
+			if err := x.flight.OpenPacket(scratch[:], x.packet("sv", handshakeACK(0, 0)...), 3, x.now); err != nil {
+				t.Fatal(err)
+			}
+			ask := x.packet("sv", append([]byte{byte(zqic.FramePathChallenge)}, "original"...)...)
+			if when == "before adoption" {
+				if err := x.flight.OpenPacket(scratch[:], ask, 3, x.now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var err error
+			x.ref, err = x.ep.Adopt(old, x.flight)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if when == "after adoption" {
+				x.ingress(old, ask, x.ref)
+			}
+			reply := x.outbound()
+			if reply.Path != old || reply.Size != 1200 || string(reply.response) != "original" || reply.largestACK != 1 {
+				t.Errorf("response on %v: %d bytes, echo %q, largest ACK %d", reply.Path.Peer, reply.Size, reply.response, reply.largestACK)
+			}
+			x.sent(reply)
+			x.now = x.now.Add(25 * time.Millisecond)
+			if out, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+				if err != nil {
+					t.Fatal(err)
+				}
+				again := decodePortPacket(t, buf[:out.Size], x.peer, x.now)
+				t.Fatalf("extra %d-byte datagram with largest ACK %d", out.Size, again.largestACK)
+			}
+		})
+	}
+}
+
+func TestEndpointPortResponseACKAcrossMove(t *testing.T) {
+	old, next := endpointPath(), portPath(4000)
+	for _, when := range []string{"prepared", "confirmed unsent", "sent"} {
+		t.Run(when, func(t *testing.T) {
+			x := routedCIDRole(t, zqic.ServerRole, 2)
+			ask := append([]byte{byte(zqic.FramePathChallenge)}, "original"...)
+			x.ingress(old, x.packet("aa", ask...), x.ref)
+			first := x.outbound()
+			if first.Path != old || string(first.response) != "original" || first.largestACK != 0 {
+				t.Fatal("initial response and ACK", first)
+			}
+			draft := first.PreparedDatagram
+			var attempt zqic.DatagramAttempt
+			if when != "prepared" {
+				attempt = appPublish(t, draft, x.now)
+			}
+			x.ingress(next, x.packet("aa", byte(zqic.FramePing)), x.ref)
+			if when == "sent" {
+				appSent(t, attempt, first.Size)
+			} else {
+				if when == "confirmed unsent" {
+					var err error
+					draft, err = attempt.Release(zqic.DatagramUnsent, 0)
+					if err != nil {
+						t.Fatal(err)
+					}
+				}
+				if draft.EligibleAt(x.now) {
+					t.Fatal("combined packet still eligible on the old port")
+				}
+				if err := draft.Abandon(); err != nil {
+					t.Fatal(err)
+				}
+				reply := x.outbound()
+				if reply.Path != old || string(reply.response) != "original" || reply.ordinary {
+					t.Fatal("rebuilt response", reply)
+				}
+				x.sent(reply)
+			}
+			for range 3 { // up to two port validation probes precede the ACK
+				p := x.outbound()
+				x.sent(p)
+				if len(p.response) != 0 {
+					t.Fatal("repeated response", p)
+				}
+				if p.ordinary {
+					if p.Path != next || p.largestACK != 1 {
+						t.Fatal("ACK after port change", p)
+					}
+					return
+				}
+			}
+			t.Fatal("missing ACK on the new port")
+		})
+	}
+}
+
+func TestEndpointPortShortResponseKeepsACK(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	old, next := endpointPath(), portPath(4000)
+	ask := append([]byte{byte(zqic.FramePathChallenge)}, "new-port"...)
+	x.ingress(next, x.packet("aa", append(ask, byte(zqic.FramePing))...), x.ref)
+	short := x.outbound()
+	if short.Path != next || short.Size != 41 || string(short.response) != "new-port" || len(short.challenge) != 8 || short.ordinary {
+		t.Fatal("short validation packet", short)
+	}
+	x.sent(short)
+	probe := x.outbound()
+	if probe.Path != old || len(probe.challenge) != 8 || probe.ordinary {
+		t.Fatal("old port probe", probe)
+	}
+	x.sent(probe)
+	ack := x.outbound()
+	if ack.Path != next || ack.largestACK != 0 {
+		t.Fatal("ACK after short response", ack)
+	}
 }
 
 func TestEndpointPortShortProofBeforeHostResult(t *testing.T) {
