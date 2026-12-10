@@ -389,7 +389,7 @@ func (f *ApplicationFlight) pathControls(capacity int, now time.Time, d *applica
 	return 0
 }
 
-// One addressed control packet can carry both a challenge and a response.
+// pathControl returns the wire budget for an eligible validation packet.
 // Short output is permitted only when amplification forbids a full datagram.
 func (f *ApplicationFlight) pathControl(p *endpointPath, capacity int, now time.Time, response *queuedPathResponse, d *applicationDraft) int {
 	c := f.conn
@@ -402,20 +402,16 @@ func (f *ApplicationFlight) pathControl(p *endpointPath, capacity int, now time.
 	if e == nil {
 		return 0
 	}
-	h := applicationOverhead(e.cid)
 	budget := min(capacity, c.Congestion.CongestionWindow()-c.Congestion.BytesInFlight())
-	size := MaxDatagramSize
-	if !p.amp.CanSend(MaxDatagramSize) {
-		size = h + 9
-		if challenge && response != nil {
-			if p.amp.CanSend(uint64(size+9)) && budget >= size+9 {
-				size += 9
-			} else {
-				challenge = false
-			}
+	minimum := MaxDatagramSize
+	if allowance := p.amp.available(); allowance < MaxDatagramSize {
+		budget = min(budget, int(allowance))
+		minimum = applicationOverhead(e.cid) + 9
+		if response != nil && budget < minimum+9 {
+			challenge = false
 		}
 	}
-	if size > budget || !p.amp.CanSend(uint64(size)) {
+	if budget < minimum {
 		return 0
 	}
 	if d != nil {
@@ -434,7 +430,7 @@ func (f *ApplicationFlight) pathControl(p *endpointPath, capacity int, now time.
 			}
 		}
 	}
-	return size
+	return budget
 }
 
 func (r *endpointPaths) hasToken(token [8]byte) bool {

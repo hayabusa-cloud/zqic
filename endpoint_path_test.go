@@ -195,24 +195,63 @@ func TestEndpointPortResponseACKAcrossMove(t *testing.T) {
 	}
 }
 
-func TestEndpointPortShortResponseKeepsACK(t *testing.T) {
-	x := routedCIDRole(t, zqic.ServerRole, 2)
-	old, next := endpointPath(), portPath(4000)
-	ask := append([]byte{byte(zqic.FramePathChallenge)}, "new-port"...)
-	x.ingress(next, x.packet("aa", append(ask, byte(zqic.FramePing))...), x.ref)
-	short := x.outbound()
-	if short.Path != next || short.Size != 41 || string(short.response) != "new-port" || len(short.challenge) != 8 || short.ordinary {
-		t.Fatal("short validation packet", short)
-	}
-	x.sent(short)
-	probe := x.outbound()
-	if probe.Path != old || len(probe.challenge) != 8 || probe.ordinary {
-		t.Fatal("old port probe", probe)
-	}
-	x.sent(probe)
-	ack := x.outbound()
-	if ack.Path != next || ack.largestACK != 0 {
-		t.Fatal("ACK after short response", ack)
+func TestEndpointPortShortResponseACK(t *testing.T) {
+	// A 33-byte arrival funds 99 bytes. Both validation frames take 41
+	// bytes with protection. Each gap adds two bytes to the five-byte ACK.
+	for _, tc := range []struct {
+		name     string
+		gaps     int
+		delay    time.Duration
+		capacity int
+		wantSize int
+		wantACK  int64
+	}{
+		{"spare allowance", 0, 0, 1200, 46, 0},
+		{"exact allowance", 26, 512 * time.Microsecond, 1200, 99, 52},
+		{"allowance one byte short", 27, 0, 1200, 41, -1},
+		{"buffer one byte short", 0, 0, 45, 41, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedCIDRole(t, zqic.ServerRole, 2)
+			x.sent(x.outbound()) // HANDSHAKE_DONE on the original port
+			old, next := endpointPath(), portPath(4000)
+			for range tc.gaps {
+				x.ingress(old, x.packet("aa", byte(zqic.FramePing)), x.ref)
+				x.nextPN++ // leave one missing packet
+			}
+			ask := append([]byte{byte(zqic.FramePathChallenge)}, "new-port"...)
+			wire := x.packet("aa", append(ask, byte(zqic.FramePing))...)
+			x.ingress(next, wire, x.ref)
+			x.now = x.now.Add(tc.delay)
+			var buf [1200]byte
+			out, err := x.ep.Prepare(buf[:tc.capacity], x.now)
+			if err != nil || out.Path != next || !out.Eligible() {
+				t.Fatal("prepare response", out, err)
+			}
+			reply := decodePortPacket(t, buf[:out.Size], x.peer, x.now)
+			if reply.Size != tc.wantSize || string(reply.response) != "new-port" || len(reply.challenge) != 8 || reply.largestACK != tc.wantACK {
+				t.Fatalf("response %q, challenge %x, %d bytes, largest ACK %d (want %d bytes, largest ACK %d)",
+					reply.response, reply.challenge, reply.Size, reply.largestACK, tc.wantSize, tc.wantACK)
+			}
+			appSent(t, appPublish(t, out.PreparedDatagram, x.now), out.Size)
+			probe := x.outbound()
+			if probe.Path != old || len(probe.challenge) != 8 || probe.ordinary {
+				t.Fatal("old port probe", probe)
+			}
+			x.sent(probe)
+			x.ingress(next, wire, x.ref) // more allowance without new ACK work
+			x.now = x.now.Add(25 * time.Millisecond)
+			if tc.wantACK < 0 {
+				ack := x.outbound()
+				if ack.Path != next || ack.largestACK != int64(2*tc.gaps) || len(ack.response) != 0 {
+					t.Fatal("deferred ACK", ack)
+				}
+				x.sent(ack)
+			}
+			if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+				t.Fatal("extra output after ACK", err)
+			}
+		})
 	}
 }
 

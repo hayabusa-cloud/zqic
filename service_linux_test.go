@@ -1473,12 +1473,14 @@ func TestServicePortChangeAfterHandoff(t *testing.T) {
 	if err := p.runtime.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	if _, err := peer.WriteToUDPAddrPort(sealApplicationPacket(t, keys, "pa", 1, ping), path.Local); err != nil {
+	ask := append([]byte{byte(zqic.FramePathChallenge)}, "new-port"...)
+	wire := sealApplicationPacket(t, keys, "pa", 1, append(ask, ping...))
+	if _, err := peer.WriteToUDPAddrPort(wire, path.Local); err != nil {
 		t.Fatal(err)
 	}
 	probe := p.readPortPacket(t, peer, path.Local, keys)
-	if probe.dcid != "cl" || len(probe.challenge) != 8 {
-		t.Fatalf("probe to CID %q with challenge %x", probe.dcid, probe.challenge)
+	if probe.dcid != "cl" || len(probe.challenge) != 8 || string(probe.response) != "new-port" || probe.largestACK != 1 || probe.Size > 3*len(wire) {
+		t.Fatalf("%d bytes to CID %q with challenge %x, response %q and largest ACK %d", probe.Size, probe.dcid, probe.challenge, probe.response, probe.largestACK)
 	}
 }
 

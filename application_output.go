@@ -74,16 +74,16 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 	}
 	limit := min(len(dst), MaxDatagramSize)
 	if r := f.paths; r != nil {
-		size := 0
+		controlBudget := 0
 		if !c.closing() {
 			if pacing {
 				f.tx.paceWait = f.pathControls(limit, now, nil) != 0
 			} else {
-				size = f.pathControls(limit, now, d)
+				controlBudget = f.pathControls(limit, now, d)
 			}
 		}
-		if size != 0 {
-			limit = size
+		if controlBudget != 0 {
+			limit = controlBudget
 		} else {
 			p := r.active
 			e := c.RemoteCIDs.entry(p.peerSeq)
@@ -134,7 +134,7 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 		f.tx.paceWait = f.tx.paceWait || deferred && c.Scheduler.pendingData()
 	}
 	payload := c.builder.Written()
-	if d.hasResponse || d.hasChallenge {
+	if limit == MaxDatagramSize && (d.hasResponse || d.hasChallenge) {
 		clear(c.builder.buf[payload:room])
 		payload = room
 	}
