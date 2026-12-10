@@ -22,10 +22,16 @@ To measure the cost of a urex owner turn on a listening socket, run the same wak
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceArmedAccepts$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
-To measure listener turnover, the benchmark cancels the oldest or newest reservation and registers a replacement using preallocated opening state. The selection cases route a 1,500-byte 0-RTT datagram with the first eligible reservation at either end of the queue, or alternate 1,500 and 1,300 bytes to change which reservation is eligible. These datagrams leave the accepts armed. TLS setup, teardown and socket I/O are outside the timed loop.
+To measure listener turnover, the benchmark cancels the oldest or newest reservation and registers a replacement using preallocated opening state. The selection cases route 0-RTT datagrams ahead of their Initial, leaving the accepts armed. They cover a fixed 1,500-byte datagram with a match at either end, alternating 1,500 and 1,300 bytes, and cycling through three sizes with matches spread across the queue. TLS setup, teardown and socket I/O are outside the timed loop.
 
 ```sh
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAcceptQueue$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+To measure storage for the first waiting accept, run the benchmark below. It arms and withdraws the same prepared server at slot zero or slot 65,535 in a provisioned CID registry. Each iteration starts with an empty listener. `TestServiceFirstAcceptAllocations` checks the public `Service.Accept` call on a newly bound socket.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceFirstAccept$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
 To measure connection admission, run the slot benchmarks at capacities 1, 64 and 1,024. They time filling and retiring all slots, a retry at capacity, and reuse of the lowest slot followed by a retry. At 64 and 1,024 slots, `reuse-distant` releases and reclaims the first and last slots of a full endpoint. These workloads exercise the shared endpoint registry directly.

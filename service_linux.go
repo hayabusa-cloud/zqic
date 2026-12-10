@@ -236,10 +236,7 @@ func (s *Service) admitOpening(role Role, path DatagramPath, p *PreparedOpening)
 	}
 	s.endpoint.slots[ref.slot].opening = o
 	if role == ServerRole {
-		if s.endpoint.initials == nil {
-			s.endpoint.initials = make(map[initialRoute]*tlsOpening)
-		}
-		s.endpoint.waiting.push(ref.slot, o.localParams.MaxUDPPayloadSize)
+		s.endpoint.waiting.push(o)
 	} else {
 		ref.wake()
 	}

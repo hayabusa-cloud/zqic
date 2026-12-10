@@ -55,8 +55,46 @@ func TestServicePhysicalSendResult(t *testing.T) {
 	}
 }
 
+func BenchmarkServiceFirstAccept(b *testing.B) {
+	const capacity = 1 << 16
+	for _, slot := range []int{0, capacity - 1} {
+		b.Run(fmt.Sprintf("slot=%d", slot), func(b *testing.B) {
+			s, err := NewService(ServiceConfig{
+				EndpointConfig: EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
+				MaxPacket:      MaxDatagramSize, Receives: 1,
+			})
+			if err != nil {
+				b.Fatal(err)
+			}
+			for i := range slot {
+				cid, _ := NewConnID([]byte{byte(i >> 8), byte(i)})
+				if _, err := s.endpoint.reserve(DatagramPath{}, cid); err != nil {
+					b.Fatal(err)
+				}
+			}
+			o := &tlsOpening{cfg: OpeningConfig{Role: ServerRole}}
+			o.local, _ = NewConnID([]byte{0xff, 0xff})
+			o.localParams.MaxUDPPayloadSize = MaxDatagramSize
+			b.ReportAllocs()
+			for b.Loop() {
+				// Begin each sample with a fresh listener on the same CID registry.
+				s.endpoint.waiting = acceptQueue{}
+				s.endpoint.initials = nil
+				p := PreparedOpening{permit: &openingPermit{state: o}}
+				ref, err := s.admitOpening(ServerRole, DatagramPath{}, &p)
+				if err != nil || ref.slot != slot {
+					b.Fatal("first accept", ref.slot, err)
+				}
+				if err := ref.Abort(ErrIdleTimeout); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
 func BenchmarkServiceAcceptQueue(b *testing.B) {
-	const small, large = 1300, 1500
+	const small, medium, large = 1300, 1400, 1500
 	path := DatagramPath{Local: netip.MustParseAddrPort("127.0.0.1:3000"), Peer: netip.MustParseAddrPort("127.0.0.1:3001")}
 	// A 0-RTT packet ahead of its Initial goes through selection without
 	// consuming the eligible accept. Its Length covers the whole datagram.
@@ -66,9 +104,9 @@ func BenchmarkServiceAcceptQueue(b *testing.B) {
 		binary.BigEndian.PutUint16(wire[15:], 0x4000|uint16(size-17))
 		return wire
 	}
-	packets := [2][]byte{earlyData(large), earlyData(small)}
+	packets := [...][]byte{earlyData(large), earlyData(small), earlyData(medium)}
 	for _, pending := range []int{1, 64, 1024} {
-		for _, op := range []string{"cancel-oldest", "cancel-newest", "select-first", "select-last", "select-alternating"} {
+		for _, op := range []string{"cancel-oldest", "cancel-newest", "select-first", "select-last", "select-alternating", "select-three-sizes"} {
 			b.Run(fmt.Sprintf("pending=%d/%s", pending, op), func(b *testing.B) {
 				s, err := NewService(ServiceConfig{
 					EndpointConfig: EndpointConfig{Capacity: pending, LocalCIDLength: 2},
@@ -89,17 +127,25 @@ func BenchmarkServiceAcceptQueue(b *testing.B) {
 					o := &tlsOpening{cfg: OpeningConfig{Role: ServerRole}}
 					o.local, _ = NewConnID([]byte{byte(i >> 8), byte(i)})
 					o.localParams.MaxUDPPayloadSize = large
-					if (op == "select-last" || op == "select-alternating") && i+1 < pending {
+					if (op == "select-last" || op == "select-alternating" || op == "select-three-sizes") && i+1 < pending {
 						o.localParams.MaxUDPPayloadSize = MaxDatagramSize
 						if op == "select-alternating" && i == 1 {
 							o.localParams.MaxUDPPayloadSize = small
+						}
+						if op == "select-three-sizes" {
+							switch i {
+							case pending / 3:
+								o.localParams.MaxUDPPayloadSize = small
+							case 2 * pending / 3:
+								o.localParams.MaxUDPPayloadSize = medium
+							}
 						}
 					}
 					arm(o)
 					openings[i] = o
 				}
 				b.ReportAllocs()
-				if op == "select-first" || op == "select-last" || op == "select-alternating" {
+				if op != "cancel-oldest" && op != "cancel-newest" {
 					i := 0
 					for b.Loop() {
 						if !s.endpoint.openingDatagram(s.scratch, packets[i], path, time.Time{}) {
@@ -107,6 +153,8 @@ func BenchmarkServiceAcceptQueue(b *testing.B) {
 						}
 						if op == "select-alternating" {
 							i = 1 - i
+						} else if op == "select-three-sizes" {
+							i = (i + 1) % len(packets)
 						}
 					}
 					return

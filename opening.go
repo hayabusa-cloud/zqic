@@ -67,6 +67,7 @@ type openingPermit struct{ state *tlsOpening }
 type tlsOpening struct {
 	cfg                                OpeningConfig
 	q                                  *openingTLS
+	waitLink                           int // nonzero while queued for a client Initial
 	local, original, peer              ConnID
 	retrySource                        []byte
 	retry                              *RetryIntegrity

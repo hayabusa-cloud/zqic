@@ -241,7 +241,7 @@ func (e *Endpoint) remove(i int) {
 	ref := ConnRef{e, i, s.gen}
 	if o := s.opening; o != nil {
 		if !s.path.Local.IsValid() {
-			e.waiting.remove(i)
+			e.waiting.remove(o)
 		} else if o.cfg.Role == ServerRole {
 			delete(e.initials, initialRoute{s.path, o.original})
 		}

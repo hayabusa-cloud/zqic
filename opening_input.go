@@ -9,7 +9,6 @@ import (
 	"crypto/tls"
 	"encoding/binary"
 	"errors"
-	"slices"
 	"time"
 
 	"code.hybscloud.com/iox"
@@ -121,28 +120,38 @@ func matchesOpeningPath(bound, incoming DatagramPath) bool {
 	return bound.Local == incoming.Local && bound.Peer == incoming.Peer && (bound.Interface == 0 || bound.Interface == incoming.Interface)
 }
 
-// acceptQueue links endpoint slots in server registration order. Link zero
-// anchors both ends. Slot i always uses link i+1, even when the slice grows.
+// acceptQueue keeps waiting servers in registration order. Link zero anchors
+// both ends. The first accept fits inline, regardless of its endpoint slot.
 type acceptQueue struct {
 	links     []acceptLink
-	candidate int    // first link after the prefix already scanned, or zero at the end
-	prefixMax uint64 // upper bound on the receive limits in that prefix
-	match     int    // earlier match within the prefix
-	before    uint64 // upper bound on limits before that match
+	inline    [2]acceptLink // anchor and first reservation
+	free      int           // withdrawn links, chained through next
+	candidate int           // first link after the prefix already scanned, or zero at the end
+	prefixMax uint64        // upper bound on the receive limits in that prefix
+	match     int           // earlier match within the prefix
+	before    uint64        // upper bound on limits before that match
 }
 
 type acceptLink struct {
 	prev, next int
+	slot       int
 	limit      uint64 // the opening's fixed receive limit while armed
 }
 
-func (q *acceptQueue) push(slot int, limit uint64) {
-	i := slot + 1
-	if i >= len(q.links) {
-		q.links = slices.Grow(q.links, i+1-len(q.links))[:i+1]
+func (q *acceptQueue) push(o *tlsOpening) {
+	if q.links == nil {
+		q.links = q.inline[:1]
 	}
+	i := q.free
+	if i != 0 {
+		q.free = q.links[i].next
+	} else {
+		i = len(q.links)
+		q.links = append(q.links, acceptLink{})
+	}
+	o.waitLink = i
 	last := q.links[0].prev
-	q.links[i] = acceptLink{prev: last, limit: limit}
+	q.links[i] = acceptLink{prev: last, slot: o.ref.slot, limit: o.localParams.MaxUDPPayloadSize}
 	q.links[last].next = i
 	q.links[0].prev = i
 	if q.candidate == 0 {
@@ -150,12 +159,14 @@ func (q *acceptQueue) push(slot int, limit uint64) {
 	}
 }
 
-func (q *acceptQueue) remove(slot int) {
-	i := slot + 1
+func (q *acceptQueue) remove(o *tlsOpening) {
+	i := o.waitLink
 	link := q.links[i]
 	q.links[link.prev].next = link.next
 	q.links[link.next].prev = link.prev
-	q.links[i] = acceptLink{}
+	q.links[i] = acceptLink{next: q.free}
+	q.free = i
+	o.waitLink = 0
 	if q.candidate == i {
 		q.candidate = link.next
 	}
@@ -173,7 +184,7 @@ func (q *acceptQueue) firstLink() int {
 
 func (q *acceptQueue) slots(yield func(int) bool) {
 	for i := q.firstLink(); i != 0; i = q.links[i].next {
-		if !yield(i - 1) {
+		if !yield(q.links[i].slot) {
 			return
 		}
 	}
@@ -195,18 +206,27 @@ func (q *acceptQueue) scan(i, end int, size, bound uint64) (int, uint64) {
 func (q *acceptQueue) firstFit(size int) int {
 	n := uint64(size)
 	if n <= q.prefixMax {
-		if q.match != 0 && q.before < n && n <= q.links[q.match].limit {
-			return q.match - 1
+		i, bound := q.firstLink(), uint64(0)
+		if q.match != 0 && q.before < n {
+			match := q.links[q.match]
+			if n <= match.limit {
+				return match.slot
+			}
+			// Every predecessor and the match itself are too small.
+			i, bound = match.next, match.limit
 		}
-		i, bound := q.scan(q.firstLink(), q.candidate, n, 0)
+		i, bound = q.scan(i, q.candidate, n, bound)
 		if i != q.candidate {
 			q.match, q.before = i, bound
-			return i - 1
+			return q.links[i].slot
 		}
 		q.prefixMax = bound
 	}
 	q.candidate, q.prefixMax = q.scan(q.candidate, 0, n, q.prefixMax)
-	return q.candidate - 1
+	if q.candidate == 0 {
+		return -1
+	}
+	return q.links[q.candidate].slot
 }
 
 // openingDatagram handles long headers on active openings and assigns the
@@ -274,11 +294,14 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 			continue
 		}
 		accept := e.slots[slot].opening
-		e.waiting.remove(slot)
+		e.waiting.remove(accept)
 		accept.original = dest
 		accept.peer, _ = NewConnID(h.SCID)
 		e.slots[slot].path = path
 		e.activate(slot)
+		if e.initials == nil {
+			e.initials = make(map[initialRoute]*tlsOpening)
+		}
 		e.initials[key] = accept
 		err = accept.start(client, server, now)
 		if err == nil || err == iox.ErrWouldBlock {

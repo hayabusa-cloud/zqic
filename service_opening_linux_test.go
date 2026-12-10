@@ -636,6 +636,37 @@ func TestServiceOpeningArmedAccepts(t *testing.T) {
 	}
 }
 
+func TestServiceFirstAcceptAllocations(t *testing.T) {
+	p := boundServicePair(t, "udp4", 64, 0, nil)
+	cfg := zqic.OpeningConfig{Role: zqic.ServerRole, TLS: openingCredentials(t), LocalCIDLength: 2}
+	var prepared [2]*zqic.PreparedOpening
+	for i := range prepared {
+		open, err := zqic.PrepareOpening(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		prepared[i] = open
+	}
+	// Warm up on one listener and measure the first reservation on the other.
+	i := 0
+	allocs := testing.AllocsPerRun(1, func() {
+		ref, err := p.ends[i].Accept(prepared[i])
+		if err != nil {
+			t.Fatal(err)
+		}
+		p.refs[i] = ref
+		i++
+	})
+	for _, ref := range p.refs {
+		if err := ref.Abort(urex.ErrClosed); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if allocs != 0 {
+		t.Fatalf("first prepared accept on a provisioned listener: %g allocations", allocs)
+	}
+}
+
 func BenchmarkServiceArmedAccepts(b *testing.B) {
 	const capacity = 1024
 	creds := openingCredentials(b)

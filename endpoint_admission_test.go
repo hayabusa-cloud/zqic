@@ -107,18 +107,29 @@ func TestEndpointVacanciesAcrossWords(t *testing.T) {
 	}
 }
 
+func waitingServer(slot int, limit uint64) *tlsOpening {
+	return &tlsOpening{ref: ConnRef{slot: slot}, localParams: TransportParams{MaxUDPPayloadSize: limit}}
+}
+
 func TestAcceptQueueOrder(t *testing.T) {
-	// A high slot makes the link table grow while a lower slot is waiting.
 	initial := []int{1, 64, 3, 0}
 	for mask := 0; mask < 1<<len(initial); mask++ {
 		limits := [65]uint64{0: 1500, 1: 1200, 3: 1300, 64: 1400}
+		var openings [65]*tlsOpening
 		var q acceptQueue
+		arm := func(slot int) {
+			openings[slot] = waitingServer(slot, limits[slot])
+			q.push(openings[slot])
+		}
 		for _, slot := range initial {
-			q.push(slot, limits[slot])
+			arm(slot)
 		}
 		waiting := slices.Clone(initial)
 		check := func() {
 			t.Helper()
+			if len(q.links) != len(initial)+1 {
+				t.Fatalf("mask %04b: %d records for a peak of %d waiting accepts", mask, len(q.links)-1, len(initial))
+			}
 			var got []int
 			for slot := range q.slots {
 				got = append(got, slot)
@@ -149,7 +160,11 @@ func TestAcceptQueueOrder(t *testing.T) {
 				continue
 			}
 			q.firstFit(int(limits[slot]))
-			q.remove(slot)
+			o := openings[slot]
+			q.remove(o)
+			if o.waitLink != 0 {
+				t.Fatalf("withdrawn slot %d still holds link %d", slot, o.waitLink)
+			}
 			i := slices.Index(waiting, slot)
 			waiting = slices.Delete(waiting, i, i+1)
 			withdrawn = append(withdrawn, slot)
@@ -158,7 +173,7 @@ func TestAcceptQueueOrder(t *testing.T) {
 		for _, slot := range slices.Backward(withdrawn) {
 			q.firstFit(1600) // a new arm can satisfy a previously exhausted search
 			limits[slot] = 1600
-			q.push(slot, limits[slot])
+			arm(slot)
 			waiting = append(waiting, slot)
 			check()
 		}
@@ -167,8 +182,10 @@ func TestAcceptQueueOrder(t *testing.T) {
 
 func TestAcceptQueueMatchAfterReuse(t *testing.T) {
 	var q acceptQueue
+	var openings [4]*tlsOpening
 	for slot, limit := range []uint64{1200, 1350, 1450, 1500} {
-		q.push(slot, limit)
+		openings[slot] = waitingServer(slot, limit)
+		q.push(openings[slot])
 	}
 	pick := func(size, want int) {
 		t.Helper()
@@ -182,12 +199,16 @@ func TestAcceptQueueMatchAfterReuse(t *testing.T) {
 	pick(1200, 0) // the earlier reservation still owns the lower boundary
 	pick(1400, 2)
 	pick(1450, 2)
-	q.remove(2)
-	q.push(2, 1600) // the same slot now follows slot 3 in receive order
+	q.remove(openings[2])
+	other := waitingServer(64, 1600)
+	q.push(other) // the freed link now belongs to a different endpoint slot
+	openings[2] = waitingServer(2, 1700)
+	q.push(openings[2]) // the new incarnation follows slot 64
 	pick(1400, 3)
-	pick(1600, 2)
+	pick(1600, 64)
+	pick(1700, 2)
 	pick(1350, 1)
-	q.remove(0)
+	q.remove(openings[0])
 	pick(1200, 1)
 }
 
