@@ -753,14 +753,21 @@ func TestApplicationPathResponsePadding(t *testing.T) {
 		t.Fatal(err)
 	}
 	var b, scratch [1200]byte
-	if _, _, err := f.Prepare(b[:200], now); err != iox.ErrWouldBlock {
-		t.Fatal("undersized path response", err)
+	p, w := appPrepare(t, f, b[:200], now)
+	body, _, err := keys.OpenTo(scratch[:], w, 1, now, time.Second)
+	if err != nil {
+		t.Fatal(err)
 	}
+	ack, n, err := zqic.ParseFrame(body)
+	if err != nil || n != len(body) || ack.Type != zqic.FrameACK || ack.LargestAcked != 0 {
+		t.Fatal("short buffer should carry only the challenge ACK", ack.Type, n, err)
+	}
+	appSent(t, appPublish(t, p, now), len(w))
 	if err := f.QueueDatagram([]byte("x")); err != nil {
 		t.Fatal(err)
 	}
-	p, w := appPrepare(t, f, b[:], now)
-	body, _, err := keys.OpenTo(scratch[:], w, 1, now, time.Second)
+	p, w = appPrepare(t, f, b[:], now)
+	body, _, err = keys.OpenTo(scratch[:], w, 1, now, time.Second)
 	if err != nil || len(w) != 1200 {
 		t.Fatal(err, len(w))
 	}

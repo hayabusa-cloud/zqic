@@ -73,6 +73,13 @@ func (am *AckManager) OnPacketReceived(pn int64, ackEliciting bool, now time.Tim
 	}
 }
 
+func (am *AckManager) finishPacket(pn int64, urgency ackUrgency, now time.Time) {
+	am.OnPacketReceived(pn, urgency != ackNotElicited, now)
+	if urgency == ackImmediate {
+		am.OnImmediateACK()
+	}
+}
+
 func (am *AckManager) recordEliciting(e *ackEpoch, pn int64, now time.Time) {
 	if e.pending == 0 {
 		e.epochStart = now

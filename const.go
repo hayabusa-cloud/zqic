@@ -64,6 +64,25 @@ const (
 	StreamFlagOff = 0x04
 )
 
+// A packet's strongest ACK request takes effect once all its frames are processed.
+type ackUrgency uint8
+
+const (
+	ackNotElicited ackUrgency = iota
+	ackElicited
+	ackImmediate
+)
+
+func (ft FrameType) ackUrgency() ackUrgency {
+	switch ft {
+	case FramePadding, FrameACK, FrameACKECN, FramePathACK, FramePathACKECN, FrameConnectionClose, FrameApplicationClose:
+		return ackNotElicited
+	case FrameImmediateACK:
+		return ackImmediate
+	}
+	return ackElicited
+}
+
 // IsStream returns true if the frame type falls in the STREAM range 0x08–0x0f.
 func (ft FrameType) IsStream() bool {
 	return ft&^0x07 == 0x08

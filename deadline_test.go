@@ -323,14 +323,16 @@ func TestEndpointACKInputBeforePublication(t *testing.T) {
 		{"two new packets", 1, []int{2, 3}, 0},
 		{"duplicate", 1, []int{1}, noDeadline},
 		{"padding only", 1, []int{4}, noDeadline},
+		{"two-byte padding type", 1, []int{5}, noDeadline},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			x := newRoutedCIDTest(t, 2)
-			var packets [5][]byte
+			var packets [6][]byte
 			for i := range packets[:4] {
 				packets[i] = x.packet("aa", byte(zqic.FramePing))
 			}
 			packets[4] = x.packet("aa", byte(zqic.FramePadding))
+			packets[5] = x.packet("aa", 0x40, 0)
 			x.ingress(endpointPath(), packets[0], x.ref)
 			x.ingress(endpointPath(), packets[tc.second], x.ref)
 			p := x.outbound()
@@ -354,20 +356,92 @@ func TestEndpointACKInputBeforePublication(t *testing.T) {
 }
 
 func TestEndpointACKChallengeDuringSend(t *testing.T) {
-	x := routedCIDRole(t, zqic.ServerRole, 2)
-	x.open("aa", x.ref, nil, byte(zqic.FramePing))
-	x.open("aa", x.ref, nil, byte(zqic.FramePing))
-	p := x.outbound()
-	attempt := appPublish(t, p.PreparedDatagram, x.now)
-	x.now = x.now.Add(time.Millisecond)
-	x.open("aa", x.ref, nil, append([]byte{byte(zqic.FramePathChallenge)}, "original"...)...)
-	appSent(t, attempt, p.Size)
-	// Only the ACK fits. The challenge on the active path makes it due now.
-	ack := x.outboundWithLimit(28)
-	if ack.largestACK != 2 || len(ack.response) != 0 {
-		t.Fatal("ACK after PATH_CHALLENGE", ack)
+	for _, tc := range []struct {
+		name   string
+		suffix []byte
+	}{
+		{"complete packet", nil},
+		{"suffix awaits send result", handshakeACK(0, 0)},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedCIDRole(t, zqic.ServerRole, 2)
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			p := x.outbound()
+			attempt := appPublish(t, p.PreparedDatagram, x.now)
+			x.now = x.now.Add(time.Millisecond)
+			challenge := append([]byte{byte(zqic.FramePathChallenge)}, "original"...)
+			x.open("aa", x.ref, nil, append(challenge, tc.suffix...)...)
+			appSent(t, attempt, p.Size)
+			// Only the ACK fits. The challenge on the active path makes it due now.
+			ack := x.outboundWithLimit(28)
+			if ack.largestACK != 2 || len(ack.response) != 0 {
+				t.Fatal("ACK after PATH_CHALLENGE", ack)
+			}
+			x.sent(ack)
+		})
 	}
-	x.sent(ack)
+}
+
+func TestConnImmediateACKDuringDatagramCallback(t *testing.T) {
+	now := time.Unix(100, 0)
+	h := new(firstDatagramHandler)
+	local, peer := zqic.DefaultTransportParams(), zqic.DefaultTransportParams()
+	local.MinAckDelay, local.MaxDatagramFrameSize = 1, 16
+	c, err := zqic.NewConnWithParams(h, &local, &peer, 8)
+	if err != nil {
+		t.Fatal(err)
+	}
+	c.State = zqic.ConnEstablished
+	ping := []zqic.ParsedFrame{{Type: zqic.FramePing}}
+	c.OnPacketReceived(0, ping, now)
+	c.OnPacketReceived(1, ping, now)
+	checkACK := func(want uint64) {
+		t.Helper()
+		b, _ := c.Tick(now)
+		f, n, err := zqic.ParseFrame(b)
+		if err != nil || n != len(b) || f.Type != zqic.FrameACK || f.LargestAcked != want {
+			t.Fatalf("expected ACK for packet %d, got %x (%v)", want, b, err)
+		}
+	}
+	h.onFirst = func() { checkACK(1) }
+	c.OnPacketReceived(2, []zqic.ParsedFrame{{Type: zqic.FrameImmediateACK}, {Type: zqic.FrameDatagram}}, now)
+	checkACK(2)
+}
+
+func TestEndpointACKPreparedDuringChallengePacket(t *testing.T) {
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	h := new(firstDatagramHandler)
+	x := &routedCIDTest{t: t, ep: ep, now: time.Unix(100, 0)}
+	x.flight = routedFlight(t, zqic.ServerRole, "aa", "pp", 0, h)
+	x.peer = appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+	x.ref, err = ep.Adopt(endpointPath(), x.flight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	x.open("aa", x.ref, nil, byte(zqic.FramePing))
+	x.open("aa", x.ref, nil, byte(zqic.FramePing))
+	var prior portPacket
+	h.onFirst = func() { prior = x.outboundWithLimit(28) }
+	challenge := append([]byte{byte(zqic.FramePathChallenge)}, "original"...)
+	x.open("aa", x.ref, nil, append(challenge, byte(zqic.FrameDatagramLen), 1, 'x')...)
+	if prior.largestACK != 1 || prior.Size != 28 {
+		t.Fatalf("callback prepared %d bytes acknowledging %d, want ACK for packet 1", prior.Size, prior.largestACK)
+	}
+	x.sent(prior)
+	current := x.outboundWithLimit(28)
+	if current.largestACK != 2 {
+		t.Fatalf("ACK after callback covers %d, want packet 2", current.largestACK)
+	}
+	x.sent(current)
+	reply := x.outbound()
+	if string(reply.response) != "original" || reply.largestACK >= 0 {
+		t.Fatal("outstanding path response", reply)
+	}
+	x.sent(reply)
 }
 
 func TestEndpointPendingACKWithDatagram(t *testing.T) {

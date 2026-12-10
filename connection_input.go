@@ -45,14 +45,11 @@ func (c *Conn) OnPathPacketReceived(pathID uint64, pn int64, frames []ParsedFram
 		ack.maxAckDelay = c.localMaxAckDelay
 	}
 
-	ackEliciting := false
+	urgency := ackNotElicited
 	for i := range frames {
 		f := &frames[i]
 		ft := f.Type
-		// RFC 9000 §13.2: ACK, PADDING, CONNECTION_CLOSE, APPLICATION_CLOSE are not ack-eliciting
-		if ft != FrameACK && ft != FrameACKECN && ft != FramePathACK && ft != FramePathACKECN && ft != FramePadding && ft != FrameConnectionClose && ft != FrameApplicationClose {
-			ackEliciting = true
-		}
+		urgency = max(urgency, ft.ackUrgency())
 		c.processFrame(f, now, p, ack)
 		if c.closing() {
 			if cl := c.Scheduler.close; cl != nil && c.closeCause == nil {
@@ -71,7 +68,7 @@ func (c *Conn) OnPathPacketReceived(pathID uint64, pn int64, frames []ParsedFram
 		}
 	}
 	if ack != nil {
-		ack.OnPacketReceived(pn, ackEliciting, now)
+		ack.finishPacket(pn, urgency, now)
 		if p != nil && p.Status == PathAbandoned {
 			ack.OnImmediateACK()
 		}
@@ -464,11 +461,6 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 			if _, code := ack.onAckFrequency(*af); code != 0 {
 				c.closeWithTransportError(code)
 			}
-		}
-
-	case f.Type == FrameImmediateACK:
-		if ack != nil {
-			ack.OnImmediateACK()
 		}
 
 	case f.Type == FrameObservedAddressIPv4 || f.Type == FrameObservedAddressIPv6:

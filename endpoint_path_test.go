@@ -129,6 +129,13 @@ func TestEndpointPortResponseACK(t *testing.T) {
 			if when == "after adoption" {
 				x.ingress(old, ask, x.ref)
 			}
+			ack := x.outboundWithLimit(28)
+			if ack.largestACK != 1 || len(ack.response) != 0 {
+				t.Fatal("challenge ACK in short buffer", ack)
+			}
+			if err := ack.Abandon(); err != nil {
+				t.Fatal(err)
+			}
 			reply := x.outbound()
 			if reply.Path != old || reply.Size != 1200 || string(reply.response) != "original" || reply.largestACK != 1 {
 				t.Errorf("response on %v: %d bytes, echo %q, largest ACK %d", reply.Path.Peer, reply.Size, reply.response, reply.largestACK)

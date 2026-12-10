@@ -13,14 +13,14 @@ type packetOrigin struct {
 }
 
 type applicationInput struct {
-	buf       []byte
-	n         int
-	pn        int64
-	origin    packetOrigin
-	path      *endpointPath
-	at        time.Time
-	eliciting bool
-	idleWait  bool
+	buf      []byte
+	n        int
+	pn       int64
+	origin   packetOrigin
+	path     *endpointPath
+	at       time.Time
+	urgency  ackUrgency
+	idleWait bool
 }
 
 func (e *applicationInput) held() bool { return e.n != 0 || e.idleWait }
@@ -181,7 +181,7 @@ func (f *ApplicationFlight) processInput(pn int64, payload []byte, origin packet
 	if f.conn.initiator == StreamInitServer && !f.conn.closing() {
 		path = f.observePath(origin, pn, payload, now)
 	}
-	return f.frames(payload, pn, origin, path, now, false)
+	return f.frames(payload, pn, origin, path, now, ackNotElicited)
 }
 
 func (f *ApplicationFlight) protocolError(code TransportError, trigger FrameType, now time.Time) error {
@@ -217,7 +217,7 @@ func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) bool {
 	return true
 }
 
-func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin, path *endpointPath, now time.Time, eliciting bool) error {
+func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin, path *endpointPath, now time.Time, urgency ackUrgency) error {
 	c := f.conn
 	for len(payload) > 0 && !c.applicationClosed() {
 		if payload[0] == 0 {
@@ -251,9 +251,10 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 		if f.tx.phase == datagramPublished && (pendingCID || pendingResponse || ack != nil && AckContains(ack, f.draft.pn) || f.draft.permits(c, &p)) {
 			e := &f.early
 			e.n = copy(e.buf, input)
-			e.pn, e.origin, e.path, e.at, e.eliciting = pn, origin, path, now, eliciting
+			e.pn, e.origin, e.path, e.at, e.urgency = pn, origin, path, now, urgency
 			return nil
 		}
+		urgency = max(urgency, raw.Type.ackUrgency())
 		if ack != nil {
 			if !f.acknowledge(ack, now) {
 				c.closeWithTransportError(ProtocolViolation)
@@ -272,11 +273,15 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 			switch {
 			case raw.Type == FrameConnectionClose || raw.Type == FrameApplicationClose:
 				f.receivePeerClose(&raw, now)
-			case f.paths != nil && raw.Type == FramePathChallenge:
-				if path != nil && f.paths.contains(path) {
+			case raw.Type == FramePathChallenge:
+				if f.paths == nil {
+					// A client or an unregistered server has one validated path.
+					c.Scheduler.EnqueuePathResponse(p.Data)
+					urgency = ackImmediate
+				} else if f.paths.contains(path) {
 					c.Scheduler.enqueuePathResponse(p.Data, path.id, nil)
 					if path == f.paths.active {
-						c.AckMgr.OnImmediateACK()
+						urgency = ackImmediate
 					}
 				}
 			case f.paths != nil && raw.Type == FramePathResponse:
@@ -300,9 +305,6 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 			if raw.Type == FrameHandshakeDone && c.confirmed {
 				f.discardHandshake()
 			}
-			if raw.Type != FrameConnectionClose && raw.Type != FrameApplicationClose {
-				eliciting = true
-			}
 		}
 		if cl := c.Scheduler.close; cl != nil && c.State == ConnClosing && f.closing == nil {
 			cl.trigger = uint64(raw.Type)
@@ -322,7 +324,7 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 		return cause
 	}
 	if !c.applicationClosed() {
-		c.AckMgr.OnPacketReceived(pn, eliciting, now)
+		c.AckMgr.finishPacket(pn, urgency, now)
 		f.tx.idle.received(now)
 	}
 	return nil
@@ -349,7 +351,7 @@ func (f *ApplicationFlight) resumeApplicationInput() error {
 		}
 		path := e.path
 		e.path = nil
-		return f.frames(e.buf[:n], e.pn, e.origin, path, e.at, e.eliciting)
+		return f.frames(e.buf[:n], e.pn, e.origin, path, e.at, e.urgency)
 	}
 	return f.err
 }
