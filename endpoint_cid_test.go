@@ -535,22 +535,22 @@ func TestEndpointCIDNetworkLoss(t *testing.T) {
 	x.open("bb", zqic.ConnRef{}, nil, byte(zqic.FramePing))
 }
 
-type abortOnDatagram struct {
+type firstDatagramHandler struct {
 	testHandler
-	abort func()
+	onFirst func()
 }
 
-func (h *abortOnDatagram) OnDatagram(state *zqic.ConnState, p []byte) {
+func (h *firstDatagramHandler) OnDatagram(state *zqic.ConnState, p []byte) {
 	h.testHandler.OnDatagram(state, p)
-	if h.abort != nil {
-		h.abort()
-		h.abort = nil
+	if run := h.onFirst; run != nil {
+		h.onFirst = nil
+		run()
 	}
 }
 
 func TestEndpointCIDAbortDuringInput(t *testing.T) {
 	x := newRoutedCIDTest(t, 2)
-	h := new(abortOnDatagram)
+	h := new(firstDatagramHandler)
 	ref, err := x.ep.Adopt(endpointPath(), routedFlight(t, zqic.ClientRole, "zz", "qq", 0, h))
 	if err != nil {
 		t.Fatal(err)
@@ -562,7 +562,7 @@ func TestEndpointCIDAbortDuringInput(t *testing.T) {
 	// This is the caller's abort cause after opening, even though the packet
 	// decoder can return the same error before authentication.
 	cause := zqic.ErrPacketTruncated
-	h.abort = func() {
+	h.onFirst = func() {
 		if err := ref.Abort(cause); err != nil {
 			t.Fatal(err)
 		}

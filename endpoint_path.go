@@ -10,6 +10,8 @@ import (
 	"time"
 )
 
+const originalPathID = 1 // additional paths use the introducing packet number plus two
+
 // The selected destination, the last verified address and the preceding
 // path can all differ. A sealed send retains its own record across eviction.
 type endpointPaths struct {
@@ -43,14 +45,14 @@ type sentChallenge struct {
 }
 
 func (f *ApplicationFlight) adoptPath(addr DatagramPath) {
-	p := &endpointPath{
-		addr: addr, id: 1, peerSeq: f.conn.CIDRot.CurrentSeq(), hasPeer: true, mtu: true,
-		localSeq: f.handoffCIDSeq, lastPN: f.conn.PNState.LargestRecv,
-	}
+	// A receive callback can adopt the flight while later frames still refer to p.
+	p := f.handoffPath
+	f.handoffPath = nil
+	p.addr, p.peerSeq, p.lastPN = addr, f.conn.CIDRot.CurrentSeq(), f.conn.PNState.LargestRecv
 	p.amp.Validate()
 	f.paths = &endpointPaths{active: p, stable: p, known: [3]*endpointPath{p}}
-	if f.early.held() {
-		f.early.origin.addr, f.early.path = addr, p
+	if f.early.idleWait {
+		f.early.origin.addr = addr
 	}
 	s := &f.conn.Scheduler
 	for i := range s.nPathResponses {
@@ -246,7 +248,7 @@ func (f *ApplicationFlight) observePath(origin packetOrigin, pn int64, payload [
 	}
 	r := f.paths
 	if r == nil {
-		return nil
+		return f.handoffPath
 	}
 	f.servicePaths(now)
 	if f.conn.closing() {

@@ -38,21 +38,30 @@ type portPacket struct {
 
 func (x *routedCIDTest) outbound() portPacket {
 	x.t.Helper()
-	var wire, scratch [1200]byte
+	var wire [1200]byte
 	out, err := x.ep.Prepare(wire[:], x.now)
 	if err != nil || !out.Eligible() {
 		x.t.Fatal("prepare", out, err)
 	}
+	p := decodePortPacket(x.t, wire[:out.Size], x.peer, x.now)
+	p.OutboundDatagram = out
+	return p
+}
+
+func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now time.Time) portPacket {
+	t.Helper()
+	var scratch [1200]byte
 	// The fixture uses two-byte local and peer CIDs throughout.
-	b, _, err := x.peer.OpenTo(scratch[:], wire[:out.Size], 3, x.now, time.Second)
+	b, _, err := peer.OpenTo(scratch[:], wire, 3, now, time.Second)
 	if err != nil {
-		x.t.Fatal(err)
+		t.Fatal(err)
 	}
-	p := portPacket{OutboundDatagram: out, dcid: string(wire[1:3])}
+	p := portPacket{dcid: string(wire[1:3])}
+	p.Size = len(wire)
 	for len(b) > 0 {
 		f, n, err := zqic.ParseFrame(b)
 		if err != nil {
-			x.t.Fatal(err)
+			t.Fatal(err)
 		}
 		switch f.Type {
 		case zqic.FramePadding:
@@ -730,6 +739,74 @@ func TestEndpointPortAdoptsPendingResponse(t *testing.T) {
 	previous := x.outbound()
 	if active.Path != next || previous.Path != old || len(previous.challenge) != 8 || len(previous.response) != 0 {
 		t.Fatal("adopted response sent twice or on the wrong path", active, previous)
+	}
+}
+
+func TestEndpointPortAdoptDuringPacket(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		wait bool
+	}{
+		{"during callback", false},
+		{"suffix waits for send", true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			h := new(firstDatagramHandler)
+			x := &routedCIDTest{t: t, ep: ep, now: time.Unix(100, 0)}
+			x.peer = appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+			x.flight = routedFlight(t, zqic.ServerRole, "aa", "pp", 0, h)
+			old, next := endpointPath(), portPath(4000)
+			h.onFirst = func() {
+				x.ref, err = ep.Adopt(old, x.flight)
+				if err != nil {
+					t.Fatal(err)
+				}
+			}
+			body := append([]byte{byte(zqic.FramePathChallenge)}, "before!!"...)
+			body = append(body, byte(zqic.FrameDatagramLen), 1, 'x')
+			var target zqic.DatagramAttempt
+			var sent int
+			if tc.wait {
+				var buf [1200]byte
+				draft, wire := appPrepare(t, x.flight, buf[:], x.now)
+				target, sent = appPublish(t, draft, x.now), len(wire)
+				body = append(body, byte(zqic.FrameACK), 0, 0, 0, 0)
+			}
+			body = append(body, byte(zqic.FramePathChallenge))
+			body = append(body, "after!!!"...)
+			body = append(body, byte(zqic.FrameDatagramLen), 1, 'y')
+			var scratch [1200]byte
+			if err := x.flight.OpenPacket(scratch[:], x.packet("aa", body...), 3, x.now); err != nil {
+				t.Fatal(err)
+			}
+			if tc.wait {
+				if string(h.datagramData) != "x" {
+					t.Fatalf("delivered %q before the send result", h.datagramData)
+				}
+				appSent(t, target, sent)
+			}
+			if string(h.datagramData) != "xy" {
+				t.Fatalf("delivered %q, want xy", h.datagramData)
+			}
+			x.ingress(next, x.packet("aa", byte(zqic.FramePing)), x.ref)
+			for _, token := range []string{"before!!", "after!!!"} {
+				response := x.outbound()
+				if response.Path != old || string(response.response) != token || response.Size != 1200 {
+					t.Fatalf("response to %q went to %v with %q in %d bytes", token, response.Path.Peer, response.response, response.Size)
+				}
+				x.sent(response)
+				x.now = x.now.Add(time.Millisecond) // allow pacing after the ACK
+			}
+			probe := x.outbound()
+			if probe.Path != next || len(probe.challenge) != 8 || len(probe.response) != 0 {
+				t.Fatalf("next port %v, challenge %x, response %x", probe.Path.Peer, probe.challenge, probe.response)
+			}
+			x.sent(probe)
+		})
 	}
 }
 

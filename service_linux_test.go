@@ -14,7 +14,6 @@ import (
 	"net"
 	"net/netip"
 	"os"
-	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1477,6 +1476,40 @@ func TestServicePortChangeAfterHandoff(t *testing.T) {
 	if _, err := peer.WriteToUDPAddrPort(sealApplicationPacket(t, keys, "pa", 1, ping), path.Local); err != nil {
 		t.Fatal(err)
 	}
+	probe := p.readPortPacket(t, peer, path.Local, keys)
+	if probe.dcid != "cl" || len(probe.challenge) != 8 {
+		t.Fatalf("probe to CID %q with challenge %x", probe.dcid, probe.challenge)
+	}
+}
+
+func TestServiceAdoptDuringPacket(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, nil)
+	peer := openingPeer(t)
+	path := zqic.DatagramPath{Local: p.ends[1].LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+	h := new(firstDatagramHandler)
+	f := routedFlight(t, zqic.ServerRole, "sv", "cl", 0, h)
+	h.onFirst = func() {
+		if _, err := p.ends[1].Adopt(path, f); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	body := append([]byte{byte(zqic.FrameDatagramLen), 1, 'x', byte(zqic.FramePathChallenge)}, "original"...)
+	if err := f.Receive(0, body, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+	reply := p.readPortPacket(t, peer, path.Local, keys)
+	if reply.dcid != "cl" || string(reply.response) != "original" || reply.Size != 1200 {
+		t.Fatalf("received %d bytes to CID %q with response %q", reply.Size, reply.dcid, reply.response)
+	}
+}
+
+func (p *servicePair) readPortPacket(t *testing.T, peer *net.UDPConn, local netip.AddrPort, keys *zqic.ApplicationKeys) portPacket {
+	t.Helper()
+	var packet portPacket
 	p.pollUntil(t, func() bool {
 		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
 			t.Fatal(err)
@@ -1486,15 +1519,13 @@ func TestServicePortChangeAfterHandoff(t *testing.T) {
 		if errors.Is(err, os.ErrDeadlineExceeded) {
 			return false
 		}
-		if err != nil || from != path.Local {
-			t.Fatal("probe source", from, err)
+		if err != nil || from != local {
+			t.Fatal("packet source", from, err)
 		}
-		body, _, err := keys.OpenTo(scratch[:], wire[:n], 3, time.Now(), time.Second)
-		if err != nil || string(wire[1:3]) != "cl" || !slices.Contains(packetFrameTypes(t, body), zqic.FramePathChallenge) {
-			t.Fatal("expected a PATH_CHALLENGE to cl on the new port", err)
-		}
+		packet = decodePortPacket(t, wire[:n], keys, time.Now())
 		return true
 	})
+	return packet
 }
 
 func TestServiceHandoffRefusesLiveReservation(t *testing.T) {

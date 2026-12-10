@@ -161,8 +161,8 @@ func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigi
 		return nil
 	}
 	// Endpoint.Adopt can run while this packet awaits a send result.
-	if c.route.ep == nil && pn == c.PNState.LargestRecv {
-		f.handoffCIDSeq = origin.localSeq
+	if p := f.handoffPath; p != nil && pn == c.PNState.LargestRecv {
+		p.localSeq = origin.localSeq
 	}
 	if f.tx.idle.needsResult(now) {
 		e := &f.early
@@ -293,7 +293,7 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 					}
 					f.selectPathCID()
 				} else if e := c.RemoteCIDs.entry(c.CIDRot.CurrentSeq()); e != nil {
-					e.path = 1
+					e.path = originalPathID
 					f.setPeerCID(e.cid)
 				}
 			}

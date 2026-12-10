@@ -67,9 +67,9 @@ type ApplicationFlight struct {
 	receiveResetAt bool
 	closing        *flightClose
 	paths          *endpointPaths
+	handoffPath    *endpointPath // the server's original path until registered with an endpoint
 	resets         *resetHistory
 	nonProbingPN   int64
-	handoffCIDSeq  uint64 // local CID sequence at PNState.LargestRecv before adoption
 	peerCIDLimit   uint64
 	sentCID        uint64 // greatest local sequence issued by the handshake or a completed send
 	writeSize      int
@@ -141,7 +141,7 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	}
 	c.RemoteCIDs.add(cfg.PeerCID, cfg.Peer.StatelessResetToken, cfg.Peer.HasStatelessResetToken)
 	initial := c.RemoteCIDs.entry(0)
-	initial.path = 1
+	initial.path = originalPathID
 	if hasPeerPreferred {
 		c.RemoteCIDs.add(peerPreferred, cfg.Peer.preferredAddress.resetToken(), true)
 	}
@@ -155,6 +155,9 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	maxInput := int(min(cfg.Local.MaxUDPPayloadSize, 65527))
 	f := &ApplicationFlight{conn: c, keys: cfg.Keys, peer: cfg.PeerCID, handshake: h, receiveResetAt: cfg.Local.ReliableResetEnabled,
 		writeSize: writeSize, onWritable: cfg.OnWritable, peerCIDLimit: cfg.Peer.ActiveCIDLimit, sentCID: sentCID, nonProbingPN: -1}
+	if cfg.Role == ServerRole {
+		f.handoffPath = &endpointPath{id: originalPathID, hasPeer: true, mtu: true}
+	}
 	f.tx.owner = f
 	if h != nil {
 		f.tx.idle = h.tx.idle
@@ -236,7 +239,7 @@ func (f *ApplicationFlight) SetPeerCID(peer ConnID) error {
 		}
 		p.useCID(e)
 	} else {
-		e.path = 1
+		e.path = originalPathID
 	}
 	c.CIDRot.SetActiveSeq(e.seqNum)
 	f.setPeerCID(peer)

@@ -71,6 +71,8 @@ A client can reach the 1,200-byte Initial datagram minimum by coalescing packets
 
 To transfer a connection opened elsewhere, call `svc.Adopt(path, flight)` after TLS authentication, path validation and retirement of the Initial and Handshake spaces. Settle any packet held by the opening owner first. For a wildcard socket, supply the concrete local destination in `path.Local`. Each flight's receive limit applies to the entire UDP payload. A coalesced 1-RTT packet must have the first packet's destination connection ID. The service handles packet input, sealed sends, deadlines and buffer release as the owner drives the urex runtime. [Native service](service_linux.go) · [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2)
 
+A server can hand off the flight from a stream or DATAGRAM callback on that owner. Later frames in the same packet keep their receiving path. A queued PATH_RESPONSE goes to the port that delivered the challenge, even if the client changes ports before the send. [Path validation responses](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.2.2)
+
 Size `ServiceConfig.MaxPacket` for the largest UDP payload any flight on this socket can receive. Each flight uses its **local** `MaxUDPPayloadSize`, up to 65,527 bytes. The service defaults to 65,527. For example, a 1,500-byte service can adopt a flight with a local limit of 1,500 even if the peer advertises more. If the local limit is 1,501, `Adopt` returns `ErrTransportParam` and the caller keeps the flight. [Service handoff](service_linux.go) · [Flight configuration](application_flight.go)
 
 ### Guarded stream writes
