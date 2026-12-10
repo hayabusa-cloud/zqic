@@ -14,6 +14,7 @@ import (
 	"net"
 	"net/netip"
 	"os"
+	"slices"
 	"strings"
 	"testing"
 	"time"
@@ -1454,6 +1455,46 @@ func TestServiceHandoffPreferredAddressCID(t *testing.T) {
 		t.Fatalf("peer received %q", got)
 	}
 	p.awaitIdle(t)
+}
+
+func TestServicePortChangeAfterHandoff(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, nil)
+	path := zqic.DatagramPath{Local: p.ends[1].LocalAddr(), Peer: p.ends[0].LocalAddr()}
+	peer := openingPeer(t)
+	keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+	f := handoffServer(t, peerPreferredParams(t, "sv", [16]byte{1}))
+	ping := []byte{byte(zqic.FramePing)}
+	var scratch [1200]byte
+	if err := f.OpenPacket(scratch[:], sealApplicationPacket(t, keys, "pa", 0, ping), 3, time.Now()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ends[1].Adopt(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := peer.WriteToUDPAddrPort(sealApplicationPacket(t, keys, "pa", 1, ping), path.Local); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool {
+		if err := peer.SetReadDeadline(time.Now().Add(time.Millisecond)); err != nil {
+			t.Fatal(err)
+		}
+		var wire [1200]byte
+		n, from, err := peer.ReadFromUDPAddrPort(wire[:])
+		if errors.Is(err, os.ErrDeadlineExceeded) {
+			return false
+		}
+		if err != nil || from != path.Local {
+			t.Fatal("probe source", from, err)
+		}
+		body, _, err := keys.OpenTo(scratch[:], wire[:n], 3, time.Now(), time.Second)
+		if err != nil || string(wire[1:3]) != "cl" || !slices.Contains(packetFrameTypes(t, body), zqic.FramePathChallenge) {
+			t.Fatal("expected a PATH_CHALLENGE to cl on the new port", err)
+		}
+		return true
+	})
 }
 
 func TestServiceHandoffRefusesLiveReservation(t *testing.T) {

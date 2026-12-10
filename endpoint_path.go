@@ -43,7 +43,10 @@ type sentChallenge struct {
 }
 
 func (f *ApplicationFlight) adoptPath(addr DatagramPath) {
-	p := &endpointPath{addr: addr, id: 1, peerSeq: f.conn.CIDRot.CurrentSeq(), hasPeer: true, lastPN: -1, mtu: true}
+	p := &endpointPath{
+		addr: addr, id: 1, peerSeq: f.conn.CIDRot.CurrentSeq(), hasPeer: true, mtu: true,
+		localSeq: f.handoffCIDSeq, lastPN: f.conn.PNState.LargestRecv,
+	}
 	p.amp.Validate()
 	f.paths = &endpointPaths{active: p, stable: p, known: [3]*endpointPath{p}}
 	if f.early.held() {

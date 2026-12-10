@@ -69,6 +69,7 @@ type ApplicationFlight struct {
 	paths          *endpointPaths
 	resets         *resetHistory
 	nonProbingPN   int64
+	handoffCIDSeq  uint64 // local CID sequence at PNState.LargestRecv before adoption
 	peerCIDLimit   uint64
 	sentCID        uint64 // greatest local sequence issued by the handshake or a completed send
 	writeSize      int

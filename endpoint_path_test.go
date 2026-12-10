@@ -616,6 +616,92 @@ func TestEndpointPortEvictionWithPublishedChallenge(t *testing.T) {
 	}
 }
 
+func newPortHandoff(t *testing.T, idleMillis uint64) *routedCIDTest {
+	t.Helper()
+	local := peerPreferredParams(t, "sv", [16]byte{1})
+	local.MaxIdleTimeout = idleMillis
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	return &routedCIDTest{
+		t: t, ep: ep, flight: handoffServer(t, local), now: time.Unix(100, 0),
+		peer: appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys,
+	}
+}
+
+func TestEndpointPortCIDAcrossHandoff(t *testing.T) {
+	old, next := endpointPath(), portPath(4000)
+	for cut, when := range []string{"before input", "before delayed packet", "after input"} {
+		for _, tc := range []struct {
+			delayed, latest, moved string
+			want                   zqic.DatagramPath
+		}{
+			{"sv", "pa", "pa", next},
+			{"sv", "pa", "sv", old},
+			{"pa", "sv", "sv", next},
+			{"pa", "sv", "pa", old},
+		} {
+			t.Run(when+"/"+tc.latest+" to "+tc.moved, func(t *testing.T) {
+				x := newPortHandoff(t, 0)
+				delayed := x.packet(tc.delayed, byte(zqic.FramePing))
+				moved := x.packet(tc.moved, byte(zqic.FramePing))
+				// PADDING has the highest packet number on the original path.
+				// The new port carries the highest-numbered non-probing packet.
+				original := [][]byte{x.packet(tc.latest, byte(zqic.FramePadding)), delayed}
+				var scratch [1200]byte
+				for _, packet := range original[:cut] {
+					if err := x.flight.OpenPacket(scratch[:], packet, 3, x.now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				var err error
+				x.ref, err = x.ep.Adopt(old, x.flight)
+				if err != nil {
+					t.Fatal(err)
+				}
+				for _, packet := range original[cut:] {
+					x.ingress(old, packet, x.ref)
+				}
+				x.ingress(next, moved, x.ref)
+				probe := x.outbound()
+				if probe.Path != tc.want || probe.dcid != "cl" || len(probe.challenge) != 8 || probe.ordinary {
+					t.Fatalf("first probe on %v to CID %q, want %v to cl", probe.Path.Peer, probe.dcid, tc.want.Peer)
+				}
+			})
+		}
+	}
+}
+
+func TestEndpointPortHandoffWithHeldInput(t *testing.T) {
+	x := newPortHandoff(t, 5000)
+	if at, ok := x.flight.NextDeadline(x.now); !ok || !at.Equal(x.now.Add(5*time.Second)) {
+		t.Fatal("initial idle deadline", at, ok)
+	}
+	var buf, scratch [1200]byte
+	x.now = x.now.Add(4 * time.Second)
+	draft, wire := appPrepare(t, x.flight, buf[:], x.now)
+	target := appPublish(t, draft, x.now)
+
+	// This receipt is timely only if the outstanding send succeeds.
+	x.now = x.now.Add(2 * time.Second)
+	if err := x.flight.OpenPacket(scratch[:], x.packet("pa", byte(zqic.FramePing)), 3, x.now); err != nil {
+		t.Fatal(err)
+	}
+	var err error
+	x.ref, err = x.ep.Adopt(endpointPath(), x.flight)
+	if err != nil {
+		t.Fatal(err)
+	}
+	appSent(t, target, len(wire))
+	next := portPath(4000)
+	x.ingress(next, x.packet("pa", byte(zqic.FramePing)), x.ref)
+	probe := x.outbound()
+	if probe.Path != next || probe.dcid != "cl" || len(probe.challenge) != 8 {
+		t.Fatal("probe after the held packet was admitted", probe)
+	}
+}
+
 func TestEndpointPortAdoptsPendingResponse(t *testing.T) {
 	x := &routedCIDTest{t: t, now: time.Unix(100, 0), nextPN: 1}
 	x.flight = routedFlight(t, zqic.ServerRole, "aa", "pp", 0, nil)

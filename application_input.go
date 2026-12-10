@@ -160,6 +160,10 @@ func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigi
 		}
 		return nil
 	}
+	// Endpoint.Adopt can run while this packet awaits a send result.
+	if c.route.ep == nil && pn == c.PNState.LargestRecv {
+		f.handoffCIDSeq = origin.localSeq
+	}
 	if f.tx.idle.needsResult(now) {
 		e := &f.early
 		e.pn, e.origin, e.at, e.idleWait = pn, origin, now, true

@@ -191,20 +191,24 @@ func TestEndpointRetiresUnusedPreferredAddressCID(t *testing.T) {
 	appSent(t, appPublish(t, out.PreparedDatagram, x.now), out.Size)
 }
 
+func handoffServer(t *testing.T, local zqic.TransportParams) *zqic.ApplicationFlight {
+	t.Helper()
+	client := appParams()
+	client.InitialSourceCID = []byte("cl")
+	cfg := appConfig(t, zqic.ServerRole, local, client, nil)
+	cfg.PeerCID, _ = zqic.NewConnID(client.InitialSourceCID)
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return f
+}
+
 func TestServerPreferredCIDHandoff(t *testing.T) {
 	token := [16]byte{1}
 	newServer := func(t *testing.T, source string) *zqic.ApplicationFlight {
 		t.Helper()
-		local := peerPreferredParams(t, source, token)
-		client := appParams()
-		client.InitialSourceCID = []byte("cl")
-		cfg := appConfig(t, zqic.ServerRole, local, client, nil)
-		cfg.PeerCID, _ = zqic.NewConnID(client.InitialSourceCID)
-		f, err := zqic.NewApplicationFlight(cfg)
-		if err != nil {
-			t.Fatal(err)
-		}
-		return f
+		return handoffServer(t, peerPreferredParams(t, source, token))
 	}
 	now := time.Unix(100, 0)
 	for _, tc := range []struct {
