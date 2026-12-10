@@ -58,7 +58,8 @@ func (c *Conn) writeAutoACK(am *AckManager, subject uint64, pathACK bool, now ti
 		return false
 	}
 	if d := c.builder.draft; d != nil {
-		d.autoACK, d.ackEpoch, d.ackLargest = true, am.revision, af.LargestAcked
+		d.autoACK = true
+		d.afterACK.largestAckedPN = af.LargestAcked
 	} else {
 		if !pathACK {
 			// The written ordinary ACK supersedes the queued snapshot.

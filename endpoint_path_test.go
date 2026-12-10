@@ -33,6 +33,7 @@ type portPacket struct {
 	dcid       string
 	challenge  []byte
 	response   []byte
+	datagram   []byte
 	largestACK int64
 	ackDelay   uint64
 	ordinary   bool
@@ -40,8 +41,13 @@ type portPacket struct {
 
 func (x *routedCIDTest) outbound() portPacket {
 	x.t.Helper()
+	return x.outboundWithLimit(1200)
+}
+
+func (x *routedCIDTest) outboundWithLimit(limit int) portPacket {
+	x.t.Helper()
 	var wire [1200]byte
-	out, err := x.ep.Prepare(wire[:], x.now)
+	out, err := x.ep.Prepare(wire[:limit], x.now)
 	if err != nil || !out.Eligible() {
 		x.t.Fatal("prepare", out, err)
 	}
@@ -76,6 +82,8 @@ func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now
 			if f.Type == zqic.FrameACK {
 				p.largestACK = int64(f.LargestAcked)
 				p.ackDelay = f.AckDelay
+			} else if f.Type == zqic.FrameDatagram || f.Type == zqic.FrameDatagramLen {
+				p.datagram = bytes.Clone(f.ParsedFrame().Data)
 			}
 		}
 		b = b[n:]
@@ -543,7 +551,7 @@ func TestEndpointPortDelayedACKAllowance(t *testing.T) {
 			if err := x.flight.QueueDatagram(make([]byte, spend-overhead-2)); err != nil {
 				t.Fatal(err)
 			}
-			data := x.outbound()
+			data := x.outboundWithLimit(spend)
 			if data.Size != spend || data.Path != next {
 				t.Fatal("send to new port", data.Size, data.Path)
 			}
@@ -710,7 +718,7 @@ func TestEndpointPortProbeAllowance(t *testing.T) {
 			if err := x.flight.QueueDatagram(make([]byte, spend-overhead-2)); err != nil {
 				t.Fatal(err)
 			}
-			out := x.outbound()
+			out := x.outboundWithLimit(spend)
 			if out.Size != spend || out.Path != next {
 				t.Fatal("send to new port", out.Size, spend, out.Path)
 			}

@@ -8,6 +8,7 @@ import (
 	"bytes"
 	"errors"
 	"io"
+	"slices"
 	"testing"
 	"time"
 
@@ -162,8 +163,11 @@ func TestStopReadLossAndPeerReset(t *testing.T) {
 			var wire [1200]byte
 			p, data := appPrepare(t, f, wire[:], now)
 			first, frames := stopFrames(t, keys, data, now)
-			if len(frames) == 0 || frames[len(frames)-1].Type != zqic.FrameStopSending {
-				t.Fatal(frames)
+			isStop := func(fr zqic.Frame) bool {
+				return fr.Type == zqic.FrameStopSending && fr.StreamID == id && fr.ErrorCode == 91
+			}
+			if !slices.ContainsFunc(frames, isStop) {
+				t.Fatal("missing STOP_SENDING", frames)
 			}
 			appSent(t, appPublish(t, p, now), len(data))
 			for range 3 {
@@ -180,11 +184,7 @@ func TestStopReadLossAndPeerReset(t *testing.T) {
 			}
 			p, data = appPrepare(t, f, wire[:], now)
 			retry, frames := stopFrames(t, keys, data, now)
-			stop := false
-			for _, fr := range frames {
-				stop = stop || fr.Type == zqic.FrameStopSending && fr.StreamID == id && fr.ErrorCode == 91
-			}
-			if !stop || retry <= first+3 {
+			if !slices.ContainsFunc(frames, isStop) || retry <= first+3 {
 				t.Fatal("renumbered stop", retry, frames)
 			}
 			a := appPublish(t, p, now)

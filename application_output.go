@@ -21,8 +21,7 @@ type applicationDraft struct {
 	pn                              int64
 	grants                          [12]creditGrant // eight stream byte limits and four connection limits
 	nGrants                         int
-	ackEpoch                        uint64
-	ackLargest                      int64
+	afterACK                        ackEpoch
 	largestCID                      uint64
 	autoACK, manualACK              bool
 	datagrams                       uint8 // stable queue positions until settlement
@@ -131,6 +130,10 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 			budget = 0
 		}
 		d.eliciting = c.buildValidatedPayload(0, now, budget, canTrack) || d.probe
+		// A pending ACK can use space left by ordinary output before its timer fires.
+		if d.eliciting && !d.autoACK && !d.manualACK && c.AckMgr.pending > 0 && c.builder.Remaining() > 0 {
+			c.writeAutoACK(c.AckMgr, 0, false, now)
+		}
 		f.tx.paceWait = f.tx.paceWait || deferred && c.Scheduler.pendingData()
 	}
 	payload := c.builder.Written()
@@ -148,6 +151,9 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 		return PreparedDatagram{}, 0, err
 	}
 	c.nextPacketNumber(nil)
+	if d.autoACK {
+		c.AckMgr.afterSeal = &d.afterACK
+	}
 	f.tx.closing, f.tx.levels = f.closing, 1<<PNSpaceApplication
 	return f.tx.prepare(len(wire), d.eliciting, now), len(wire), nil
 }
@@ -189,6 +195,7 @@ func (f *ApplicationFlight) sendInterval(size int) time.Duration {
 
 func (f *ApplicationFlight) abandonSend() {
 	d := &f.draft
+	f.conn.AckMgr.afterSeal = nil
 	if !f.conn.closing() {
 		f.skipped.add(d.pn)
 		// The packet was never observable. Reopen obligations still carried
@@ -248,11 +255,8 @@ func (f *ApplicationFlight) commitSend(at time.Time, written int) {
 		s.ack.pending = false
 	}
 	if d.autoACK {
-		a := c.AckMgr
-		if a.revision == d.ackEpoch {
-			a.ACKSent(at)
-		}
-		a.largestAckedPN = d.ackLargest // later, non-eliciting input can extend the history
+		c.AckMgr.ackEpoch = d.afterACK
+		c.AckMgr.afterSeal = nil
 	}
 	if d.datagrams != 0 {
 		keep := 0
@@ -362,6 +366,7 @@ func (f *ApplicationFlight) beginRetirement(now time.Time, cause error, code uin
 
 func (f *ApplicationFlight) retireRecovery() {
 	c := f.conn
+	c.AckMgr.afterSeal = nil
 	c.Tracker = SentPacketTracker{}
 	c.Congestion.bytesInFlight, c.Congestion.limitedFlight = 0, 0
 	c.lossArmed, f.probe, f.early.n = false, false, 0

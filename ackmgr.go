@@ -12,6 +12,14 @@ const maxLocalACKRanges = 32
 // The largest encoded inline prefix must fit Frame.ackExtraOffset.
 const _ uint16 = 4*8 + (maxLocalACKRanges-1)*2*8
 
+// An epoch counts ACK work since the report ending at largestAckedPN.
+type ackEpoch struct {
+	largestAckedPN int64
+	pending        int64
+	epochStart     time.Time // receive time of the first pending packet
+	immediateACK   bool      // explicit request or reordering trigger
+}
+
 // AckManager tracks received packets and when to generate ACK frames, using
 // RFC 9000 defaults or draft-ietf-quic-ack-frequency-14 policy. The caller
 // serializes access and supplies authenticated, eligible packets from one
@@ -26,29 +34,26 @@ type AckManager struct {
 	localSeq  uint64 // next sequence number for outgoing ACK_FREQUENCY
 	remoteSeq uint64 // next acceptable incoming ACK_FREQUENCY sequence
 
-	// Tracking
-	revision     uint64    // changes on new acknowledgment work
-	pending      int64     // ack-eliciting packets since last ACK
-	epochStart   time.Time // time of first ack-eliciting packet in current epoch
-	immediateACK bool      // explicit request or reordering trigger
+	// Both epochs use the same received ranges while a sealed ACK awaits its send result.
+	ackEpoch
+	afterSeal *ackEpoch // epoch that survives a full send of the outstanding ACK
 
 	// Reordering detection
-	largestRecvPN  int64 // largest received ack-eliciting packet number
-	largestAckedPN int64 // largest packet number reported in an ACK
-	recvRanges     [maxLocalACKRanges]ResolvedRange
-	recvRangeTime  [maxLocalACKRanges]time.Time
-	nRecvRanges    int
+	largestRecvPN int64 // largest received ack-eliciting packet number
+	recvRanges    [maxLocalACKRanges]ResolvedRange
+	recvRangeTime [maxLocalACKRanges]time.Time
+	nRecvRanges   int
 }
 
 // NewAckManager creates an ACK manager with RFC 9000 defaults:
 // threshold=1 (ACK after more than one packet), maxAckDelay=25ms.
 func NewAckManager() *AckManager {
 	return &AckManager{
-		threshold:      1,
-		maxAckDelay:    25 * time.Millisecond,
-		reordering:     1,
-		largestRecvPN:  -1,
-		largestAckedPN: -1,
+		threshold:     1,
+		maxAckDelay:   25 * time.Millisecond,
+		reordering:    1,
+		largestRecvPN: -1,
+		ackEpoch:      ackEpoch{largestAckedPN: -1},
 	}
 }
 
@@ -61,23 +66,26 @@ func (am *AckManager) OnPacketReceived(pn int64, ackEliciting bool, now time.Tim
 	if !am.recordRecvRange(pn, now) || !ackEliciting {
 		return
 	}
-	am.revision++
-	am.pending++
-	if am.pending == 1 {
-		am.epochStart = now
-	}
-
-	if pn > am.largestRecvPN {
-		am.largestRecvPN = pn
-	}
-	if am.reordering > 0 && am.ackOnReordering(pn) {
-		am.immediateACK = true
+	am.largestRecvPN = max(am.largestRecvPN, pn)
+	am.recordEliciting(&am.ackEpoch, pn, now)
+	if am.afterSeal != nil {
+		am.recordEliciting(am.afterSeal, pn, now)
 	}
 }
 
-func (am *AckManager) ackOnReordering(pn int64) bool {
+func (am *AckManager) recordEliciting(e *ackEpoch, pn int64, now time.Time) {
+	if e.pending == 0 {
+		e.epochStart = now
+	}
+	e.pending++
+	if !e.immediateACK && am.reordering > 0 && am.ackOnReordering(pn, e.largestAckedPN) {
+		e.immediateACK = true
+	}
+}
+
+func (am *AckManager) ackOnReordering(pn, largestAckedPN int64) bool {
 	threshold := int64(am.reordering)
-	reportedMissing := am.largestAckedPN - threshold
+	reportedMissing := largestAckedPN - threshold
 	if pn <= reportedMissing {
 		return true
 	}
@@ -128,8 +136,10 @@ func (am *AckManager) ACKSent(now time.Time) {
 
 // OnImmediateACK handles receipt of an IMMEDIATE_ACK frame.
 func (am *AckManager) OnImmediateACK() {
-	am.revision++
 	am.immediateACK = true
+	if am.afterSeal != nil {
+		am.afterSeal.immediateACK = true
+	}
 }
 
 // OnAckFrequency processes an incoming ACK_FREQUENCY frame.

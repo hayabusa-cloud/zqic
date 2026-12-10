@@ -8,6 +8,7 @@ import (
 	"testing"
 	"time"
 
+	"code.hybscloud.com/iox"
 	"code.hybscloud.com/zqic"
 )
 
@@ -247,6 +248,167 @@ func TestQueuedACKAtShortBudget(t *testing.T) {
 	}
 	if out, pn := c.Tick(now); out != nil || pn != -1 {
 		t.Fatalf("superseded ACK returned %x, packet %d", out, pn)
+	}
+}
+
+func TestEndpointACKSendResult(t *testing.T) {
+	for _, result := range []string{"full send", "exact retry", "abandon"} {
+		t.Run(result, func(t *testing.T) {
+			x := newRoutedCIDTest(t, 2)
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			p := x.outbound()
+			if p.largestACK != 1 {
+				t.Fatalf("first ACK covers %d, want 1", p.largestACK)
+			}
+			attempt := appPublish(t, p.PreparedDatagram, x.now)
+			x.now = x.now.Add(3 * time.Millisecond)
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			due := x.now.Add(25 * time.Millisecond)
+			if result != "full send" {
+				retry, err := attempt.Release(zqic.DatagramUnsent, 0)
+				if err != nil || !retry.Eligible() {
+					t.Fatal("retry", err)
+				}
+				p.PreparedDatagram = retry
+			}
+			x.now = x.now.Add(4 * time.Millisecond)
+			x.open("aa", x.ref, nil, byte(zqic.FramePadding))
+			paddingAt := x.now
+			switch result {
+			case "full send":
+				appSent(t, attempt, p.Size)
+			case "exact retry":
+				x.sent(p)
+			case "abandon":
+				if err := p.Abandon(); err != nil {
+					t.Fatal(err)
+				}
+				due = x.now
+			}
+			if at, ok := x.ep.Service(x.now, true); !ok || !at.Equal(due) {
+				t.Fatalf("ACK deadline %v, %t; want %v", at, ok, due)
+			}
+			if due.After(x.now) {
+				var wire [1200]byte
+				if _, err := x.ep.Prepare(wire[:], due.Add(-time.Nanosecond)); err != iox.ErrWouldBlock {
+					t.Fatalf("Prepare before deadline returned %v", err)
+				}
+			}
+			x.now = due
+			next := x.outbound()
+			wantDelay := uint64(due.Sub(paddingAt).Microseconds()) >> 3
+			if next.largestACK != 3 || next.ackDelay != wantDelay {
+				t.Fatalf("next ACK covers %d, delay %d; want 3, %d", next.largestACK, next.ackDelay, wantDelay)
+			}
+			x.sent(next)
+			if at, ok := x.ep.Service(x.now, true); ok {
+				t.Fatalf("unexpected deadline after final send: %v", at)
+			}
+		})
+	}
+}
+
+func TestEndpointACKInputBeforePublication(t *testing.T) {
+	const noDeadline = -1
+	for _, tc := range []struct {
+		name      string
+		second    int
+		later     []int
+		wantDelay time.Duration
+	}{
+		{"reported gap", 2, []int{3}, 25 * time.Millisecond},
+		{"fill reported gap", 2, []int{1}, 0},
+		{"new gap", 1, []int{3}, 0},
+		{"two new packets", 1, []int{2, 3}, 0},
+		{"duplicate", 1, []int{1}, noDeadline},
+		{"padding only", 1, []int{4}, noDeadline},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := newRoutedCIDTest(t, 2)
+			var packets [5][]byte
+			for i := range packets[:4] {
+				packets[i] = x.packet("aa", byte(zqic.FramePing))
+			}
+			packets[4] = x.packet("aa", byte(zqic.FramePadding))
+			x.ingress(endpointPath(), packets[0], x.ref)
+			x.ingress(endpointPath(), packets[tc.second], x.ref)
+			p := x.outbound()
+			x.now = x.now.Add(time.Millisecond)
+			for _, pn := range tc.later {
+				x.ingress(endpointPath(), packets[pn], x.ref)
+			}
+			x.sent(p)
+			at, ok := x.ep.Service(x.now, true)
+			if tc.wantDelay == noDeadline {
+				if ok {
+					t.Fatalf("unexpected ACK deadline %v", at)
+				}
+				return
+			}
+			if want := x.now.Add(tc.wantDelay); !ok || !at.Equal(want) {
+				t.Fatalf("ACK deadline %v, %t; want %v", at, ok, want)
+			}
+		})
+	}
+}
+
+func TestEndpointACKChallengeDuringSend(t *testing.T) {
+	x := routedCIDRole(t, zqic.ServerRole, 2)
+	x.open("aa", x.ref, nil, byte(zqic.FramePing))
+	x.open("aa", x.ref, nil, byte(zqic.FramePing))
+	p := x.outbound()
+	attempt := appPublish(t, p.PreparedDatagram, x.now)
+	x.now = x.now.Add(time.Millisecond)
+	x.open("aa", x.ref, nil, append([]byte{byte(zqic.FramePathChallenge)}, "original"...)...)
+	appSent(t, attempt, p.Size)
+	// Only the ACK fits. The challenge on the active path makes it due now.
+	ack := x.outboundWithLimit(28)
+	if ack.largestACK != 2 || len(ack.response) != 0 {
+		t.Fatal("ACK after PATH_CHALLENGE", ack)
+	}
+	x.sent(ack)
+}
+
+func TestEndpointPendingACKWithDatagram(t *testing.T) {
+	for _, tc := range []struct {
+		name        string
+		capacity    int
+		peerLimit   uint64
+		wantLargest int64
+	}{
+		{"exact fit", 31, 1200, 0}, // 23-byte protection overhead, three-byte DATAGRAM, five-byte ACK
+		{"one byte short", 30, 1200, -1},
+		{"lengthless DATAGRAM", 1200, 2, -1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			peer := appParams()
+			peer.InitialSourceCID = []byte("pp")
+			peer.MaxDatagramFrameSize = tc.peerLimit
+			x := routedPeer(t, zqic.ClientRole, peer)
+			x.open("aa", x.ref, nil, byte(zqic.FramePing))
+			if err := x.flight.QueueDatagram([]byte("x")); err != nil {
+				t.Fatal(err)
+			}
+			out := x.outboundWithLimit(tc.capacity)
+			if string(out.datagram) != "x" || out.largestACK != tc.wantLargest {
+				t.Fatalf("DATAGRAM %q, largest ACK %d, want x and %d", out.datagram, out.largestACK, tc.wantLargest)
+			}
+			x.sent(out)
+			x.now = x.now.Add(25 * time.Millisecond)
+			if tc.wantLargest < 0 {
+				p := x.outbound()
+				if p.largestACK != 0 {
+					t.Fatal("missing deferred ACK", p)
+				}
+				x.sent(p)
+			} else {
+				var wire [1200]byte
+				if _, err := x.ep.Prepare(wire[:], x.now); err != iox.ErrWouldBlock {
+					t.Fatalf("Prepare after piggybacked ACK returned %v", err)
+				}
+			}
+		})
 	}
 }
 
