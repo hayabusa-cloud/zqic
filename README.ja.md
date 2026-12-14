@@ -8,11 +8,21 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-`zqic` は `urex` のイベントループ上で QUIC クライアントとサーバーを動かします。Linux の io_uring を使い、1 つの UDP ソケットで複数の接続を扱えます。要求と応答には信頼性のあるストリームを、次の更新で置き換えられる位置情報には QUIC DATAGRAM を使えます。[urex ランタイム](https://pkg.go.dev/code.hybscloud.com/urex)
+`zqic` は [urex](https://pkg.go.dev/code.hybscloud.com/urex) のイベントループ上で QUIC v1 クライアントとサーバーを動かします。1 つの UDP ソケットを複数の接続で共有し、1 つの goroutine が TLS 1.3、パケットの送受信、タイムアウトを処理します。要求と応答には信頼性のあるストリームを使います。プレイヤーの位置のように次の更新で置き換えられるデータは、同じ接続で QUIC DATAGRAM を使って送れます。
 
-## urex で QUIC サーバーを動かす
+## インストール
 
-次の 2 つのコードを順につなげると `func serve(ctx context.Context, serverTLS *tls.Config) error` の本体になります。`serverTLS` に静的な ECDSA または Ed25519 証明書を設定し、`NextProtos` に `[]string{"example/1"}` を指定します。まず、サービスをランタイムに組み込み、`code.hybscloud.com/sock` でループバックアドレスにソケットをバインドします。
+```sh
+go get code.hybscloud.com/zqic
+```
+
+Go 1.27 以降を使用してください。urex サービスは io_uring を有効にした Linux 6.18 以降で動作し、amd64、arm64、riscv64、loong64 に対応しています。arm64 の既定のビルドには FEAT_LSE2 が必要です。既定のリング用に 64 MiB のメモリをロックできるようにしてください。
+
+## urex で接続を 1 件受け付ける
+
+このサーバーは `127.0.0.1:4433` で接続を待ち受け、合意したアプリケーションプロトコルを表示して終了します。次の 2 つのコードブロックを順につなげると `func serve(ctx context.Context, cert tls.Certificate) error` の本体になります。ECDSA または Ed25519 の証明書とその秘密鍵を渡してください。
+
+`svc.Middleware()` を一度だけ組み込み、[sock](https://pkg.go.dev/code.hybscloud.com/sock) で UDP ソケットをバインドします。`BindFD` が成功すると、ランタイムの終了処理が完了するまでサービスがソケットを所有します。`Wake` を含むサービスのすべてのメソッドは、urex を駆動する goroutine から呼び出します。
 
 ```go
 runCtx, fail := context.WithCancelCause(ctx)
@@ -46,13 +56,16 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-`BindFD` が成功すると、ランタイムが終了するまでサービスがソケットを所有します。イベントループに入る前に `PrepareOpening` を呼びます。`Accept` は次のクライアントのために接続枠を 1 つ確保し、`rt.Run` が TLS ハンドシェイクを進めます。
+イベントループを開始する前にハンドシェイクを準備します。`Accept` が成功すると、サービスは準備済みのリソースを引き取り、接続枠を 1 つ確保します。ハンドシェイクは `rt.Run` が進めます。
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
-	TLS:  serverTLS,
+	TLS: &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"example/1"},
+	},
 	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
@@ -75,13 +88,13 @@ fmt.Println(protocol)
 return nil
 ```
 
-クライアントにサーバー証明書の認証局と証明書に合ったサーバー名を設定し、ALPN の候補に `example/1` を加えて `127.0.0.1:4433` に接続します。ハンドシェイクが成功すると、サーバーは `example/1` と表示して終了します。クライアントが `different/1` だけを提示した場合、`OnError` が実行コンテキストをキャンセルし、`serve` が TLS エラーを返します。
+クライアントにサーバー名と信頼するルート証明書のプールを設定し、ALPN の候補に `example/1` を加えます。成功するとサーバーは `example/1` と表示します。クライアントが `different/1` だけを提示した場合は、`OnError` が実行をキャンセルし、`serve` が TLS エラーを返します。
 
-複数の接続を扱うサーバーでは、1 つの接続の確立に失敗しても他の接続の処理を続けられます。`OnError` が受け取る `ConnRef` で対象の接続を識別します。`Capacity` は同時に扱う接続数に合わせ、新しいクライアントごとに `Accept` を 1 回ずつ準備します。`ConnRef` がゼロ値なら、UDP の入出力を継続できないエラーです。クライアント側では `ClientRole` を指定し、ローカルアドレスと接続先アドレスを `Dial` に渡します。別のコンポーネントで認証済みの接続を引き継ぐには `Adopt` を使います。 [クライアントとサーバーの設定](transport.md#running-on-urex)
+複数のクライアントを扱う場合は、ループを止めずにクライアントごとにハンドシェイクを準備して `Accept` を呼びます。受け付け待ちの枠と使用中の接続枠の合計には `Capacity` が適用されます。接続ごとのエラーは `OnError` に渡される `ConnRef` で識別できます。ゼロ値の場合は UDP の入出力を継続できません。クライアント側では `ClientRole` と `Dial` を使います。認証済みの接続を引き継ぐには `Adopt` を使います。[クライアントとサーバーの設定](transport.md#running-on-urex)
 
 ## バッファが埋まったときの応答の書き込み
 
-ハンドシェイク後も動作を続けるサーバーでは、`OnEstablished` 内で `flight, ok := ref.Flight()` を呼びます。`ok` が `true` なら、次の関数で応答用の単方向ストリームを開き、そのライターを取得できます。
+上のサーバー例で `OnEstablished` の第 1 引数に `ref` という名前を付け、`rt.Stop()` を `flight, ok := ref.Flight()` に置き換えます。`ok` が `true` なら、イベントループ上で次の関数を呼んで応答用の単方向ストリームを開きます。戻り値は `(zqic.StreamWriter, error)` です。
 
 ```go
 stream, err := flight.OpenUniStream()
@@ -91,45 +104,70 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
-この関数が `zqic.ErrStreamLimit` を返した場合は、[`StreamAvailable`](transport.md#waiting-for-a-stream) を使うと、相手が新たな単方向ストリームの作成を許可した時点で再試行できます。受信側では、[`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) を使って、相手が同時に開けるストリームを 1 本に制限できます。
-
-返されたライターを `w` として保持します。`abcdef` を送るには `session.mayReply` の初期値を `true` にします。イベントループは書き込みを試みるたびにこの値を確認します。
+返された `w` を使い、`"ok"` の先頭に長さを表す 4 バイトのビッグエンディアン値を付けて送ります。アプリケーションの状態 `session` はイベントループだけが扱います。`session.mayReply` の初期値は `true` とし、サービスが書き込みを試みるたびにその値を確認します。
 
 ```go
+data := []byte{0, 0, 0, 2, 'o', 'k'}
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
+	if err == nil || err == zqic.ErrAppendDenied {
+		session.closeErr = w.CloseWrite()
+	}
 }
-return svc.Append(w, []byte("abcdef"), grant, done)
+return svc.Append(w, data, grant, done)
 ```
 
-`Append` が `nil` を返したら、要求はサービスが引き受けています。`done` が呼ばれるまでデータを変更せずに保持します。`OpeningConfig.StreamSendBufferSize` が `4` なら、最初の書き込みでは `abcd` までを受理できます。空きができた時点でも許可が有効なら、`done` は受理したバイト数に `6`、エラーに `nil` を記録します。4 バイトを受理した後でアプリケーションが許可を取り消した場合は、イベントループ上で `svc.Wake()` を呼びます。この場合、`done` には `4` と `zqic.ErrAppendDenied` が渡されます。
+`Append` が `nil` を返したら、`done` が呼ばれるまでデータを変更せずに保持します。`OpeningConfig.StreamSendBufferSize` を `4` に設定すると、空のバッファがヘッダーだけでいっぱいになります。
 
-この数はローカルで受理されたバイト数です。同じ書き込みハンドルで別の要求を処理中の場合や、書き込みキューが満杯の場合、`Append` はすぐに `iox.ErrWouldBlock` を返します。空きができたら、同じ `w` で要求全体を再試行します。`done` が呼ばれるのは要求が受理された場合だけです。`w.Write` を直接呼んだ場合は、戻り値のバイト数を使って `data[n:]` から再開します。 [許可を確認する書き込み](service_write_linux.go) · [iox による書き込みの再開](transport.md#resuming-a-write-with-iox)
+- 許可が引き続き有効なら、確認応答（ACK）で空きができた時点で `"ok"` を受け付け、サービスが `done(6, nil)` を呼びます。
+- ペイロードの書き込みを待つ間に許可を取り消すには、イベントループ上で `session.mayReply` を `false` に変更し、`svc.Wake()` を呼びます。サービスは `done(4, zqic.ErrAppendDenied)` を呼びます。ヘッダーは相手に届くことがあります。
 
-## メッセージを受信する
+`n` はヘッダーを含め、ローカルで受け付けたバイト数です。どちらの場合も `w.CloseWrite()` でその位置をストリームの末尾にします。次の応答が送信を取りやめたメッセージの続きとして読まれないように、新しいストリームで送ります。
 
-ストリーム上のバイトは送信順に届きます。`sess` のメッセージをどう区切るかはアプリケーションが決めます。たとえば、各メッセージの先頭にバイト数を付ける方法があります。`StreamReader.Peek` が返すデータは最大 2 つのスライスに分かれます。使う部分をデコードまたはコピーし、そのバイト数だけ `Consume(n)` で読み進めます。メッセージ全体がそろった時点で受信側の処理を再開します。相手が要求を処理したことを確認したい場合は、その応答を待ちます。 [ストリームの読み取り](transport.md#receive-grants-and-stream-retirement)
+ライターが使用中の場合やキューが満杯の場合、`Append` は `iox.ErrWouldBlock` を返し、`done` は呼ばれません。空きができたら同じ `w` で要求全体を再試行します。`w.Write(data)` が `n, iox.ErrWouldBlock` を返した場合は、残りの `data[n:]` だけを再試行します。[許可を確認する書き込み](transport.md#guarded-stream-writes) · [iox による書き込みの再開](transport.md#resuming-a-write-with-iox)
 
-先頭に長さを付けたメッセージの送信を途中で取りやめる場合は、`w.CloseWrite()` を呼び、次のメッセージを新しいストリームで送ります。同じストリームを使うと、受信側は次のメッセージのバイトを前のメッセージの続きとして読むことがあります。受信側では、FIN の時点でメッセージが未完成なら破棄します。
+## 長さを先頭に付けたメッセージを読む
 
-DATAGRAM は 1 つのメッセージの境界を保ち、ベストエフォートで配送されます。相手が `MaxDatagramFrameSize` を通知したら、`flight.MaxDatagramPayload()` で上限を確認し、`flight.QueueDatagram(data)` で更新を丸ごとキューに入れます。成功するとペイロードはコピーされるので、送信元のバッファはすぐに再利用できます。 [DATAGRAM の上限とキューの戻り値](transport.md#unreliable-datagrams)
+QUIC はストリームごとにバイトを送信順に届けます。`OpeningConfig.OnReadable` で受け取ったリーダーを `func readLength(r zqic.StreamReader) (uint32, error)` に渡します。4 バイトのヘッダーが受信リングの末尾と先頭に分かれている場合は、`Peek` が返す 2 つのスライスから読み取ります。
 
-## インストールと実行例
+```go
+if err := r.Readable(4); err != nil {
+	return 0, err
+}
+first, second, err := r.Peek()
+if err != nil {
+	return 0, err
+}
+var header [4]byte
+n := copy(header[:], first)
+copy(header[n:], second)
+return binary.BigEndian.Uint32(header[:]), r.Consume(4)
+```
 
-このモジュールには Go 1.27 以降が必要です。urex サービスは io_uring を有効にした Linux 6.18 以降で動作します。arm64 の既定ビルドには FEAT_LSE2 が必要です。この例の既定のリングには 64 MiB のメモリをロックできるようにしてください。
+`Readable(4)` が `iox.ErrWouldBlock` を返したら、イベントループに制御を戻します。ヘッダーがそろうかストリームが終了したら、`OnReadable` で読み取りを再試行します。待つだけでは受信枠は増えません。ストリームと接続の両方に 4 バイト分の受信枠が必要です。
+
+ペイロードの長さ（この例では `2`）を記録し、すぐに `Peek` を呼びます。すでにペイロードが届いている場合があります。借用した読み取り専用スライスから各断片をデコードまたはコピーしてから、`Consume(n)` で処理したバイト数だけ読み進めます。`iox.ErrWouldBlock` が返るかストリームが終了するまで繰り返します。ヘッダーやペイロードがそろう前に `io.EOF` が返ったら、残りのバイトを読み捨て、そのメッセージを破棄します。[ストリームの読み取り](transport.md#receive-grants-and-stream-retirement)
+
+## 同時に開けるストリーム数を制限する
+
+- `OpenUniStream` が `zqic.ErrStreamLimit` を返したら、[`flight.StreamAvailable(zqic.StreamUni, wake)`](transport.md#waiting-for-a-stream) を呼びます。戻り値が `nil` ならすぐに再試行します。`iox.ErrWouldBlock` なら、相手が上限を引き上げたときに `wake` 内で再試行します。
+- 相手が開始する単方向ストリームを一度に 1 本だけ受け付けるには、`p := zqic.DefaultTransportParams()` でパラメーターを初期化します。`InitialMaxStreamsUni` はゼロのままにし、`InitialMaxStreamDataUni` と `InitialMaxData` の両方にヘッダーを受信できるだけの枠を設定します。`OpeningConfig.Params` に `&p` を渡し、`OnEstablished` で [`flight.SetPeerStreamWindow(zqic.StreamUni, 1)`](transport.md#limiting-incoming-streams) を呼びます。FIN の後も最後の 1 バイトを保持している間は、次のストリームを開けません。ウィンドウを縮小しても、すでに相手に与えた枠は有効です。
+
+## DATAGRAM を送る
+
+各 DATAGRAM は 1 件のメッセージを運び、途中で失われることがあります。受信するには `OpeningConfig.Params` の `MaxDatagramFrameSize` に正の値を設定します。`Params` を指定すると既定のトランスポートパラメーターが置き換わるため、ストリーム数とバイト数の上限も設定してください。送信前に `limit, ok := flight.MaxDatagramPayload()` でサイズ上限と送信の可否を確認します。`flight.QueueDatagram(data)` が成功した時点でペイロードはコピー済みなので、バッファをすぐに再利用できます。[DATAGRAM の上限とキューの戻り値](transport.md#unreliable-datagrams)
+
+## 実行例とテスト
+
+リポジトリのルートで次のコマンドを実行します。最初のコマンドでは[ソケットの使用例](example_linux_test.go)と書き込み許可を確認するテストを実行します。`TestServiceFramedAppend` は、相手が最初のストリームでヘッダーだけを受け取り、次のストリームで完全なメッセージを受け取ることを確認します。2 番目は IPv4 と IPv6 での [TLS 相互認証、ストリーム、DATAGRAM](service_opening_linux_test.go) を検証します。最後のコマンドでは、ソケットがアイドル状態のときと、読み手が最後の 1 バイトを保持しているときの[ストリーム数の制御](service_linux_test.go)を確認します。
 
 ```sh
-go get code.hybscloud.com/zqic
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 ```
 
-`zqic` のチェックアウトで最初のコマンドを実行すると、ソケットの使用例と、書き込み許可を維持した場合・取り消した場合の両方を確認できます。2 番目のコマンドでは、IPv4 と IPv6 での相互認証、ストリームデータと DATAGRAM の交換に加え、サーバーが ALPN の一致しない接続を拒否した後も同じソケットで次のクライアントを受け入れられることを確認します。 [ソケットの実行例](example_linux_test.go) · [クライアントとサーバーのテスト](service_opening_linux_test.go)
-
-```sh
-go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
-```
-
-[検証](agents/verification.md) · [ベンチマークの再現](agents/verification.md#hosted-benchmarks) · [パケット保護](protection.md) · [MIT](LICENSE)
+[検証](agents/verification.md) · [ベンチマーク](agents/verification.md#hosted-benchmarks) · [パケット保護](protection.md) · [HTTP/3](http3.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)

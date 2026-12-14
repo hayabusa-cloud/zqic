@@ -353,6 +353,73 @@ func TestServiceGuardedAppend(t *testing.T) {
 	}
 }
 
+func TestServiceFramedAppend(t *testing.T) {
+	// One stream at a time. The first header spends all four bytes of credit.
+	params := appParams()
+	params.InitialMaxStreamsUni = 1
+	params.InitialMaxData, params.InitialMaxStreamDataUni = 4, 4
+	var sender *zqic.Service
+	allowed := true
+	var received [2][]byte
+	var finished int
+	p := newServicePairWithParams(t, "udp4", params, func(r zqic.StreamReader) {
+		for {
+			a, b, err := r.Peek()
+			if err == iox.ErrWouldBlock {
+				return
+			}
+			if err == io.EOF {
+				finished++
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			received[finished] = append(append(received[finished], a...), b...)
+			if err := r.Consume(len(a) + len(b)); err != nil {
+				t.Fatal(err)
+			}
+			// Both endpoints run on the same urex owner. Revoke before the ACK
+			// can make room for the payload in the sender's four-byte window.
+			if allowed && len(received[0]) == 4 {
+				allowed = false
+				if err := sender.Wake(); err != nil {
+					t.Fatal(err)
+				}
+			}
+		}
+	})
+	sender = p.ends[0]
+	setWindow(t, p.flights[1], zqic.StreamUni, 1)
+
+	send := func(data string, grant func(zqic.StreamWriter) bool, want int, wantErr error) {
+		w := p.writer(t)
+		err := sender.Append(w, []byte(data), grant, func(n int, err error) {
+			if n != want || err != wantErr {
+				t.Fatalf("stream %d accepted (%d, %v), want (%d, %v)", w.ID(), n, err, want, wantErr)
+			}
+			if err := w.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	const header = "\x00\x00\x00\x02"
+	send(header+"no", func(zqic.StreamWriter) bool { return allowed }, 4, zqic.ErrAppendDenied)
+	waitStream(t, p.flights[0], zqic.StreamUni, func() {
+		if finished != 1 || string(received[0]) != header {
+			t.Fatalf("replacement granted after %d streams, first bytes %q", finished, received[0])
+		}
+		send(header+"ok", nil, 6, nil)
+	})
+	p.pollUntil(t, func() bool { return finished == 2 })
+	if string(received[1]) != header+"ok" {
+		t.Fatalf("replacement through FIN = %q", received[1])
+	}
+}
+
 func TestServiceAppendWritable(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

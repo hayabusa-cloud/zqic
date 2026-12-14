@@ -4,7 +4,9 @@ Go callers use `code.hybscloud.com/zqic` for either role. On Linux, `Service` op
 
 ## Running on urex
 
-Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` when constructing the runtime, for example with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port. [Runnable socket example](example_linux_test.go)
+Create a `zqic.Service` with `NewService`. Set the connection capacity and local CID length in `ServiceConfig.EndpointConfig`. Mount `svc.Middleware()` once when constructing the runtime with `urex.NewRuntime(urex.Apply(handler, svc.Middleware()), opts)`. Make all service calls, including `svc.Wake()`, on the goroutine that drives urex.
+
+Call `svc.BindFD(fd)` with a bound UDP descriptor. Success transfers the descriptor to the service. Use `svc.LocalAddr()` to obtain the bound port. [Runnable socket example](example_linux_test.go)
 
 Use an exclusive UDP bind for each independent service on the same host. One service can handle many connections on its socket. If you deliberately share a local address and port across sockets, your routing must deliver each connection's packets to the service that owns it.
 
@@ -132,6 +134,8 @@ For length-prefixed messages, count every byte of the current message, including
 Queuing stream bytes, FIN, a DATAGRAM or other transport output on an adopted connection wakes its service. A retained reader can call `Consume` after both peers go idle. As the runtime is polled, the service advertises any new byte credit. Finishing a peer-initiated stream can also return a stream slot, even when neither byte limit changes.
 
 ### Closing a connection or the service
+
+To stop the whole runtime from a callback, call `rt.Stop()`. Once the callback returns, `rt.Run` drives shutdown. If you drive `rt.Poll()` yourself, keep polling or call `rt.Shutdown()` outside the callback. If `errors.Is(err, urex.ErrDrainTimeout)`, the runtime still owns resources. Retry `rt.Shutdown()` on the same goroutine.
 
 A connection close settles a parked append with its accepted byte count and the connection's first close cause. To settle a pending receive, keep the flight obtained at establishment and read its `CloseCause()` inside `OnConnectionClose`. An `ApplicationCloseError` carries the application protocol's code. A `TransportCloseError` carries a QUIC code. Both report whether the peer sent the close. The reason is borrowed for the callback. The cause remains available after retirement. [QUIC close code spaces](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.19)
 

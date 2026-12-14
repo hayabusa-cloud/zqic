@@ -8,11 +8,21 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
-`zqic` exécute des clients et des serveurs QUIC dans la boucle d’événements de `urex`. Grâce à io_uring sous Linux, un socket UDP peut desservir de nombreuses connexions. Utilisez un flux fiable pour une requête et sa réponse, ou un DATAGRAM QUIC pour une mise à jour de position que la suivante peut remplacer. [Moteur d’exécution urex](https://pkg.go.dev/code.hybscloud.com/urex)
+`zqic` exécute des clients et des serveurs QUIC v1 dans la boucle d’événements d’[urex](https://pkg.go.dev/code.hybscloud.com/urex). Une seule goroutine gère TLS 1.3, l’envoi et la réception des paquets ainsi que les échéances de plusieurs connexions sur un même socket UDP. Utilisez un flux fiable pour une requête et sa réponse. Sur la même connexion, vous pouvez envoyer la position d’un joueur dans un DATAGRAM QUIC si la prochaine mise à jour peut remplacer la précédente.
 
-## Un serveur QUIC avec urex
+## Installation
 
-Les deux blocs suivants forment le corps de `func serve(ctx context.Context, serverTLS *tls.Config) error`. Configurez `serverTLS` avec un certificat statique ECDSA ou Ed25519 et donnez à `NextProtos` la valeur `[]string{"example/1"}`. Commencez par rattacher le service au moteur d’exécution et ouvrir un socket sur l’interface de bouclage avec `code.hybscloud.com/sock`.
+```sh
+go get code.hybscloud.com/zqic
+```
+
+Utilisez Go 1.27 ou une version ultérieure. Le service urex fonctionne sous Linux 6.18 ou ultérieur avec io_uring activé sur amd64, arm64, riscv64 et loong64. La compilation par défaut pour arm64 nécessite FEAT_LSE2. Prévoyez 64 Mio de mémoire verrouillable pour l’anneau par défaut.
+
+## Accepter une connexion avec urex
+
+Ce serveur écoute sur `127.0.0.1:4433`, affiche le protocole applicatif négocié et s’arrête. Les deux blocs suivants forment le corps de `func serve(ctx context.Context, cert tls.Certificate) error`. Passez un certificat ECDSA ou Ed25519 accompagné de sa clé privée.
+
+Montez `svc.Middleware()` une seule fois et liez un socket UDP à l’adresse locale avec [sock](https://pkg.go.dev/code.hybscloud.com/sock). Si `BindFD` réussit, le service prend en charge le socket jusqu’à la fin de la procédure d’arrêt. Appelez toutes les méthodes du service, y compris `Wake`, depuis la goroutine qui pilote urex.
 
 ```go
 runCtx, fail := context.WithCancelCause(ctx)
@@ -46,13 +56,16 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-Si `BindFD` réussit, le service prend en charge le socket jusqu’à l’arrêt du moteur d’exécution. Appelez `PrepareOpening` avant d’entrer dans la boucle d’événements. `Accept` réserve une place pour le prochain client et `rt.Run` assure la négociation TLS.
+Préparez la négociation avant de démarrer la boucle. Si `Accept` réussit, le service prend en charge les ressources préparées et réserve une place pour la connexion. `rt.Run` fait progresser la négociation.
 
 ```go
 var protocol string
 opening, err := zqic.PrepareOpening(zqic.OpeningConfig{
 	Role: zqic.ServerRole,
-	TLS:  serverTLS,
+	TLS: &tls.Config{
+		Certificates: []tls.Certificate{cert},
+		NextProtos:   []string{"example/1"},
+	},
 	OnEstablished: func(_ zqic.ConnRef, state zqic.PeerState) {
 		protocol = state.NegotiatedProtocol
 		rt.Stop()
@@ -75,13 +88,13 @@ fmt.Println(protocol)
 return nil
 ```
 
-Connectez un client à `127.0.0.1:4433` avec l’autorité de certification du serveur, le nom de serveur correspondant et `example/1` dans sa liste ALPN. Si la négociation aboutit, le serveur affiche `example/1` et s’arrête. Si le client propose uniquement `different/1`, `OnError` annule le contexte d’exécution et `serve` renvoie l’erreur TLS.
+Configurez le client avec le nom du serveur et un ensemble de certificats racines de confiance, puis ajoutez `example/1` à sa liste ALPN. Si la négociation aboutit, le serveur affiche `example/1`. Si le client propose uniquement `different/1`, `OnError` annule l’exécution et `serve` renvoie l’erreur TLS.
 
-Un serveur partagé peut continuer à traiter les autres connexions après l’échec d’une négociation. Le `ConnRef` transmis à `OnError` identifie la connexion concernée. Dimensionnez `Capacity` pour les connexions simultanées et préparez un appel à `Accept` par nouveau client. Une référence de valeur zéro signale une erreur définitive du service d’E/S UDP. Côté client, utilisez `ClientRole` et appelez `Dial` avec les adresses locale et distante. Pour reprendre une connexion authentifiée séparément, utilisez `Adopt`. [Configuration du client et du serveur](transport.md#running-on-urex)
+Pour servir plusieurs clients, laissez tourner la boucle et appelez `Accept` avec une nouvelle préparation pour chacun. La limite `Capacity` s’applique à l’ensemble des acceptations en attente et des connexions actives. Le `ConnRef` transmis à `OnError` permet de traiter les erreurs de chaque connexion séparément. Une référence de valeur zéro signale une erreur définitive du service d’E/S UDP. Les clients utilisent `ClientRole` et `Dial`. Pour reprendre une connexion déjà authentifiée, utilisez `Adopt`. [Configuration du client et du serveur](transport.md#running-on-urex)
 
-## Envoyer une réponse quand le tampon se remplit
+## Écrire une réponse quand le tampon se remplit
 
-Si le serveur continue de fonctionner après la négociation, récupérez la connexion avec `flight, ok := ref.Flight()` dans `OnEstablished`. Quand `ok` vaut `true`, cette fonction ouvre un flux unidirectionnel pour la réponse et renvoie l’objet qui permet d’y écrire.
+Dans l’exemple de serveur ci-dessus, nommez `ref` le premier paramètre de `OnEstablished` et remplacez `rt.Stop()` par `flight, ok := ref.Flight()`. Si `ok` vaut `true`, appelez cette fonction dans la boucle d’événements pour ouvrir un flux unidirectionnel de réponse. Elle renvoie `(zqic.StreamWriter, error)`.
 
 ```go
 stream, err := flight.OpenUniStream()
@@ -91,45 +104,70 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
-Si la fonction renvoie `zqic.ErrStreamLimit`, utilisez [`StreamAvailable`](transport.md#waiting-for-a-stream) pour réessayer dès que le pair autorise l’ouverture d’un autre flux unidirectionnel. Côté réception, [`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) permet de n’accepter qu’un flux à la fois.
-
-Conservez cet objet dans `w`. Pour envoyer `abcdef`, donnez à `session.mayReply` la valeur initiale `true`. La boucle d’événements vérifie cette autorisation avant chaque tentative d’écriture.
+Utilisez l’objet `w` pour envoyer `"ok"` précédé de sa longueur codée sur quatre octets en ordre réseau. Seule la boucle d’événements gère l’état de l’application `session`. Initialisez `session.mayReply` à `true`. Le service vérifie sa valeur avant chaque tentative d’écriture.
 
 ```go
+data := []byte{0, 0, 0, 2, 'o', 'k'}
 grant := func(zqic.StreamWriter) bool { return session.mayReply }
 done := func(n int, err error) {
 	session.accepted, session.writeErr = n, err
+	if err == nil || err == zqic.ErrAppendDenied {
+		session.closeErr = w.CloseWrite()
+	}
 }
-return svc.Append(w, []byte("abcdef"), grant, done)
+return svc.Append(w, data, grant, done)
 ```
 
-Si `Append` renvoie `nil`, le service prend en charge la demande. Conservez les octets intacts jusqu’à l’appel de `done`. Avec `OpeningConfig.StreamSendBufferSize` réglé à `4`, la première tentative peut accepter `abcd`. Si l’autorisation est toujours valable quand de la place se libère, `done` enregistre six octets acceptés et une erreur `nil`. Si l’application retire l’autorisation après quatre octets, appelez `svc.Wake()` depuis la boucle d’événements. `done` indique alors `4` et `zqic.ErrAppendDenied`.
+Si `Append` renvoie `nil`, conservez les octets intacts jusqu’à l’appel de `done`. Si `OpeningConfig.StreamSendBufferSize` vaut `4`, l’en-tête remplit à lui seul le tampon initialement vide.
 
-Le nombre obtenu est celui des octets acceptés localement. Si une écriture est déjà en cours sur ce flux ou si la file des écritures est pleine, `Append` renvoie immédiatement `iox.ErrWouldBlock`. Dès qu’il y a de la place, soumettez de nouveau la demande entière sur le même `w`. Seules les demandes admises déclenchent `done`. Si vous appelez directement `w.Write`, utilisez le nombre renvoyé et reprenez avec `data[n:]`. [Écriture soumise à autorisation](service_write_linux.go) · [Reprendre une écriture avec iox](transport.md#resuming-a-write-with-iox)
+- Si l’autorisation reste valable, un accusé de réception (ACK) libère de la place pour `"ok"` et le service appelle `done(6, nil)`.
+- Pour retirer l’autorisation pendant que le contenu attend une place dans le tampon, donnez à `session.mayReply` la valeur `false` et appelez `svc.Wake()` depuis la boucle d’événements. Le service appelle `done(4, zqic.ErrAppendDenied)`. Le destinataire peut encore recevoir l’en-tête.
 
-## Recevoir des messages
+`n` compte les octets acceptés localement, en-tête compris. Dans les deux cas, `w.CloseWrite()` marque la fin du flux à cette position. Envoyez la réponse suivante sur un nouveau flux pour éviter que ses octets ne complètent un message abandonné.
 
-Un flux transporte des octets dans l’ordre. L’application choisit comment délimiter les messages de `sess`. Elle peut, par exemple, faire précéder chaque message de sa longueur en octets. `StreamReader.Peek` présente les octets disponibles en une ou deux tranches. Décodez ou copiez les octets utilisés, appelez `Consume(n)` pour ce préfixe et reprenez le rôle récepteur une fois le message complet disponible. Si l’application a besoin de savoir que le pair a traité la requête, elle peut attendre sa réponse. [Lecture d’un flux](transport.md#receive-grants-and-stream-retirement)
+Si une écriture est déjà en cours sur ce flux ou si la file est pleine, `Append` renvoie `iox.ErrWouldBlock` sans appeler `done`. Dès qu’une place se libère, soumettez de nouveau la demande entière sur le même `w`. Si `w.Write(data)` renvoie `n, iox.ErrWouldBlock`, reprenez uniquement avec `data[n:]`. [Écritures soumises à autorisation](transport.md#guarded-stream-writes) · [Reprendre une écriture avec iox](transport.md#resuming-a-write-with-iox)
 
-Si vous abandonnez un message préfixé par sa longueur après en avoir écrit une partie, appelez `w.CloseWrite()` et envoyez le message suivant sur un nouveau flux. Sur le même flux, le destinataire pourrait lire les octets du second message comme faisant partie du premier. À la réception de FIN, écartez tout message incomplet.
+## Lire un message précédé de sa longueur
 
-Chaque DATAGRAM transporte un message entier et peut se perdre en chemin. Lorsque le pair annonce `MaxDatagramFrameSize`, consultez `flight.MaxDatagramPayload()` et envoyez la mise à jour complète avec `flight.QueueDatagram(data)`. Si l’appel aboutit, la charge utile est copiée et le tampon peut être réutilisé immédiatement. [Limites des DATAGRAM et résultats de mise en file](transport.md#unreliable-datagrams)
+QUIC livre les octets dans l’ordre au sein de chaque flux. Dans `OpeningConfig.OnReadable`, passez le lecteur à `func readLength(r zqic.StreamReader) (uint32, error)`. Si les quatre octets de l’en-tête se répartissent entre la fin et le début du tampon circulaire de réception, la fonction reconstitue l’en-tête à partir des deux segments renvoyés par `Peek`.
 
-## Installation et exemples
+```go
+if err := r.Readable(4); err != nil {
+	return 0, err
+}
+first, second, err := r.Peek()
+if err != nil {
+	return 0, err
+}
+var header [4]byte
+n := copy(header[:], first)
+copy(header[n:], second)
+return binary.BigEndian.Uint32(header[:]), r.Consume(4)
+```
 
-Le module requiert Go 1.27 ou ultérieur. Le service urex fonctionne sous Linux 6.18 ou ultérieur avec io_uring activé. La compilation par défaut pour arm64 nécessite FEAT_LSE2. Prévoyez 64 Mio de mémoire verrouillable pour l’anneau par défaut de cet exemple.
+Si `Readable(4)` renvoie `iox.ErrWouldBlock`, rendez la main à la boucle. Réessayez dans `OnReadable` dès que l’en-tête est complet ou que le flux prend fin. L’attente n’accorde aucun crédit. Le flux et la connexion doivent chacun disposer d’assez de crédit pour les quatre octets.
+
+Mémorisez la longueur du contenu (`2` ici) et appelez aussitôt `Peek`. Les données peuvent déjà être disponibles. Décodez ou copiez chaque fragment à partir des segments empruntés en lecture seule, puis libérez les octets traités avec `Consume(n)`. Continuez jusqu’à obtenir `iox.ErrWouldBlock` ou atteindre la fin du flux. Si `io.EOF` survient avant la fin de l’en-tête ou du contenu, consommez les octets restants et écartez le message. [Lecture d’un flux](transport.md#receive-grants-and-stream-retirement)
+
+## Limiter le nombre de flux simultanés
+
+- Si `OpenUniStream` renvoie `zqic.ErrStreamLimit`, appelez [`flight.StreamAvailable(zqic.StreamUni, wake)`](transport.md#waiting-for-a-stream). Si le résultat est `nil`, réessayez immédiatement. Si le résultat est `iox.ErrWouldBlock`, réessayez dans `wake` lorsque le pair augmente la limite.
+- Pour n’accepter qu’un flux unidirectionnel entrant à la fois, commencez par `p := zqic.DefaultTransportParams()`. Laissez `InitialMaxStreamsUni` à zéro et accordez assez de crédit pour l’en-tête dans `InitialMaxStreamDataUni` et `InitialMaxData`. Passez `&p` dans `OpeningConfig.Params`, puis appelez [`flight.SetPeerStreamWindow(zqic.StreamUni, 1)`](transport.md#limiting-incoming-streams) dans `OnEstablished`. Conserver le dernier octet après FIN retarde l’ouverture du flux suivant. Réduire la fenêtre préserve le crédit déjà accordé.
+
+## Envoyer un DATAGRAM
+
+Chaque DATAGRAM transporte un message et peut se perdre en chemin. Pour en recevoir, donnez une valeur positive à `MaxDatagramFrameSize` dans `OpeningConfig.Params`. Lorsque vous fournissez `Params`, vous remplacez les paramètres de transport par défaut. Fixez donc aussi les limites de flux et d’octets. Avant l’envoi, vérifiez la taille maximale et la disponibilité avec `limit, ok := flight.MaxDatagramPayload()`. Si `flight.QueueDatagram(data)` réussit, le service a déjà copié la charge utile et vous pouvez réutiliser le tampon immédiatement. [Limites des DATAGRAM et résultats de mise en file](transport.md#unreliable-datagrams)
+
+## Exécuter les exemples et les tests
+
+Depuis la racine du dépôt, exécutez l’[exemple de socket](example_linux_test.go) et les tests d’écriture soumise à autorisation. `TestServiceFramedAppend` vérifie que le destinataire reçoit uniquement l’en-tête sur le premier flux et le message complet sur le suivant. La deuxième commande vérifie [l’authentification TLS mutuelle, les flux et les DATAGRAM](service_opening_linux_test.go) sur IPv4 et IPv6. La dernière vérifie le [crédit d’ouverture de flux](service_linux_test.go) lorsque le socket est inactif et lorsque le lecteur conserve le dernier octet.
 
 ```sh
-go get code.hybscloud.com/zqic
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 ```
 
-Depuis une copie du dépôt `zqic`, la première commande exécute l’exemple de socket et vérifie les deux issues de l’écriture soumise à autorisation. La seconde vérifie l’authentification mutuelle ainsi que l’échange de données de flux et de DATAGRAM sur IPv4 et IPv6. Elle vérifie aussi qu’un serveur partagé peut refuser le protocole ALPN d’un client, puis accepter le client suivant sur le même socket. [Exemple de socket](example_linux_test.go) · [Tests du client et du serveur](service_opening_linux_test.go)
-
-```sh
-go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestServiceGuardedAppend)$' .
-go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
-```
-
-[Vérification](agents/verification.md) · [Reproduire les mesures](agents/verification.md#hosted-benchmarks) · [Protection des paquets](protection.md) · [MIT](LICENSE)
+[Vérification](agents/verification.md) · [Mesures de performance](agents/verification.md#hosted-benchmarks) · [Protection des paquets](protection.md) · [HTTP/3](http3.md) · [MIT](LICENSE)
 
 ©2026 [Hayabusa Cloud Co., Ltd.](https://code.hybscloud.com)
