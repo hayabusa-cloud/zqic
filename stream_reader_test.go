@@ -277,26 +277,59 @@ func TestStreamReaderReadableAcrossGapAndConsumption(t *testing.T) {
 }
 
 func TestStreamReaderReadableAtIntroduction(t *testing.T) {
-	p := appParams()
-	h := new(closingStreamHandler)
-	cfg := appConfig(t, zqic.ServerRole, p, p, h)
-	wakes := 0
-	cfg.OnReadable = func(zqic.StreamReader) { wakes++ }
-	f, err := zqic.NewApplicationFlight(cfg)
-	if err != nil {
-		t.Fatal(err)
-	}
-	h.onOpen = func() {
-		r, err := f.StreamReader(2)
-		if err != nil {
-			t.Fatal(err)
-		}
-		if r.Readable(1) != nil || r.Readable(2) != io.EOF {
-			t.Fatal("first frame already contains the entire stream")
-		}
-	}
-	if err := f.Receive(0, appStream(2, 0, "x", true), time.Unix(1, 0)); err != nil || wakes != 1 {
-		t.Fatal("first readable notification", err, wakes)
+	for _, tc := range []struct {
+		name string
+		off  uint64
+		data string
+		want error
+	}{
+		{"data and FIN", 0, "x", nil},
+		{"empty FIN", 0, "", io.EOF},
+		{"FIN beyond gap", 1, "", iox.ErrWouldBlock},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := appParams()
+			h := new(closingStreamHandler)
+			cfg := appConfig(t, zqic.ServerRole, p, p, h)
+			var opens, wakes int
+			cfg.OnReadable = func(zqic.StreamReader) { wakes++ }
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.onOpen = func() {
+				opens++
+				r, err := f.StreamReader(2)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Readable(1); err != tc.want {
+					t.Fatalf("Readable(1) = %v, want %v", err, tc.want)
+				}
+				a, b, err := r.Peek()
+				if err != tc.want || string(a) != tc.data || len(b) != 0 {
+					t.Fatalf("Peek() = %q %q %v, want %q and %v", a, b, err, tc.data, tc.want)
+				}
+				if tc.off == 0 && r.Readable(2) != io.EOF {
+					t.Fatal("first frame already contains the entire stream")
+				}
+			}
+			now := time.Unix(1, 0)
+			if err := f.Receive(0, appStream(2, tc.off, tc.data, true), now); err != nil {
+				t.Fatal(err)
+			}
+			if tc.off != 0 {
+				if wakes != 0 {
+					t.Fatal("woke before the gap closed")
+				}
+				if err := f.Receive(1, appStream(2, 0, "x", false), now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if opens != 1 || wakes != 1 {
+				t.Fatal("stream introductions and readable notifications", opens, wakes)
+			}
+		})
 	}
 }
 

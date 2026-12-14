@@ -57,7 +57,7 @@ func (r StreamReader) Peek() (first, second []byte, err error) {
 	s := r.stream
 	n := s.readableBytes()
 	if n == 0 {
-		return nil, nil, iox.ErrWouldBlock
+		return nil, nil, s.shortRead(s.RecvRing.ReadOffset())
 	}
 	first, second = s.RecvRing.spans(s.RecvRing.ReadOffset(), n)
 	return first, second, nil
@@ -101,16 +101,24 @@ func (r StreamReader) Readable(n int) error {
 	if n <= 0 || n > r.conn.recvBufferSize || uint64(n) > MaxVarint-off {
 		return ErrOutOfWindow
 	}
-	available := s.readableBytes()
-	if n > available && !s.completeReadPrefix(off+uint64(available)) {
-		s.readNotifyAt = off + uint64(n)
-		return iox.ErrWouldBlock
+	var err error
+	if available := s.readableBytes(); n > available {
+		err = s.shortRead(off + uint64(available))
+		if err == iox.ErrWouldBlock {
+			s.readNotifyAt = off + uint64(n)
+			return err
+		}
 	}
 	if s.readNotifyAt != 0 {
 		s.readNotifyAt = readPaused
 	}
-	if n <= available {
-		return nil
+	return err
+}
+
+// OnStream can inspect the first FIN before delivery advances the receive state.
+func (s *Stream) shortRead(end uint64) error {
+	if !s.completeReadPrefix(end) {
+		return iox.ErrWouldBlock
 	}
 	if s.ReliableSizeKnown {
 		return StreamResetError{Code: s.ResetErrorCode}
