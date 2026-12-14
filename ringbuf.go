@@ -13,8 +13,8 @@ import (
 )
 
 // RingBuffer is a per-stream non-blocking ring buffer with offset-based
-// out-of-order insertion and gap tracking. Buffer size must be a
-// power of two for bitwise masking.
+// out-of-order insertion and gap tracking. Its power-of-two window
+// determines the mask. A flight can back just the prefix through FIN.
 type RingBuffer struct {
 	buf     []byte
 	scratch []byte // only for rings that expose single-slice reads
@@ -276,8 +276,8 @@ func (r *RingBuffer) contiguousEnd() uint64 {
 }
 
 func (r *RingBuffer) acceptedPrefixConflicts(offset uint64, data []byte) bool {
-	// Only the last window of consumed bytes can still occupy a slot.
-	width := uint64(len(r.buf))
+	// Project by the ring period even when FIN limits the backing slice.
+	width := r.mask + 1
 	lo := max(offset, r.readOff-min(r.readOff, width))
 	hi := min(offset+uint64(len(data)), r.readOff)
 	if lo >= hi {

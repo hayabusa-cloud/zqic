@@ -318,7 +318,9 @@ A higher stream ID opens the lower IDs with the same initiator and direction. If
 
 The owner allocates each implicit stream on first use. If the client calls `flight.StopRead(7, code)` first, the transport tracks gaps without allocating payload buffers. The first admitted peer frame naming stream 7 still triggers `OnStream` once, even for an empty FIN. The owner receives no `OnReadable` or `OnStreamData` callback for that stream.
 
-`OnStreamData` borrows each contiguous piece until the callback returns. Its length and capacity both end at the last delivered byte, including at a reliable-reset boundary. The flight releases receive storage when the application consumes the final bytes or reaches a reset. A bidirectional stream can still send a reply. Use the reader for the terminal result and treat the stream's fields as read-only.
+`OnStreamData` borrows each contiguous piece until the callback returns. Its length and capacity both end at the last delivered byte, including at a reliable-reset boundary. When a peer stream arrives in one frame with FIN, the callback can borrow the bytes directly from that frame. Copy any bytes you need after the callback.
+
+The flight releases receive storage when the application consumes the final bytes or reaches a reset. A bidirectional stream can still send a reply. Use the reader for the terminal result and treat the stream's fields as read-only.
 
 Set `ApplicationConfig.OnReadable` to control consumption on an established flight. The callback receives a `StreamReader`. Keep it to resume later, or obtain the same reader for an existing receive direction with `flight.StreamReader(id)`. An introduced peer stream can still have a gap at its first byte. The callback fires when bytes, EOF or a reset first become available. Draining the reader to `iox.ErrWouldBlock` arms the next notification.
 

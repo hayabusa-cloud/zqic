@@ -235,7 +235,7 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 			c.Scheduler.removeStreamGrant(st)
 			st.RecvState = StreamRecvSizeKnown
 		}
-		c.deliverStreamData(sid, st)
+		c.deliverStreamData(st)
 
 	case f.Type == FrameStopSending:
 		if f.StreamID > MaxVarint || f.ErrorCode > MaxVarint {

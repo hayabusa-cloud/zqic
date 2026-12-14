@@ -14,6 +14,185 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
+type firstFINHandler struct {
+	testHandler
+	data func([]byte, bool)
+}
+
+func (h *firstFINHandler) OnStreamData(_ *zqic.ConnState, _ zqic.StreamID, p []byte, fin bool) {
+	h.data(p, fin)
+}
+
+func TestStreamReceiveFirstFIN(t *testing.T) {
+	for _, stop := range []string{"none", "introduction", "data"} {
+		t.Run(stop, func(t *testing.T) {
+			local := appParams()
+			local.InitialMaxData = 3
+			h := new(firstFINHandler)
+			f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+			now := time.Unix(1, 0)
+			payload := append(appStream(1, 0, "abc", true), byte(zqic.FramePing))
+			var introductions, deliveries int
+			h.onStream = func(id zqic.StreamID) {
+				introductions++
+				if stop == "introduction" {
+					if err := f.StopRead(id, 7); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			h.data = func(p []byte, fin bool) {
+				deliveries++
+				if introductions != 1 || stop == "introduction" || !fin || string(p) != "abc" {
+					t.Fatal("delivery", introductions, string(p), fin)
+				}
+				if cap(p) != len(p) || &p[0] != &payload[len(payload)-4] {
+					t.Error("expected a borrow bounded by the STREAM frame")
+				}
+				if stop == "data" {
+					if err := f.StopRead(1, 7); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			for pn := range int64(2) {
+				if err := f.Receive(pn, payload, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if introductions != 1 || stop != "introduction" && deliveries != 1 {
+				t.Fatal("callback counts", introductions, deliveries)
+			}
+			if !f.SendStream(1, 0, []byte("reply"), true) {
+				t.Fatal("reply refused")
+			}
+			var buf [1200]byte
+			_, wire := appPrepare(t, f, buf[:], now)
+			keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			_, frames := stopFrames(t, keys, wire, now)
+			var grants int
+			for _, fr := range frames {
+				switch fr.Type {
+				case zqic.FrameStopSending:
+					t.Fatal("stop after complete FIN")
+				case zqic.FrameMaxData:
+					grants++
+					if fr.Length != 6 {
+						t.Fatal("connection limit", fr.Length)
+					}
+				}
+			}
+			if grants != 1 {
+				t.Fatal("connection grants", grants)
+			}
+		})
+	}
+}
+
+func TestStreamReceiveFirstFINReader(t *testing.T) {
+	const body = "abcdefghijklmnopqrstu"
+	for _, mode := range []string{"complete", "gap", "empty-tail", "conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			cfg := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil)
+			var r zqic.StreamReader
+			cfg.OnReadable = func(rd zqic.StreamReader) { r = rd }
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pn int64
+			receive := func(off int, data string, fin bool) {
+				t.Helper()
+				packet := appStream(0, uint64(off), data, fin)
+				if err := f.Receive(pn, packet, time.Unix(1, 0)); err != nil {
+					t.Fatal(err)
+				}
+				clear(packet)
+				pn++
+			}
+			consume := func(want string) {
+				t.Helper()
+				a, b, err := r.Peek()
+				if err != nil || string(a) != want || len(b) != 0 {
+					t.Fatalf("peek %q %q %v, want %q", a, b, err, want)
+				}
+				if err := r.Consume(len(want)); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "complete" {
+				receive(0, body, true)
+				consume(body)
+			} else {
+				end := len(body) - 1
+				if mode == "empty-tail" {
+					end++
+				}
+				receive(end, body[end:], true)
+				// More gaps than the inline table can hold, all below FIN.
+				for i := 1; i < end; i += 2 {
+					receive(i, body[i:i+1], false)
+				}
+				receive(0, body[:1], false)
+				consume(body[:2])
+				if mode == "conflict" {
+					err := f.Receive(pn, appStream(0, 1, "X", false), time.Unix(1, 0))
+					if err != (zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+						t.Fatal("consumed overlap", err)
+					}
+					return
+				}
+				receive(0, body, false)
+				consume(body[2:])
+			}
+			if _, _, err := r.Peek(); err != io.EOF {
+				t.Fatal("after FIN", err)
+			}
+		})
+	}
+}
+
+func TestStreamReceiveFirstFINCredit(t *testing.T) {
+	for _, off := range []uint64{3, 64} {
+		local := appParams()
+		if off == 3 {
+			local.InitialMaxData = off
+		}
+		h := new(streamReadHandler)
+		f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+		err := f.Receive(0, appStream(1, off, "x", true), time.Unix(1, 0))
+		if err != (zqic.TransportCloseError{Code: zqic.FlowControlError}) || len(h.introduced) != 0 {
+			t.Fatal("over-credit FIN", off, err, h.introduced)
+		}
+	}
+}
+
+func TestStreamReceiveFirstFINAllocations(t *testing.T) {
+	// Use fresh peer IDs in the same small map for warmup and measurement.
+	allocs := func(offset uint64, retained bool) float64 {
+		cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), new(testHandler2))
+		if retained {
+			cfg.OnReadable = func(zqic.StreamReader) {}
+		}
+		f, err := zqic.NewApplicationFlight(cfg)
+		if err != nil {
+			t.Fatal(err)
+		}
+		frames := [...][]byte{appStream(1, offset, "x", true), appStream(5, offset, "x", true)}
+		var pn int64
+		return testing.AllocsPerRun(1, func() {
+			if err := f.Receive(pn, frames[pn], time.Unix(1, 0)); err != nil {
+				t.Fatal(err)
+			}
+			pn++
+		})
+	}
+	eager, reader, gap := allocs(0, false), allocs(0, true), allocs(20, true)
+	if reader != eager+1 || gap != reader+1 {
+		t.Fatalf("allocations: eager %g, reader %g, gap %g, want one each for payload and bitmap", eager, reader, gap)
+	}
+}
+
 func TestStreamReceiveDirection(t *testing.T) {
 	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 		local, peer := appParams(), appParams()
@@ -362,18 +541,24 @@ func BenchmarkZeroWindowOpen(b *testing.B) {
 func BenchmarkPeerStreamReceive(b *testing.B) {
 	const count = 64
 	for _, capacity := range []int{128, 65536} {
-		for _, mode := range []string{"initial", "first-grant"} {
+		for _, mode := range []string{"initial", "first-grant", "fin", "retained-fin", "gap-fin"} {
 			b.Run(strconv.Itoa(capacity)+"/"+mode, func(b *testing.B) {
 				local := appParams()
 				local.InitialMaxStreamsUni = count
+				local.InitialMaxData = count * 64
 				payload := "x"
+				var offset uint64
+				fin := mode == "fin" || mode == "retained-fin" || mode == "gap-fin"
+				if mode == "gap-fin" {
+					offset = 20
+				}
 				if mode == "first-grant" {
 					local.InitialMaxStreamDataUni = 0
 					payload = ""
 				}
 				var frames [count][]byte
 				for i := range frames {
-					frames[i] = appStream(uint64(3+4*i), 0, payload, false)
+					frames[i] = appStream(uint64(3+4*i), offset, payload, fin)
 				}
 				var f *zqic.ApplicationFlight
 				now := time.Unix(1, 0)
@@ -384,6 +569,11 @@ func BenchmarkPeerStreamReceive(b *testing.B) {
 						b.StopTimer()
 						cfg := appConfig(b, zqic.ClientRole, local, appParams(), nil)
 						cfg.StreamBufferSize = capacity
+						if mode == "retained-fin" {
+							cfg.OnReadable = func(zqic.StreamReader) {}
+						} else if mode == "fin" {
+							cfg.Handler = new(testHandler2)
+						}
 						var err error
 						f, err = zqic.NewApplicationFlight(cfg)
 						if err != nil {

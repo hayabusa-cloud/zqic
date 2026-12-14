@@ -5,30 +5,39 @@
 package zqic
 
 func (c *Conn) recvStream(sid StreamID) *Stream {
+	st, ok := c.lookupIncomingStream(sid)
+	if ok && st == nil {
+		return c.materializeStream(sid)
+	}
+	return st
+}
+
+// A nil stream with ok=true lets the first peer frame determine storage.
+func (c *Conn) lookupIncomingStream(sid StreamID) (*Stream, bool) {
 	if sid.Type() == StreamUni && sid.Initiator() == c.initiator {
 		c.closeWithTransportError(StreamStateError)
-		return nil
+		return nil, false
 	}
 	if st := c.Streams.Get(sid); st != nil {
-		return st
+		return st, true
 	}
 	if c.Streams.isClosed(sid) {
-		return nil
+		return nil, false
 	}
 	if sid.Initiator() == c.initiator {
 		if c.Streams.localOpened(sid) {
-			return c.materializeStream(sid)
+			return c.materializeStream(sid), true
 		}
 		c.closeWithTransportError(StreamStateError)
-		return nil
+		return nil, false
 	}
 	seq := uint64(sid >> 2)
 	if seq >= c.localMaxStreams[sid.Type()] {
 		c.closeWithTransportError(StreamLimitError)
-		return nil
+		return nil, false
 	}
 	c.peerOpened[sid.Type()] = max(c.peerOpened[sid.Type()], seq+1)
-	return c.materializeStream(sid)
+	return nil, true
 }
 
 func (c *Conn) checkRecvCredit(st *Stream, end uint64) bool {
@@ -159,9 +168,16 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 	end := offset + dataLen
 
 	sid := StreamID(f.StreamID)
-	st := c.recvStream(sid)
-	if st == nil {
+	st, ok := c.lookupIncomingStream(sid)
+	if !ok {
 		return
+	}
+	if st == nil {
+		if f.Fin && c.ownsStreamState {
+			c.receiveFirstFIN(sid, offset, data)
+			return
+		}
+		st = c.materializeStream(sid)
 	}
 
 	if st.RecvState >= StreamRecvSizeKnown && end > st.FinalSize {
@@ -207,7 +223,7 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 			}
 			if end <= readOff {
 				if f.Fin {
-					c.deliverStreamData(sid, st)
+					c.deliverStreamData(st)
 				}
 				return
 			}
@@ -224,7 +240,43 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 	if !c.consumeRecvCredit(st, end) || !c.introduceStream(st) {
 		return
 	}
-	c.deliverStreamData(sid, st)
+	c.deliverStreamData(st)
+}
+
+// The first FIN fixes every possible byte position before the flight has
+// reserved a window. Charge the whole range, including any missing prefix.
+func (c *Conn) receiveFirstFIN(sid StreamID, offset uint64, data []byte) {
+	end := offset + uint64(len(data))
+	st := c.newStreamState(sid)
+	if !c.checkRecvCredit(st, end) || !c.consumeRecvCredit(st, end) {
+		return
+	}
+	st.RecvState, st.FinalSize = StreamRecvSizeKnown, end
+	r := &RingBuffer{mask: uint64(c.recvBufferSize - 1)}
+	st.RecvRing = r
+	c.Streams.Insert(st)
+	if offset == 0 && c.onReadable == nil {
+		// StopRead needs coverage even during OnStream. Keep the borrow
+		// on the call stack so no exit can leave the packet in the stream.
+		r.highOff = end
+		if c.introduceStream(st) && !st.readStopped {
+			c.deliverEager(st, data[:len(data):len(data)], nil, true)
+		}
+		return
+	}
+
+	// Final size fits the initial grant. No later insert can wrap.
+	r.buf = make([]byte, end)
+	if offset != 0 {
+		r.holes = receiveHoles(end)
+	}
+	if err := r.Insert(offset, data); err != nil {
+		c.closeForStreamInsertError(err)
+		return
+	}
+	if c.introduceStream(st) {
+		c.deliverStreamData(st)
+	}
 }
 
 func (c *Conn) closeForStreamInsertError(err error) {
@@ -240,7 +292,7 @@ func (c *Conn) closeForStreamInsertError(err error) {
 	}
 }
 
-func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
+func (c *Conn) deliverStreamData(st *Stream) {
 	if st.readStopped {
 		c.completeStoppedRead(st)
 		return
@@ -256,21 +308,25 @@ func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
 		c.notifyReadable(st, n)
 		return
 	}
+	first, second := st.RecvRing.spans(off, n)
+	finalDelivered := !st.ReliableSizeKnown && st.RecvState == StreamRecvSizeKnown && end == st.FinalSize
+	c.deliverEager(st, first, second, finalDelivered)
+}
+
+func (c *Conn) deliverEager(st *Stream, first, second []byte, finalDelivered bool) {
 	if c.handler != nil && !st.h3Rejected {
-		first, second := st.RecvRing.spans(off, n)
-		finalDelivered := !st.ReliableSizeKnown && st.RecvState == StreamRecvSizeKnown && end == st.FinalSize
 		if len(first) > 0 {
-			c.handler.OnStreamData(&c.State, sid, first, finalDelivered && len(second) == 0)
+			c.handler.OnStreamData(&c.State, st.ID, first, finalDelivered && len(second) == 0)
 		}
 		if len(second) > 0 && !st.readStopped && !c.applicationClosed() {
-			c.handler.OnStreamData(&c.State, sid, second, finalDelivered)
+			c.handler.OnStreamData(&c.State, st.ID, second, finalDelivered)
 		}
-		if n == 0 && finalDelivered {
-			c.handler.OnStreamData(&c.State, sid, nil, true)
+		if len(first) == 0 && finalDelivered {
+			c.handler.OnStreamData(&c.State, st.ID, nil, true)
 		}
 	}
 	if !st.readStopped && !c.applicationClosed() {
-		c.advanceStreamRead(st, n)
+		c.advanceStreamRead(st, len(first)+len(second))
 	}
 }
 
