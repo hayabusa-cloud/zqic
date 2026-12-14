@@ -83,21 +83,20 @@ func (c *Conn) TickPathWithLimit(pathID uint64, now time.Time, maxPayload int) (
 	c.nextPacketNumber(p)
 	if ackEliciting {
 		size := c.builder.Written()
-		tracker.trackSent(SentPacket{PacketNumber: pn, TimeSent: now, Size: size, AckEliciting: true, Space: PNSpaceApplication}, cc)
+		sp := SentPacket{PacketNumber: pn, TimeSent: now, Size: size, AckEliciting: true, Space: PNSpaceApplication}
+		tracker.trackSent(sp, cc, &c.builder.limits)
 	} else {
 		tracker.recordACKOnly(pn, now)
 		if pathID == 0 && p != nil && p.sent != nil {
 			p.sent.recordACKOnly(pn, now)
 		}
 	}
-	c.flushStreamCredit()
 	return c.builder.Bytes(), pn
 }
 
 // buildValidatedPayload reports whether the frames written elicit an ACK.
 func (c *Conn) buildValidatedPayload(pathID uint64, now time.Time, budget int, canTrack bool) bool {
-	c.Streams.gc(c)
-	c.flushStreamCredit()
+	c.collectStreams()
 	c.writeDueACKs(pathID, now)
 	if !c.Scheduler.Pending() {
 		return false

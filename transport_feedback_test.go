@@ -431,9 +431,13 @@ func TestFeedbackRejectedRequest(t *testing.T) {
 	if h3.EncodeGoaway(out[:], 4) == 0 || h3.ActiveStreams() != 1 {
 		t.Fatal("request or cutoff")
 	}
-	c.OnPacketReceived(1, []zqic.ParsedFrame{{Type: zqic.FrameStream, StreamID: 4, Data: []byte("skip")}}, now)
+	c.OnPacketReceived(1, []zqic.ParsedFrame{
+		{Type: zqic.FrameStopSending, StreamID: 4, ErrorCode: 7},
+		{Type: zqic.FrameStream, StreamID: 4, Data: []byte("skip")},
+	}, now)
 	c.OnPacketReceived(2, []zqic.ParsedFrame{{Type: zqic.FrameResetStream, StreamID: 4, FinalSize: 4, ErrorCode: uint64(zqic.H3RequestCancelled)}}, now)
-	if h3.ActiveStreams() != 1 || c.FlowCtrl.Consumed() != 5 || h.resetCode != 0 || string(h.streamData) != "a" || c.SendStream(4, 0, nil, true) {
+	if h3.ActiveStreams() != 1 || c.FlowCtrl.Consumed() != 5 || h.resetCode != 0 || h.stopSendingSeen != 0 ||
+		string(h.streamData) != "a" || c.SendStream(4, 0, nil, true) {
 		t.Fatal("rejected request leaked into the application or lost transport credit")
 	}
 	if !c.SendStream(0, 0, nil, true) {

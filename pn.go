@@ -20,10 +20,7 @@ type PNState struct {
 	LargestSent  int64 // next PN to send
 	LargestAcked int64 // largest PN acknowledged by peer, -1 if none
 
-	recvFloor      int64
-	recvFloorValid bool
-	recvRanges     [maxLocalACKRanges]ResolvedRange
-	nRecvRanges    int
+	received packetHistory
 }
 
 // NewPNState initializes a packet number state.
@@ -38,10 +35,7 @@ func NewPNState() PNState {
 // RecordRecv records a newly received packet number. It returns false
 // for duplicate, too-old, or invalid packet numbers.
 func (s *PNState) RecordRecv(pn int64) bool {
-	if pn < 0 || pn > MaxVarint || (s.recvFloorValid && pn <= s.recvFloor) {
-		return false
-	}
-	if !s.recordRecvRange(pn) {
+	if !s.received.record(pn) {
 		return false
 	}
 	if pn > s.LargestRecv {
@@ -50,83 +44,58 @@ func (s *PNState) RecordRecv(pn int64) bool {
 	return true
 }
 
-func (s *PNState) recordRecvRange(pn int64) bool {
-	if s.nRecvRanges == 0 {
-		s.recvRanges[0] = ResolvedRange{Largest: pn, Smallest: pn}
-		s.nRecvRanges = 1
-		return true
+// packetHistory keeps the highest disjoint runs in descending order. Packet
+// admission precedes frame processing. An ACK can report a packet only after
+// processing finishes, so each view owns a separate history.
+type packetHistory struct {
+	minPN  int64 // first number still eligible after a range was discarded
+	n      int
+	ranges [maxLocalACKRanges]ResolvedRange
+}
+
+func (h *packetHistory) record(pn int64) bool {
+	if pn < h.minPN || pn > MaxVarint {
+		return false
 	}
 
-	for i := 0; i < s.nRecvRanges; i++ {
-		r := s.recvRanges[i]
-		if pn >= r.Smallest && pn <= r.Largest {
+	// Stop at the first range that can touch or follow pn.
+	i := 0
+	for i < h.n && h.ranges[i].Smallest > pn+1 {
+		i++
+	}
+	if i < h.n {
+		r := &h.ranges[i]
+		switch {
+		case pn == r.Largest+1:
+			r.Largest = pn
+			return true
+		case pn < r.Smallest:
+			// Only a downward extension can bridge two runs. An
+			// adjacent higher run would have stopped the search first.
+			r.Smallest = pn
+			if i+1 < h.n && h.ranges[i+1].Largest+1 == pn {
+				r.Smallest = h.ranges[i+1].Smallest
+				copy(h.ranges[i+1:], h.ranges[i+2:h.n])
+				h.n--
+				h.ranges[h.n] = ResolvedRange{}
+			}
+			return true
+		case pn <= r.Largest:
 			return false
 		}
-		if pn == r.Largest+1 {
-			s.recvRanges[i].Largest = pn
-			s.mergeRecvRangeUp(i)
-			return true
-		}
-		if pn+1 == r.Smallest {
-			s.recvRanges[i].Smallest = pn
-			s.mergeRecvRangeDown(i)
-			return true
-		}
 	}
 
-	insertAt := s.nRecvRanges
-	for i := 0; i < s.nRecvRanges; i++ {
-		if pn > s.recvRanges[i].Largest {
-			insertAt = i
-			break
-		}
-	}
-	if s.nRecvRanges < len(s.recvRanges) {
-		copy(s.recvRanges[insertAt+1:], s.recvRanges[insertAt:s.nRecvRanges])
-		s.nRecvRanges++
-	} else if insertAt == s.nRecvRanges {
-		return false
+	if h.n < len(h.ranges) {
+		h.n++
+	} else if i == h.n {
+		return false // no room, but a later arrival might connect this packet
 	} else {
-		s.advanceRecvFloor(s.recvRanges[s.nRecvRanges-1].Largest)
-		copy(s.recvRanges[insertAt+1:], s.recvRanges[insertAt:s.nRecvRanges-1])
+		// Never accept a packet from a discarded range again (RFC 9000 §13.2.3).
+		h.minPN = h.ranges[h.n-1].Largest + 1
 	}
-	s.recvRanges[insertAt] = ResolvedRange{Largest: pn, Smallest: pn}
+	copy(h.ranges[i+1:], h.ranges[i:h.n-1])
+	h.ranges[i] = ResolvedRange{Smallest: pn, Largest: pn}
 	return true
-}
-
-func (s *PNState) mergeRecvRangeUp(i int) {
-	if i == 0 {
-		return
-	}
-	prev := &s.recvRanges[i-1]
-	cur := s.recvRanges[i]
-	if prev.Smallest == cur.Largest+1 {
-		prev.Smallest = cur.Smallest
-		copy(s.recvRanges[i:], s.recvRanges[i+1:s.nRecvRanges])
-		s.nRecvRanges--
-		s.recvRanges[s.nRecvRanges] = ResolvedRange{}
-	}
-}
-
-func (s *PNState) mergeRecvRangeDown(i int) {
-	if i+1 >= s.nRecvRanges {
-		return
-	}
-	cur := &s.recvRanges[i]
-	next := s.recvRanges[i+1]
-	if cur.Smallest == next.Largest+1 {
-		cur.Smallest = next.Smallest
-		copy(s.recvRanges[i+1:], s.recvRanges[i+2:s.nRecvRanges])
-		s.nRecvRanges--
-		s.recvRanges[s.nRecvRanges] = ResolvedRange{}
-	}
-}
-
-func (s *PNState) advanceRecvFloor(pn int64) {
-	if !s.recvFloorValid || pn > s.recvFloor {
-		s.recvFloor = pn
-		s.recvFloorValid = true
-	}
 }
 
 // NextSend returns the next packet number to use and advances the counter.

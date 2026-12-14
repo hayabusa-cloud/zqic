@@ -23,20 +23,11 @@ func (c *Conn) recvStream(sid StreamID) *Stream {
 		return nil
 	}
 	seq := uint64(sid >> 2)
-	if sid.Type() == StreamBidi {
-		if seq >= c.localMaxStreamsBidi {
-			c.closeWithTransportError(StreamLimitError)
-			return nil
-		}
-	} else if seq >= c.localMaxStreamsUni {
+	if seq >= c.localMaxStreams[sid.Type()] {
 		c.closeWithTransportError(StreamLimitError)
 		return nil
 	}
-	if sid.Type() == StreamBidi {
-		c.peerOpenedBidi = max(c.peerOpenedBidi, seq+1)
-	} else {
-		c.peerOpenedUni = max(c.peerOpenedUni, seq+1)
-	}
+	c.peerOpened[sid.Type()] = max(c.peerOpened[sid.Type()], seq+1)
 	return c.materializeStream(sid)
 }
 
@@ -65,7 +56,7 @@ func (c *Conn) consumeRecvCredit(st *Stream, end uint64) bool {
 		return false
 	}
 	st.RecvCredit = end
-	if st.readStop != 0 {
+	if st.readStopped {
 		c.recvReleased += delta
 		c.updateConnCredit(false)
 	}
@@ -87,11 +78,28 @@ func (c *Conn) acceptResetFields(st *Stream, finalSize, errorCode uint64) bool {
 	return c.consumeRecvCredit(st, finalSize)
 }
 
+// releaseReadSuffix runs before shortening the delivery limit. The final
+// size stays charged. Only the unread part of the old promise can be freed.
+func (c *Conn) releaseReadSuffix(st *Stream, keep uint64) {
+	if st.readStopped {
+		return
+	}
+	end := st.RecvCredit
+	if st.ReliableSizeKnown {
+		end = st.ReliableSize
+	}
+	if start := max(keep, st.RecvRing.ReadOffset()); start < end {
+		c.recvReleased += end - start
+	}
+}
+
 func (c *Conn) resetRecvStream(st *Stream, errorCode uint64) {
+	c.releaseReadSuffix(st, 0)
 	st.ResetErrorKnown = true
 	st.ResetErrorCode = errorCode
+	c.Scheduler.removeStreamGrant(st)
 	st.RecvState = StreamRecvResetRecvd
-	if c.onReadable == nil && c.handler != nil && !st.h3Rejected && st.readStop == 0 {
+	if c.onReadable == nil && c.handler != nil && !st.h3Rejected && !st.readStopped {
 		c.handler.OnStreamReset(&c.State, st.ID, errorCode)
 	}
 	c.settleReset(st)
@@ -113,13 +121,22 @@ func (c *Conn) settleReset(st *Stream) {
 		return
 	}
 	st.resetDelivered = true
-	if st.readStop != 0 {
+	if st.readStopped {
 		c.finishReadStop(st)
 		return
 	}
-	c.finishH3Stream(st)
-	c.recvReleased += st.FinalSize - st.RecvRing.ReadOffset()
+	c.finishReceive(st)
 	c.updateConnCredit(false)
+}
+
+// Receive storage ends independently of the reply writer. Retained handles
+// still observe the same offsets and terminal result after collection.
+func (c *Conn) finishReceive(st *Stream) {
+	if c.ownsStreamState {
+		r := st.RecvRing
+		*r = RingBuffer{readOff: r.readOff, highOff: r.highOff}
+	}
+	c.finishStream(st)
 }
 
 func (c *Conn) completeReliableReset(sid StreamID, st *Stream) {
@@ -171,43 +188,39 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 	if f.Fin {
 		st.FinalSize = end
 		if st.RecvState < StreamRecvSizeKnown {
+			c.Scheduler.removeStreamGrant(st)
 			st.RecvState = StreamRecvSizeKnown
 		}
 	}
 
 	readOff := st.RecvRing.ReadOffset()
-	if st.readStop != 0 {
+	var err error
+	if st.readStopped {
 		if lo := max(offset, readOff); lo < end {
-			if err := st.RecvRing.recordRange(lo, end); err != nil {
-				c.closeForStreamInsertError(err)
+			err = st.RecvRing.recordRange(lo, end)
+		}
+	} else {
+		if offset < readOff {
+			if st.RecvRing.acceptedPrefixConflicts(offset, data) {
+				c.closeWithTransportError(ProtocolViolation)
 				return
 			}
-		}
-		if c.consumeRecvCredit(st, end) {
-			c.completeStoppedRead(st)
-		}
-		return
-	}
-	if offset < readOff {
-		if st.RecvRing.acceptedPrefixConflicts(offset, data) {
-			c.closeWithTransportError(ProtocolViolation)
-			return
-		}
-		if end <= readOff {
-			if f.Fin {
-				c.deliverStreamData(sid, st)
+			if end <= readOff {
+				if f.Fin {
+					c.deliverStreamData(sid, st)
+				}
+				return
 			}
-			return
+			data = data[readOff-offset:]
+			offset = readOff
 		}
-		trim := int(readOff - offset)
-		offset = readOff
-		data = data[trim:]
+		err = st.RecvRing.Insert(offset, data)
 	}
-
-	if err := st.RecvRing.Insert(offset, data); err != nil {
+	if err != nil {
 		c.closeForStreamInsertError(err)
 		return
 	}
+	// The peer can first name an implicit stream after the owner stopped reading it.
 	if !c.consumeRecvCredit(st, end) || !c.introduceStream(st) {
 		return
 	}
@@ -228,7 +241,7 @@ func (c *Conn) closeForStreamInsertError(err error) {
 }
 
 func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
-	if st.readStop != 0 {
+	if st.readStopped {
 		c.completeStoppedRead(st)
 		return
 	}
@@ -249,14 +262,14 @@ func (c *Conn) deliverStreamData(sid StreamID, st *Stream) {
 		if len(first) > 0 {
 			c.handler.OnStreamData(&c.State, sid, first, finalDelivered && len(second) == 0)
 		}
-		if len(second) > 0 && st.readStop == 0 && !c.applicationClosed() {
+		if len(second) > 0 && !st.readStopped && !c.applicationClosed() {
 			c.handler.OnStreamData(&c.State, sid, second, finalDelivered)
 		}
 		if n == 0 && finalDelivered {
 			c.handler.OnStreamData(&c.State, sid, nil, true)
 		}
 	}
-	if st.readStop == 0 && !c.applicationClosed() {
+	if !st.readStopped && !c.applicationClosed() {
 		c.advanceStreamRead(st, n)
 	}
 }
@@ -273,7 +286,7 @@ func (c *Conn) advanceStreamRead(st *Stream, n int) {
 	}
 	if (st.RecvState == StreamRecvSizeKnown || st.RecvState == StreamRecvDataRecvd) && off == st.FinalSize {
 		st.RecvState = StreamRecvDataRead
-		c.finishH3Stream(st)
+		c.finishReceive(st)
 	}
 	c.updateConnCredit(false)
 	c.updateStreamCredit(st, false)

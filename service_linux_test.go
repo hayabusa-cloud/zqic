@@ -111,6 +111,12 @@ func boundServicePairWithConfig(t testing.TB, network string, cfg zqic.ServiceCo
 func newServicePairWithLimits(t testing.TB, network string, client, server zqic.TransportParams, read func(zqic.StreamReader), window, pendingAppends int, middleware ...urex.Middleware) *servicePair {
 	t.Helper()
 	p := boundServicePair(t, network, 1, pendingAppends, func(_ zqic.ConnRef, err error) { t.Errorf("service error: %v", err) }, middleware...)
+	p.adopt(t, client, server, window, read, nil)
+	return p
+}
+
+func (p *servicePair) adopt(t testing.TB, client, server zqic.TransportParams, window int, read func(zqic.StreamReader), writable func(zqic.StreamWriter)) {
+	t.Helper()
 	var err error
 	for i, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 		local, peer := client, server
@@ -131,7 +137,9 @@ func newServicePairWithLimits(t testing.TB, network string, client, server zqic.
 		cfg := appConfig(t, role, local, peer, &p.events[i])
 		cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
 		cfg.StreamSendBufferSize = window
-		if i == 1 {
+		if role == zqic.ClientRole {
+			cfg.OnWritable = writable
+		} else {
 			cfg.OnReadable = read
 		}
 		p.flights[i], err = zqic.NewApplicationFlight(cfg)
@@ -146,7 +154,6 @@ func newServicePairWithLimits(t testing.TB, network string, client, server zqic.
 	if err := p.runtime.Start(t.Context()); err != nil {
 		t.Fatal(err)
 	}
-	return p
 }
 
 func (p *servicePair) pollUntil(t testing.TB, done func() bool) {
@@ -172,12 +179,17 @@ func (p *servicePair) awaitIdle(t testing.TB) {
 				return false
 			}
 		}
-		err := p.runtime.Poll()
-		if err != nil && !iox.IsWouldBlock(err) {
-			t.Fatal(err)
-		}
-		return iox.IsWouldBlock(err)
+		return p.pollIdle(t)
 	})
+}
+
+func (p *servicePair) pollIdle(t testing.TB) bool {
+	t.Helper()
+	err := p.runtime.Poll()
+	if err != nil && !iox.IsWouldBlock(err) {
+		t.Fatal(err)
+	}
+	return iox.IsWouldBlock(err)
 }
 
 func (p *servicePair) writer(t testing.TB) zqic.StreamWriter {
@@ -191,6 +203,64 @@ func (p *servicePair) writer(t testing.TB) zqic.StreamWriter {
 		t.Fatal(err)
 	}
 	return w
+}
+
+func TestServiceWriterAtZeroCredit(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData, params.InitialMaxStreamDataUni = 0, 0
+	var got []byte
+	var fin bool
+	p := newServicePairWithParams(t, "udp4", params, func(r zqic.StreamReader) {
+		a, b, err := r.Peek()
+		if err == io.EOF {
+			fin = true
+			return
+		}
+		if err != nil {
+			t.Fatal(err)
+		}
+		got = append(append(got, a...), b...)
+		if err := r.Consume(len(a) + len(b)); err != nil {
+			t.Fatal(err)
+		}
+		_, _, err = r.Peek()
+		fin = err == io.EOF
+	})
+	p.awaitIdle(t)
+	w := p.writer(t)
+	var replies int
+	if err := p.ends[0].Append(w, []byte("pingpong"), nil, func(n int, err error) {
+		if n != 8 || err != nil || w.CloseWrite() != nil {
+			t.Fatal("completion", n, err)
+		}
+		replies++
+	}); err != nil {
+		t.Fatal(err)
+	}
+	receiver := p.flights[1]
+	p.pollUntil(t, func() bool {
+		_, err := receiver.StreamReader(w.ID())
+		return err == nil
+	})
+	p.awaitIdle(t)
+	if replies != 0 || len(got) != 0 || fin {
+		t.Fatal("advanced at zero credit", replies, string(got), fin)
+	}
+	if err := receiver.RaiseStreamReceiveWindow(w.ID(), 2); err != nil {
+		t.Fatal(err)
+	}
+	p.awaitIdle(t)
+	if replies != 0 || len(got) != 0 || fin {
+		t.Fatal("advanced with only stream credit", replies, string(got), fin)
+	}
+	if err := receiver.RaiseReceiveWindow(3); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return fin })
+	p.awaitIdle(t)
+	if string(got) != "pingpong" || replies != 1 {
+		t.Fatal(string(got), replies)
+	}
 }
 
 func TestServicePairOwnsDistinctPorts(t *testing.T) {
@@ -278,6 +348,64 @@ func TestServiceGuardedAppend(t *testing.T) {
 			pair.pollUntil(t, func() bool { return completed != 0 && eof })
 			if want := tc.header + body[:tc.wantAccepted]; string(received) != want || completed != 1 {
 				t.Fatalf("received %q, want %q through FIN, completions %d", received, want, completed)
+			}
+		})
+	}
+}
+
+func TestServiceAppendWritable(t *testing.T) {
+	for _, tc := range []struct {
+		name         string
+		wait, revoke bool
+		wantWakes    int
+	}{
+		{name: "guarded only"},
+		{name: "explicit wait", wait: true, wantWakes: 1},
+		{name: "denied suffix", revoke: true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			p := boundServicePair(t, "udp4", 1, 0, func(_ zqic.ConnRef, err error) { t.Fatal(err) })
+			var wakes []zqic.StreamWriter
+			p.adopt(t, appParams(), appParams(), 4, nil, func(w zqic.StreamWriter) { wakes = append(wakes, w) })
+			p.awaitIdle(t)
+			w := p.writer(t)
+			if n, err := w.Write([]byte("abcd")); n != 4 || err != nil {
+				t.Fatal(n, err)
+			}
+			if tc.wait && w.Writable() != iox.ErrWouldBlock {
+				t.Fatal("expected a full window")
+			}
+
+			// The first attempt has no space. The next window holds only efgh.
+			const suffix = "efghij"
+			var offers, replies int
+			grant := func(zqic.StreamWriter) bool {
+				offers++
+				return !tc.revoke || offers == 1
+			}
+			want := len(suffix)
+			var wantErr error
+			if tc.revoke {
+				want, wantErr = 0, zqic.ErrAppendDenied
+			}
+			if err := p.ends[0].Append(w, []byte(suffix), grant, func(n int, err error) {
+				replies++
+				if n != want || err != wantErr {
+					t.Errorf("accepted %d, %v, want %d, %v", n, err, want, wantErr)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return replies != 0 })
+			p.awaitIdle(t)
+			if got := string(p.events[1].streamData); got != "abcd"+suffix[:want] || replies != 1 {
+				t.Fatalf("peer received %q, completions %d", got, replies)
+			}
+			if len(wakes) != tc.wantWakes {
+				t.Fatalf("OnWritable called %d times, want %d", len(wakes), tc.wantWakes)
+			}
+			if tc.wait && wakes[0] != w {
+				t.Fatal("OnWritable returned a different writer")
 			}
 		})
 	}
@@ -668,11 +796,141 @@ func TestServiceAppendAfterACK(t *testing.T) {
 	p.pollUntil(t, func() bool { return eof })
 }
 
+func TestServiceReplyAfterReceiveEnd(t *testing.T) {
+	var reader zqic.StreamReader
+	p := newServicePair(t, "udp4", func(r zqic.StreamReader) { reader = r })
+	st, err := p.flights[0].OpenStream()
+	if err != nil || !p.flights[0].SendStream(st.ID, 0, []byte("get"), true) {
+		t.Fatal("send request", err)
+	}
+	p.pollUntil(t, func() bool { return reader != (zqic.StreamReader{}) })
+	first, second, err := reader.Peek()
+	if err != nil || string(first) != "get" || len(second) != 0 || reader.Consume(3) != nil {
+		t.Fatal("request", err)
+	}
+	if _, _, err := reader.Peek(); err != io.EOF {
+		t.Fatal("request FIN", err)
+	}
+	w, err := p.flights[1].StreamWriter(reader.ID())
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The four-byte writer must wait for an ACK to finish the reply.
+	const reply = "value"
+	if err := p.ends[1].Append(w, []byte(reply), nil, func(n int, err error) {
+		if err != nil || n != len(reply) {
+			t.Fatal("reply", n, err)
+		}
+		if err := w.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return p.events[0].streamFin })
+	if _, _, err := reader.Peek(); err != io.EOF || string(p.events[0].streamData) != reply {
+		t.Fatal("completed exchange", err, string(p.events[0].streamData))
+	}
+}
+
+func TestServiceReassemblyAcrossWrap(t *testing.T) {
+	params := appParams()
+	params.InitialMaxStreamDataUni = 128
+	var reader zqic.StreamReader
+	calls := 0
+	p := newServicePairWithParams(t, "udp4", params, func(r zqic.StreamReader) {
+		reader = r
+		calls++
+	})
+	client := p.flights[0]
+	st, err := client.OpenUniStream()
+	if err != nil || !client.SendStream(st.ID, 0, bytes.Repeat([]byte{'x'}, 112), false) {
+		t.Fatal("prefix", err)
+	}
+	p.pollUntil(t, func() bool { return calls > 0 })
+	if err := reader.Consume(112); err != nil {
+		t.Fatal(err)
+	}
+	const suffix = "abcdefghijklmnopqrstuvwxyz012345"
+	if err := reader.Readable(len(suffix)); err != iox.ErrWouldBlock {
+		t.Fatal("wait for suffix", err)
+	}
+	p.pollUntil(t, func() bool { return st.SendMaxData >= 112+uint64(len(suffix)) })
+	for i := 1; i < len(suffix); i += 2 {
+		if !client.SendStream(st.ID, uint64(112+i), []byte(suffix[i:i+1]), false) {
+			t.Fatal("sparse byte", i)
+		}
+	}
+	p.awaitIdle(t)
+	if _, _, err := reader.Peek(); calls != 1 || err != iox.ErrWouldBlock {
+		t.Fatal("read across gap", calls, err)
+	}
+	if !client.SendStream(st.ID, 112, []byte(suffix), true) {
+		t.Fatal("repair")
+	}
+	p.pollUntil(t, func() bool { return calls > 1 })
+	a, b, err := reader.Peek()
+	if err != nil || calls != 2 || string(a) != suffix[:16] || string(b) != suffix[16:] {
+		t.Fatal("wrapped suffix", string(a), string(b), calls, err)
+	}
+	if err := reader.Consume(len(suffix)); err != nil {
+		t.Fatal(err)
+	}
+	if _, _, err := reader.Peek(); err != io.EOF {
+		t.Fatal("FIN", err)
+	}
+}
+
 func TestServiceRetainedReaderReturnsCredit(t *testing.T) {
 	params := appParams()
 	t.Run("stream", func(t *testing.T) { testRetainedReaderCredit(t, params) })
 	params.InitialMaxData = 8
 	t.Run("connection", func(t *testing.T) { testRetainedReaderCredit(t, params) })
+}
+
+func TestServiceReliableResetReturnsCredit(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, func(_ zqic.ConnRef, err error) { t.Error(err) })
+	peer := openingPeer(t)
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+	local, remote := appParams(), appParams()
+	local.InitialSourceCID, remote.InitialSourceCID = []byte("cl"), []byte("sv")
+	local.InitialMaxData, local.ReliableResetEnabled = 8, true
+	cfg := appConfig(t, zqic.ClientRole, local, remote, nil)
+	cfg.PeerCID, _ = zqic.NewConnID(remote.InitialSourceCID)
+	var order []zqic.StreamID
+	cfg.OnReadable = func(r zqic.StreamReader) {
+		order = append(order, r.ID())
+	}
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := p.ends[0].Adopt(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	keys := appConfig(t, zqic.ServerRole, remote, local, nil).Keys
+	send := func(pn uint64, body []byte) {
+		t.Helper()
+		if _, err := peer.WriteToUDPAddrPort(sealApplicationPacket(t, keys, "cl", pn, body), path.Local); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// The peer needs six bytes of new connection credit before it can
+	// send on stream 7. Stream 3 still has a gap at its first byte.
+	send(0, append([]byte{byte(zqic.FrameHandshakeDone)}, resetAtEight(t, 3, 2)...))
+	if limit := p.readPortPacket(t, peer, path.Local, keys).maxData; limit != 14 || len(order) != 0 {
+		t.Fatal("credit before gap fill", limit, order)
+	}
+	send(1, appStream(7, 0, "123456", true))
+	p.pollUntil(t, func() bool { return len(order) != 0 })
+	send(2, appStream(3, 0, "ab", false))
+	p.pollUntil(t, func() bool { return len(order) >= 2 })
+	if len(order) != 2 || order[0] != 7 || order[1] != 3 {
+		t.Fatal("read order", order)
+	}
 }
 
 func TestServiceGuardedAppendsShareReceiveCredit(t *testing.T) {
@@ -759,6 +1017,122 @@ func TestServiceGuardedAppendsShareReceiveCredit(t *testing.T) {
 	}
 }
 
+func TestServiceStreamAvailableFromIdle(t *testing.T) {
+	params := appParams()
+	params.InitialMaxStreamsBidi, params.InitialMaxStreamsUni = 0, 0
+	p := newServicePairWithParams(t, "udp4", params, nil)
+	p.awaitIdle(t)
+	var wakes, replies [2]int
+	for i, f := range p.flights {
+		kind, open, id := zqic.StreamUni, f.OpenUniStream, zqic.StreamID(2)
+		if i == 1 {
+			kind, open, id = zqic.StreamBidi, f.OpenStream, 1
+		}
+		if _, err := open(); err != zqic.ErrStreamLimit {
+			t.Fatal("initial limit", i, err)
+		}
+		err := f.StreamAvailable(kind, func() {
+			wakes[i]++
+			st, err := open()
+			if err != nil || st.ID != id {
+				t.Fatalf("side %d opened %v, %v", i, st, err)
+			}
+			w, err := f.StreamWriter(id)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := p.ends[i].Append(w, []byte{byte(id)}, func(v zqic.StreamWriter) bool {
+				return v.ID() == id
+			}, func(n int, err error) {
+				replies[i]++
+				if n != 1 || err != nil {
+					t.Fatal("append", i, n, err)
+				}
+				if err := w.CloseWrite(); err != nil {
+					t.Fatal(err)
+				}
+			}); err != nil {
+				t.Fatal(err)
+			}
+		})
+		if !iox.IsWouldBlock(err) {
+			t.Fatal("wait", i, err)
+		}
+	}
+	p.pollUntil(t, func() bool { return p.events[0].streamFin && p.events[1].streamFin })
+	p.awaitIdle(t)
+	if wakes != [2]int{1, 1} || replies != wakes ||
+		!bytes.Equal(p.events[0].streamData, []byte{1}) || !bytes.Equal(p.events[1].streamData, []byte{2}) {
+		t.Fatal(wakes, replies, p.events[0].streamData, p.events[1].streamData)
+	}
+}
+
+func TestServiceReplyOnFirstGrant(t *testing.T) {
+	params := appParams()
+	params.InitialMaxStreamDataBL = 0
+	p := newServicePairWithParams(t, "udp4", params, nil)
+	client, server := p.flights[0], p.flights[1]
+	st, err := client.OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	calls := 0
+	p.events[1].onStream = func(id zqic.StreamID) {
+		calls++
+		if id != st.ID || !server.SendStream(id, 0, []byte("r"), true) {
+			t.Fatal("cannot reply on first grant", id)
+		}
+	}
+	// The client grants a reply without sending any request bytes.
+	p.awaitIdle(t)
+	if err := client.RaiseStreamReceiveWindow(st.ID, 1); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return p.events[0].streamFin })
+	p.awaitIdle(t)
+	if calls != 1 || string(p.events[0].streamData) != "r" || len(p.events[1].streamData) != 0 {
+		t.Fatal("first reply", calls, p.events[0].streamData, p.events[1].streamData)
+	}
+}
+
+func TestServicePeerStreamWindow(t *testing.T) {
+	params := appParams()
+	params.InitialMaxStreamsUni = 0
+	var reader zqic.StreamReader
+	p := newServicePairWithParams(t, "udp4", params, func(r zqic.StreamReader) { reader = r })
+	client, server := p.flights[0], p.flights[1]
+	setWindow(t, server, zqic.StreamUni, 0)
+	p.awaitIdle(t)
+	// A silent client never requests a batch. The owner alone wakes the service.
+	setWindow(t, server, zqic.StreamUni, 1)
+	p.pollUntil(t, func() bool { return client.StreamAvailable(zqic.StreamUni, nil) == nil })
+	w := p.writer(t)
+	if n, err := w.Write([]byte("x")); n != 1 || err != nil {
+		t.Fatal(n, err)
+	}
+	if err := w.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return reader != (zqic.StreamReader{}) })
+	wakes := 0
+	waitStream(t, client, zqic.StreamUni, func() { wakes++ })
+	p.awaitIdle(t)
+	if wakes != 0 {
+		t.Fatal("blocked report bypassed the held read")
+	}
+	if err := reader.Consume(1); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return wakes != 0 })
+	st, err := client.OpenUniStream()
+	if wakes != 1 || err != nil || st.ID != w.ID()+4 {
+		t.Fatal("replacement stream", wakes, st, err)
+	}
+	if _, err := client.OpenUniStream(); err != zqic.ErrStreamLimit {
+		t.Fatal("more than one slot returned", err)
+	}
+}
+
 func TestServiceRetainedReaderReturnsStreamSlot(t *testing.T) {
 	params := appParams()
 	params.InitialMaxStreamsUni = 1
@@ -841,6 +1215,34 @@ func testRetainedReaderCredit(t *testing.T, params zqic.TransportParams) {
 		_, _, err := reader.Peek()
 		return err == io.EOF
 	})
+}
+
+func TestServiceIdleGuardedAppend(t *testing.T) {
+	p := newServicePair(t, "udp4", nil)
+	p.awaitIdle(t)
+	if err := p.ends[0].Wake(); err != nil {
+		t.Fatal(err)
+	}
+	p.awaitIdle(t)
+	w := p.writer(t)
+	replies := 0
+	err := p.ends[0].Append(w, []byte("ping"), func(zqic.StreamWriter) bool { return true }, func(n int, err error) {
+		replies++
+		if n != 4 || err != nil {
+			t.Errorf("append accepted %d bytes, error %v", n, err)
+		}
+		// Leave the stream open. Only the append can wake this flight.
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return len(p.events[1].streamData) >= 4 })
+	if got := string(p.events[1].streamData); got != "ping" || replies != 1 {
+		t.Fatalf("received %q, replies %d", got, replies)
+	}
+	p.awaitIdle(t)
+	p.ends[0].Close()
+	p.pollUntil(t, func() bool { _, live := p.refs[0].Flight(); return !live })
 }
 
 func TestServiceIdleFlightOutput(t *testing.T) {
@@ -1001,6 +1403,9 @@ func TestServiceBlockedAppendWaitsForGrantWake(t *testing.T) {
 		t.Fatal("full local window", n, err)
 	}
 	allowed = false
+	// The admitted prefix can elicit an ACK for DATA_BLOCKED. Neither
+	// that ACK nor the host completion should recheck the parked suffix.
+	p.awaitIdle(t)
 	if err := p.runtime.Poll(); !iox.IsWouldBlock(err) || checks != 1 || replies != 0 {
 		t.Fatalf("idle poll returned %v with %d checks and %d replies", err, checks, replies)
 	}
@@ -1021,12 +1426,15 @@ func TestServiceAppendOnClosedWriter(t *testing.T) {
 	}{
 		{"FIN before retry", zqic.StreamWriter.CloseWrite, false},
 		{"reset before retry", func(w zqic.StreamWriter) error { return w.ResetWrite(23) }, false},
+		{"prefix before retry", func(w zqic.StreamWriter) error { return w.ResetWriteAt(23, 2) }, false},
 		{"FIN during grant", zqic.StreamWriter.CloseWrite, true},
 		{"reset during grant", func(w zqic.StreamWriter) error { return w.ResetWrite(23) }, true},
+		{"prefix during grant", func(w zqic.StreamWriter) error { return w.ResetWriteAt(23, 2) }, true},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			params := appParams()
 			params.InitialMaxData = 0
+			params.ReliableResetEnabled = true
 			p := newServicePairWithParams(t, "udp4", params, nil)
 			p.awaitIdle(t)
 			s, w := p.ends[0], p.writer(t)
@@ -1432,6 +1840,31 @@ func TestServiceCloseCauseWithParkedAppend(t *testing.T) {
 	}
 }
 
+func TestServiceShorterPeerCID(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, nil)
+	peer := openingPeer(t)
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+	f, short := clientWithCIDChoice(t, time.Now(), shortCIDPacketSize)
+	if _, err := p.ends[0].Adopt(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return p.pollIdle(t) })
+	if at, ok := f.NextDeadline(time.Now()); ok {
+		t.Fatal("unexpected wake", at)
+	}
+	if err := f.SetPeerCID(short); err != nil {
+		t.Fatal(err)
+	}
+	keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+	packet := p.readPortPacket(t, peer, path.Local, keys)
+	if packet.dcid != "sv" || packet.Size != shortCIDPacketSize || !packet.ordinary {
+		t.Fatalf("sent %d bytes to %q", packet.Size, packet.dcid)
+	}
+}
+
 func TestServiceHandoffPreferredAddressCID(t *testing.T) {
 	token := [16]byte{1, 2, 3, 4}
 	server := peerPreferredParams(t, "sv", token)
@@ -1481,6 +1914,62 @@ func TestServicePortChangeAfterHandoff(t *testing.T) {
 	probe := p.readPortPacket(t, peer, path.Local, keys)
 	if probe.dcid != "cl" || len(probe.challenge) != 8 || string(probe.response) != "new-port" || probe.largestACK != 1 || probe.Size > 3*len(wire) {
 		t.Fatalf("%d bytes to CID %q with challenge %x, response %q and largest ACK %d", probe.Size, probe.dcid, probe.challenge, probe.response, probe.largestACK)
+	}
+}
+
+func TestServiceACKAfterEviction(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, nil)
+	peer := openingPeer(t)
+	path := zqic.DatagramPath{Local: p.ends[0].LocalAddr(), Peer: peer.LocalAddr().(*net.UDPAddr).AddrPort()}
+	keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+	h := new(datagramObserver)
+	f := routedFlight(t, zqic.ClientRole, "cl", "sv", 0, h)
+	packet := func(pn uint64, data byte) []byte {
+		return sealApplicationPacket(t, keys, "cl", pn, []byte{byte(zqic.FrameDatagram), data})
+	}
+	padding := func(pn uint64) []byte {
+		return sealApplicationPacket(t, keys, "cl", pn, []byte{byte(zqic.FramePadding)})
+	}
+	var scratch [1200]byte
+	open := func(wire []byte) {
+		t.Helper()
+		if err := f.OpenPacket(scratch[:], wire, 3, time.Now()); err != nil {
+			t.Fatal(err)
+		}
+	}
+	// Seal in number order and delay delivery of packets 1 and 3.
+	original := packet(0, 'a')
+	open(original)
+	delayed := packet(1, 'b')
+	open(padding(2))
+	merge := packet(3, 'c')
+	for pn := uint64(4); pn <= 64; pn += 2 {
+		open(padding(pn))
+	}
+	open(delayed)
+	if _, err := p.ends[0].Adopt(path, f); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Start(t.Context()); err != nil {
+		t.Fatal(err)
+	}
+	check := func() {
+		t.Helper()
+		if ack := p.readPortPacket(t, peer, path.Local, keys); ack.smallestACK != 1 || ack.largestACK != 64 {
+			t.Fatal("ACK across handoff", ack)
+		}
+	}
+	check()
+	// Replay the discarded packet on the socket, then merge the two
+	// lowest runs. Only the new DATAGRAM should reach the handler.
+	for _, wire := range [][]byte{original, merge} {
+		if _, err := peer.WriteToUDPAddrPort(wire, path.Local); err != nil {
+			t.Fatal(err)
+		}
+	}
+	check()
+	if h.calls != 3 || string(h.datagramData) != "abc" {
+		t.Fatalf("received %d callbacks with %q", h.calls, h.datagramData)
 	}
 }
 
@@ -1925,6 +2414,442 @@ func TestServiceCoalescedPortAllowance(t *testing.T) {
 				}
 				return false
 			})
+		})
+	}
+}
+
+func TestServiceParkedAppendOffers(t *testing.T) {
+	params := appParams()
+	params.InitialMaxStreamDataUni = 0
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 3)
+	p.awaitIdle(t)
+	s := p.ends[0]
+	a, b := p.writer(t), p.writer(t)
+	var checks, replies [2]int
+	revoke := false
+	for i, w := range []zqic.StreamWriter{a, b} {
+		err := s.Append(w, []byte("abcdef"), func(zqic.StreamWriter) bool {
+			checks[i]++
+			return !revoke
+		}, func(n int, err error) {
+			replies[i]++
+			want := io.ErrClosedPipe
+			if i == 1 {
+				want = zqic.ErrAppendDenied
+			}
+			if n != 4 || err != want {
+				t.Errorf("writer %d returned (%d, %v), want (4, %v)", i, n, err, want)
+			}
+		})
+		if err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.pollUntil(t, func() bool { return checks[0] != 0 && checks[1] != 0 })
+
+	// Only the bidirectional stream can send. Its ACK must resume its own suffix.
+	stream, err := p.flights[0].OpenStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	active, err := p.flights[0].StreamWriter(stream.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var offers, completed int
+	if err := s.Append(active, []byte("123456"), func(zqic.StreamWriter) bool {
+		offers++
+		return true
+	}, func(n int, err error) {
+		completed++
+		if n != 6 || err != nil {
+			t.Errorf("active append returned (%d, %v)", n, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return completed != 0 && len(p.events[1].streamData) >= 6 })
+	p.awaitIdle(t)
+	if got := string(p.events[1].streamData); got != "123456" || offers != 2 || completed != 1 {
+		t.Errorf("active stream delivered %q in %d offers and %d completions", got, offers, completed)
+	}
+
+	// Finishing a moves b into its slot. A later wake must still find b.
+	if err := a.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return replies[0] != 0 })
+	if checks != [2]int{1, 1} || replies != [2]int{1, 0} {
+		t.Errorf("unrelated work reached parked writers: checks %v, replies %v", checks, replies)
+	}
+	revoke = true
+	for range 2 {
+		if err := s.Wake(); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.pollUntil(t, func() bool { return replies[1] != 0 })
+	if checks != [2]int{1, 2} || replies != [2]int{1, 1} {
+		t.Fatalf("after grant wake: checks %v, replies %v", checks, replies)
+	}
+}
+
+func TestServiceAppendWakeDuringGrant(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithParams(t, "udp4", params, nil)
+	p.awaitIdle(t)
+	s, w := p.ends[0], p.writer(t)
+	var checks, replies int
+	if err := s.Append(w, []byte("abcdef"), func(zqic.StreamWriter) bool {
+		checks++
+		if checks == 1 {
+			if err := s.Wake(); err != nil {
+				t.Fatal(err)
+			}
+			return true
+		}
+		return false
+	}, func(n int, err error) {
+		replies++
+		if n != 4 || err != zqic.ErrAppendDenied {
+			t.Errorf("withdrawn suffix returned (%d, %v)", n, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return replies != 0 })
+	if checks != 2 || replies != 1 {
+		t.Fatalf("got %d grant checks and %d completions", checks, replies)
+	}
+}
+
+func TestServiceAppendRetireDuringGrant(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 3)
+	p.awaitIdle(t)
+	cause := errors.New("aborted during grant")
+	var replies [3]int
+	var checks int
+	for i := range replies {
+		w := p.writer(t)
+		if err := p.ends[0].Append(w, []byte("abcde"), func(zqic.StreamWriter) bool {
+			checks++
+			// On the second pass one suffix has parked again, one is
+			// in this grant and one is still waiting in the batch.
+			if checks == len(replies)+2 {
+				if err := p.refs[0].Abort(cause); err != nil {
+					t.Fatal(err)
+				}
+			}
+			return true
+		}, func(n int, err error) {
+			replies[i]++
+			if n != 4 || err != cause || replies[i] != 1 {
+				t.Fatalf("writer %d reply %d returned (%d, %v)", i, replies[i], n, err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.pollUntil(t, func() bool { return checks >= len(replies) })
+	if err := p.ends[0].Wake(); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return replies == [3]int{1, 1, 1} })
+	if checks != len(replies)+2 {
+		t.Fatalf("got %d grant checks", checks)
+	}
+}
+
+func TestServiceAppendSharedACKAbort(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 2, nil)
+	cause := errors.New("aborted from OnWritable")
+	var wakes int
+	p.adopt(t, appParams(), appParams(), 4, nil, func(zqic.StreamWriter) {
+		wakes++
+		if err := p.refs[0].Abort(cause); err != nil {
+			t.Fatal(err)
+		}
+	})
+	p.awaitIdle(t)
+
+	// The two windows fit in one packet. The first writable callback can
+	// detach their shared route before either parked suffix gets an offer.
+	var checks, replies [2]int
+	for i := range checks {
+		w := p.writer(t)
+		if n, err := w.Write([]byte("abcd")); n != 4 || err != nil {
+			t.Fatal(n, err)
+		}
+		if err := w.Writable(); err != iox.ErrWouldBlock {
+			t.Fatal(err)
+		}
+		if err := p.ends[0].Append(w, []byte("!"), func(zqic.StreamWriter) bool {
+			checks[i]++
+			return true
+		}, func(n int, err error) {
+			replies[i]++
+			if n != 0 || err != cause {
+				t.Errorf("writer %d returned (%d, %v)", i, n, err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	p.pollUntil(t, func() bool { return replies[0] != 0 && replies[1] != 0 })
+	if wakes != 1 || checks != [2]int{1, 1} || replies != [2]int{1, 1} {
+		t.Fatalf("wakes %d, grant checks %v, replies %v", wakes, checks, replies)
+	}
+}
+
+func (p *servicePair) adoptAppendClient(t testing.TB, params zqic.TransportParams) (zqic.ConnRef, *zqic.ApplicationFlight) {
+	t.Helper()
+	local, peer := params, params
+	local.InitialSourceCID, peer.InitialSourceCID = []byte("aa"), []byte("bb")
+	cfg := appConfig(t, zqic.ClientRole, local, peer, nil)
+	cfg.PeerCID, _ = zqic.NewConnID(peer.InitialSourceCID)
+	cfg.StreamSendBufferSize = 4
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s := p.ends[0]
+	path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}
+	ref, err := s.Adopt(path, f)
+	if err != nil {
+		t.Fatal(err)
+	}
+	return ref, f
+}
+
+func TestServiceAppendUnrelatedRetirement(t *testing.T) {
+	// Retiring an idle connection should leave the same notifications in
+	// place, whichever order the owner uses for them.
+	run := func(retire bool) [3]zqic.StreamID {
+		var order [3]zqic.StreamID
+		p := boundServicePair(t, "udp4", 2, len(order), nil)
+		params := appParams()
+		params.InitialMaxData = 0
+		p.adopt(t, params, params, 4, nil, nil)
+		other, _ := p.adoptAppendClient(t, params)
+		var checks, replies int
+		a, b, c := p.writer(t), p.writer(t), p.writer(t)
+		for _, w := range []zqic.StreamWriter{a, b, c} {
+			var replied bool
+			err := p.ends[0].Append(w, []byte("abcde"), func(zqic.StreamWriter) bool {
+				checks++
+				return true
+			}, func(n int, err error) {
+				if n != 4 || err != io.ErrClosedPipe || replied {
+					t.Fatalf("writer %d returned (%d, %v) after %d replies", w.ID(), n, err, replies)
+				}
+				replied = true
+				order[replies] = w.ID()
+				replies++
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+		p.pollUntil(t, func() bool { return checks >= len(order) })
+		// Remove the middle writer first, then its successor.
+		for _, w := range []zqic.StreamWriter{b, c, a} {
+			if err := w.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if retire {
+			if err := other.Abort(urex.ErrClosed); err != nil {
+				t.Fatal(err)
+			}
+		}
+		p.pollUntil(t, func() bool { return replies == len(order) })
+		if checks != len(order) {
+			t.Fatal("grant checks", checks, "replies", order)
+		}
+		return order
+	}
+	if live, retired := run(false), run(true); live != retired {
+		t.Fatalf("unrelated retirement changed ready writers from %v to %v", live, retired)
+	}
+}
+
+func TestServiceAppendMixedGrants(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 4)
+	p.awaitIdle(t)
+	s := p.ends[0]
+	a, b, c, d := p.writer(t), p.writer(t), p.writer(t), p.writer(t)
+	var replies [5]int
+	done := func(i, want int, cause error) func(int, error) {
+		return func(n int, err error) {
+			replies[i]++
+			if n != want || err != cause || replies[i] != 1 {
+				t.Fatalf("request %d returned (%d, %v), replies %v", i, n, err, replies)
+			}
+		}
+	}
+	queue := func(w zqic.StreamWriter, grant func(zqic.StreamWriter) bool, reply func(int, error)) {
+		if err := s.Append(w, []byte("abcde"), grant, reply); err != nil {
+			t.Fatal(err)
+		}
+	}
+	var checks [2]int
+	queue(a, nil, done(0, 4, urex.ErrClosed))
+	queue(b, func(zqic.StreamWriter) bool {
+		checks[0]++
+		if checks[0] == 1 {
+			// Grow the table and move a while it still awaits its first offer.
+			queue(d, nil, done(3, 4, io.ErrClosedPipe))
+			queue(c, func(zqic.StreamWriter) bool {
+				checks[1]++
+				return checks[1] < 3
+			}, done(2, 4, zqic.ErrAppendDenied))
+			return true
+		}
+		return false
+	}, func(n int, err error) {
+		done(1, 4, zqic.ErrAppendDenied)(n, err)
+		// Reuse b without a grant. Its window is still full.
+		queue(b, nil, done(4, 0, urex.ErrClosed))
+		if err := d.CloseWrite(); err != nil {
+			t.Fatal(err)
+		}
+	})
+	p.pollUntil(t, func() bool { return checks == [2]int{1, 1} })
+	for _, i := range []int{3, 2} {
+		if err := s.Wake(); err != nil {
+			t.Fatal(err)
+		}
+		p.pollUntil(t, func() bool { return replies[i] != 0 })
+	}
+	if checks != [2]int{2, 3} || replies != [5]int{0, 1, 1, 1, 0} {
+		t.Fatal("grant checks", checks, "replies", replies)
+	}
+	s.Close()
+	p.pollUntil(t, func() bool { return replies == [5]int{1, 1, 1, 1, 1} })
+}
+
+func TestServiceAppendAfterSlotReuse(t *testing.T) {
+	t.Run("parked", func(t *testing.T) { testAppendSlotReuse(t, false) })
+	t.Run("during grant", func(t *testing.T) { testAppendSlotReuse(t, true) })
+}
+
+func testAppendSlotReuse(t *testing.T, duringGrant bool) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 2)
+	p.awaitIdle(t)
+	s, old := p.ends[0], p.writer(t)
+	cause := errors.New("replaced connection")
+	var next zqic.StreamWriter
+	var replies [2]int
+	replace := func() {
+		if err := p.refs[0].Abort(cause); err != nil {
+			t.Fatal(err)
+		}
+		// Reuse the only connection slot and grow the one-entry append
+		// table before the original request has completed.
+		_, p.flights[0] = p.adoptAppendClient(t, params)
+		next = p.writer(t)
+		if next.ID() != old.ID() {
+			t.Fatal("expected the same stream ID")
+		}
+		if err := s.Append(next, []byte("next"), nil, func(n int, err error) {
+			replies[1]++
+			if n != 4 || err != nil {
+				t.Errorf("replacement writer returned (%d, %v)", n, err)
+			}
+		}); err != nil {
+			t.Fatal(err)
+		}
+	}
+	checks := 0
+	grant := func(zqic.StreamWriter) bool {
+		checks++
+		if duringGrant && checks == 2 {
+			replace()
+			return false // The abort takes precedence over this refusal.
+		}
+		return true
+	}
+	if err := s.Append(old, []byte("abcdef"), grant, func(n int, err error) {
+		replies[0]++
+		if n != 4 || err != cause {
+			t.Errorf("old writer returned (%d, %v)", n, err)
+		}
+	}); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return old.Writable() == iox.ErrWouldBlock })
+	wantChecks := 1
+	if duringGrant {
+		wantChecks++
+		if err := s.Wake(); err != nil {
+			t.Fatal(err)
+		}
+	} else {
+		replace()
+	}
+	p.pollUntil(t, func() bool { return replies[0] != 0 && replies[1] != 0 })
+	if checks != wantChecks || replies != [2]int{1, 1} || next.Writable() != iox.ErrWouldBlock {
+		t.Fatalf("after reuse: grants %d, replies %v, writable %v", checks, replies, next.Writable())
+	}
+	if _, live := p.refs[0].Flight(); live || old.Writable() != zqic.ErrInvalidTransition {
+		t.Fatal("retired handle reached the replacement connection")
+	}
+}
+
+func BenchmarkServiceParkedAppends(b *testing.B) {
+	benchmarkServiceParkedAppends(b, false)
+}
+
+func BenchmarkServiceConnectionBlockedAppends(b *testing.B) {
+	benchmarkServiceParkedAppends(b, true)
+}
+
+func benchmarkServiceParkedAppends(b *testing.B, connectionBlocked bool) {
+	for _, parked := range []int{0, 64, 1024} {
+		b.Run(fmt.Sprintf("parked=%d", parked), func(b *testing.B) {
+			params := appParams()
+			params.InitialMaxStreamsUni = uint64(parked)
+			if connectionBlocked {
+				params.InitialMaxData = 0
+			} else {
+				params.InitialMaxStreamDataUni = 0
+			}
+			params.MaxAckDelay = 0
+			p := newServicePairWithLimits(b, "udp4", params, params, nil, 4, parked+1)
+			p.awaitIdle(b)
+			checks := 0
+			grant := func(zqic.StreamWriter) bool {
+				checks++
+				return true
+			}
+			for range parked {
+				if err := p.ends[0].Append(p.writer(b), []byte("abcdef"), grant, func(int, error) {}); err != nil {
+					b.Fatal(err)
+				}
+			}
+			p.pollUntil(b, func() bool { return checks >= parked })
+			p.awaitIdle(b)
+			checks = 0
+			data := []byte{'x'}
+			peer := &p.events[1]
+			peer.datagramData = make([]byte, 0, len(data))
+			b.ReportAllocs()
+			for b.Loop() {
+				peer.datagramData = peer.datagramData[:0]
+				if err := p.flights[0].QueueDatagram(data); err != nil {
+					b.Fatal(err)
+				}
+				p.pollUntil(b, func() bool { return len(peer.datagramData) != 0 })
+				p.awaitIdle(b)
+			}
+			b.ReportMetric(float64(checks)/float64(b.N), "checks/op")
 		})
 	}
 }

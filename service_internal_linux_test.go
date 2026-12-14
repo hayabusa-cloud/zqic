@@ -35,6 +35,17 @@ func OpeningCloseTimerForTest(ref ConnRef) (time.Time, time.Duration) {
 	return c.until, c.interval
 }
 
+// Make the armed deadline due between queueing a real UDP reply and polling
+// its completion. The next owner turn still has to detect and report expiry.
+func ReachOpeningDeadlineForTest(t testing.TB, ref ConnRef) {
+	t.Helper()
+	o := ref.pendingOpening()
+	if o == nil || o.until.IsZero() || !o.now.Before(o.until) {
+		t.Fatal("expected a live opening with a future deadline")
+	}
+	o.until = time.Now()
+}
+
 func TestServicePhysicalSendResult(t *testing.T) {
 	for _, tc := range []struct {
 		written int
@@ -52,6 +63,164 @@ func TestServicePhysicalSendResult(t *testing.T) {
 				t.Errorf("written %d, target %v, logical %v: got %v, want %v", tc.written, tc.target, logical, got, tc.want)
 			}
 		}
+	}
+}
+
+// Keep endpoint capacity fixed to measure the cost of provisioning writes.
+func BenchmarkServiceAppendStorage(b *testing.B) {
+	const capacity = 1024
+	for _, limit := range []int{1, capacity} {
+		b.Run(fmt.Sprintf("limit=%d", limit), func(b *testing.B) {
+			cfg := ServiceConfig{
+				EndpointConfig: EndpointConfig{Capacity: capacity, LocalCIDLength: 2},
+				PendingAppends: limit, MaxPacket: MaxDatagramSize, Receives: 1,
+			}
+			b.ReportAllocs()
+			for b.Loop() {
+				if _, err := NewService(cfg); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// Fill each four-byte window and leave one byte outstanding. Reserve a
+// spare writer and request for measuring turnover with a full cohort.
+func parkedAppends(b *testing.B, parked, guarded int) (*Service, *ApplicationFlight, *int) {
+	b.Helper()
+	s, err := NewService(ServiceConfig{
+		EndpointConfig: EndpointConfig{Capacity: 2, LocalCIDLength: 2},
+		PendingAppends: parked + 1, MaxPacket: MaxDatagramSize, Receives: 1,
+	})
+	if err != nil {
+		b.Fatal(err)
+	}
+	path := DatagramPath{Local: netip.MustParseAddrPort("127.0.0.1:3000"), Peer: netip.MustParseAddrPort("127.0.0.1:3001")}
+	ref, err := s.endpoint.reserveSlot(path)
+	if err != nil {
+		b.Fatal(err)
+	}
+	c := NewConn(nil, 0, 0, uint64(parked+1))
+	c.State, c.initiator = ConnEstablished, StreamInitClient
+	f := &ApplicationFlight{conn: c, writeSize: 4}
+	s.endpoint.attach(ref, f)
+	checks := 0
+	allow := func(StreamWriter) bool { checks++; return true }
+	for i := range parked {
+		st, err := f.OpenUniStream()
+		if err != nil {
+			b.Fatal(err)
+		}
+		w, err := f.StreamWriter(st.ID)
+		if err != nil {
+			b.Fatal(err)
+		}
+		var grant func(StreamWriter) bool
+		if i < guarded {
+			grant = allow
+		}
+		if err := s.Append(w, []byte("abcde"), grant, func(int, error) { b.Fatal("unexpected reply") }); err != nil {
+			b.Fatal(err)
+		}
+	}
+	s.advanceAppends()
+	if checks != guarded || len(s.appends) != parked {
+		b.Fatal("initial offers", checks, len(s.appends))
+	}
+	return s, f, &checks
+}
+
+func BenchmarkServiceAppendWake(b *testing.B) {
+	for _, guarded := range []int{0, 1, 1024} {
+		b.Run(fmt.Sprintf("grants=%d", guarded), func(b *testing.B) {
+			s, _, checks := parkedAppends(b, 1024, guarded)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := s.Wake(); err != nil {
+					b.Fatal(err)
+				}
+				s.advanceAppends()
+			}
+			if *checks != (b.N+1)*guarded {
+				b.Fatal("grant calls", *checks)
+			}
+		})
+	}
+}
+
+func BenchmarkServiceAppendTurnover(b *testing.B) {
+	benchmarkAppendTurnover(b, false)
+}
+
+func BenchmarkServiceAppendStall(b *testing.B) {
+	benchmarkAppendTurnover(b, true)
+}
+
+func benchmarkAppendTurnover(b *testing.B, stall bool) {
+	for _, parked := range []int{0, 1024} {
+		b.Run(fmt.Sprintf("parked=%d", parked), func(b *testing.B) {
+			s, f, _ := parkedAppends(b, parked, 0)
+			st, err := f.OpenUniStream()
+			if err != nil {
+				b.Fatal(err)
+			}
+			w, err := f.StreamWriter(st.ID)
+			if err != nil {
+				b.Fatal(err)
+			}
+			if stall {
+				if n, err := w.Write([]byte("full")); err != nil || n != 4 {
+					b.Fatal(n, err)
+				}
+			}
+			var allow bool
+			grant := func(StreamWriter) bool { return allow }
+			done := func(n int, err error) {
+				if n != 0 || err != ErrAppendDenied {
+					b.Fatal(n, err)
+				}
+			}
+			data := []byte("x")
+			b.ReportAllocs()
+			for b.Loop() {
+				allow = stall
+				if err := s.Append(w, data, grant, done); err != nil {
+					b.Fatal(err)
+				}
+				s.advanceAppends()
+				if stall {
+					allow = false
+					if err := s.Wake(); err != nil {
+						b.Fatal(err)
+					}
+					s.advanceAppends()
+				}
+			}
+		})
+	}
+}
+
+// Isolate slot turnover and the following append pass from TLS, packet I/O
+// and flight construction. Only the surviving connection has pending writes.
+func BenchmarkServiceAppendRetirement(b *testing.B) {
+	path := DatagramPath{Local: netip.MustParseAddrPort("127.0.0.1:3000"), Peer: netip.MustParseAddrPort("127.0.0.1:3001")}
+	for _, parked := range []int{0, 64, 1024} {
+		b.Run(fmt.Sprintf("parked=%d", parked), func(b *testing.B) {
+			s, _, _ := parkedAppends(b, parked, 0)
+			ep := s.endpoint
+			closed := &ApplicationFlight{conn: &Conn{State: ConnClosed}}
+			b.ReportAllocs()
+			for b.Loop() {
+				ref, err := ep.reserveSlot(path)
+				if err != nil {
+					b.Fatal(err)
+				}
+				ep.attach(ref, closed)
+				ep.remove(ref.slot)
+				s.advanceAppends()
+			}
+		})
 	}
 }
 

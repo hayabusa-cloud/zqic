@@ -10,9 +10,19 @@ import "io"
 // can call it from OnStream or OnStreamData, including with eager delivery.
 // It never opens a stream. A retained StreamReader can stop the same direction.
 func (f *ApplicationFlight) StopRead(id StreamID, code uint64) error {
-	st := f.conn.Streams.Get(id)
-	if st == nil || st.sendOnly || st.h3Rejected {
+	st, ok := f.conn.lookupReceive(id)
+	if !ok {
 		return ErrInvalidTransition
+	}
+	if st == nil {
+		if code > MaxVarint {
+			return ErrVarintTooLarge
+		}
+		// No bytes have arrived and the stopped window cannot grow. Keep
+		// coverage for the initial grant without allocating payload buffers.
+		st = f.conn.newStreamState(id)
+		st.RecvRing = &RingBuffer{mask: uint64(f.conn.recvBufferSize - 1), holes: receiveHoles(st.RecvMaxData)}
+		f.conn.Streams.Insert(st)
 	}
 	return (StreamReader{f.conn, st}).StopRead(code)
 }
@@ -29,8 +39,8 @@ func (r StreamReader) StopRead(code uint64) error {
 	if code > MaxVarint {
 		return ErrVarintTooLarge
 	}
-	if st.readStop != 0 {
-		if st.readStop == code+1 {
+	if st.readStopped {
+		if st.readValue == code {
 			return nil
 		}
 		return io.ErrClosedPipe
@@ -42,24 +52,17 @@ func (r StreamReader) StopRead(code uint64) error {
 	if st.RecvState == StreamRecvDataRead {
 		return io.EOF
 	}
-	st.readStop = code + 1
-	st.creditPending = false
+	c.Scheduler.removeStreamGrant(st)
+	c.releaseReadSuffix(st, 0)
+	st.readStopped, st.readValue = true, code
 	ring := st.RecvRing
 	ring.buf, ring.scratch = nil, nil
-	c.recvReleased += st.RecvCredit - ring.readOff
 	c.updateConnCredit(false)
 	if c.completeStoppedRead(st) {
 		r.wakeForCredit()
 		return nil
 	}
-	s := &c.Scheduler
-	st.readStopPrev = s.readStopTail
-	if s.readStopTail == nil {
-		s.readStopHead = st
-	} else {
-		s.readStopTail.readStopNext = st
-	}
-	s.readStopTail = st
+	c.Scheduler.readStops.push(st)
 	c.route.wake()
 	return nil
 }
@@ -75,7 +78,7 @@ func (c *Conn) completeStoppedRead(st *Stream) bool {
 		cut = st.ReliableSize
 	}
 	r := st.RecvRing
-	if r.contiguousEnd(r.readOff, r.highOff) < cut {
+	if r.contiguousEnd() < cut {
 		return false
 	}
 	if st.ReliableSizeKnown {
@@ -88,34 +91,17 @@ func (c *Conn) completeStoppedRead(st *Stream) bool {
 }
 
 func (c *Conn) finishReadStop(st *Stream) {
-	st.RecvRing.presence = nil
 	s := &c.Scheduler
-	s.removeReadStop(st)
+	s.readStops.remove(st)
 	// A terminal response settles the request even if its packet ACK is
 	// late. A published host target still owns its ciphertext independently.
 	for i := range s.recovery.fragments {
 		f := &s.recovery.fragments[i]
 		if f.kind == FrameStopSending && f.streamID == uint64(st.ID) {
-			s.recovery.release(f)
+			s.recovery.release(i)
 			s.recovery.compact()
 			break
 		}
 	}
-	c.finishH3Stream(st)
-}
-
-func (s *Scheduler) removeReadStop(st *Stream) {
-	if st.readStopPrev != nil {
-		st.readStopPrev.readStopNext = st.readStopNext
-	} else if s.readStopHead == st {
-		s.readStopHead = st.readStopNext
-	} else {
-		return
-	}
-	if st.readStopNext != nil {
-		st.readStopNext.readStopPrev = st.readStopPrev
-	} else {
-		s.readStopTail = st.readStopPrev
-	}
-	st.readStopPrev, st.readStopNext = nil, nil
+	c.finishReceive(st)
 }

@@ -86,6 +86,61 @@ func (fc *FlowController) Consumed() uint64 {
 // ErrFlowControl indicates a flow control violation.
 var ErrFlowControl = &connError{"zqic: flow control limit exceeded"}
 
+// RaiseReceiveWindow lets the peer send up to window bytes beyond the
+// connection's released byte count. A larger window queues MAX_DATA.
+// Smaller or equal requests leave the window unchanged. A window above
+// [MaxVarint] returns [ErrVarintTooLarge]. A closing connection returns
+// [ErrInvalidTransition].
+func (f *ApplicationFlight) RaiseReceiveWindow(window uint64) error {
+	c := f.conn
+	if c.applicationClosed() {
+		return ErrInvalidTransition
+	}
+	if window > MaxVarint {
+		return ErrVarintTooLarge
+	}
+	if window > c.recvWindow {
+		c.recvWindow = window
+		c.updateConnCredit(true)
+		c.route.wake()
+	}
+	return nil
+}
+
+// RaiseStreamReceiveWindow increases an open receive window relative to
+// the stream's read offset. An owner can call it from OnStream, including
+// for an earlier stream implicitly opened by the same peer. A larger window
+// queues MAX_STREAM_DATA even when the initial window was zero.
+// The first increase from zero reserves the configured receive capacity.
+// Smaller or equal requests have no effect. An unavailable direction returns
+// [ErrInvalidTransition]. A window above [ApplicationConfig.StreamBufferSize]
+// returns [ErrOutOfWindow].
+func (f *ApplicationFlight) RaiseStreamReceiveWindow(id StreamID, window uint64) error {
+	c := f.conn
+	st, ok := c.lookupReceive(id)
+	if !ok || st != nil && !st.canGrantCredit() {
+		return ErrInvalidTransition
+	}
+	if window > uint64(c.recvBufferSize) {
+		return ErrOutOfWindow
+	}
+	if st == nil {
+		if window <= c.initialReceiveWindow(id) {
+			return nil
+		}
+		st = c.materializeStream(id)
+	}
+	if window > st.recvWindow {
+		if st.recvWindow == 0 {
+			c.reserveStreamReceive(st, c.recvBufferSize)
+		}
+		st.recvWindow = window
+		c.updateStreamCredit(st, true)
+		c.route.wake()
+	}
+	return nil
+}
+
 // Slide a fixed receive window when at least half its capacity has been
 // returned. A blocked peer can use a smaller increase immediately.
 func creditDue(current, target, window uint64, force bool) bool {
@@ -100,61 +155,41 @@ func (c *Conn) updateConnCredit(force bool) {
 	}
 }
 
-func (c *Conn) updateStreamCredit(st *Stream, force bool) {
-	if st.RecvState != StreamRecvRecv || st.readStop != 0 {
-		st.creditPending = false
-		return
-	}
-	window := st.recvWindow
-	target := min(uint64(MaxVarint), st.RecvRing.ReadOffset()+window)
-	if !st.creditPending && !creditDue(st.RecvMaxData, target, window, force || st.RecvCredit >= st.RecvMaxData) {
-		return
-	}
-	limit := max(st.RecvMaxData, target)
-	st.creditPending = true
-	if !c.Scheduler.EnqueueMaxStreamData(uint64(st.ID), limit) {
-		c.creditQueueFull = true
-	}
+func (st *Stream) canGrantCredit() bool {
+	return st != nil && !st.sendOnly && st.RecvState == StreamRecvRecv && !st.readStopped
 }
 
-func (c *Conn) flushStreamCredit() {
-	if !c.creditQueueFull || c.Scheduler.nMaxStreamData == len(c.Scheduler.maxStreamData) {
+func (st *Stream) nextStreamLimit() uint64 {
+	return min(uint64(MaxVarint), st.RecvRing.ReadOffset()+st.recvWindow)
+}
+
+func (c *Conn) updateStreamCredit(st *Stream, force bool) {
+	if !st.canGrantCredit() || !c.Scheduler.acceptsFrames() {
 		return
 	}
-	c.creditQueueFull = false
-	for _, st := range c.Streams.streams {
-		if st.creditPending {
-			c.updateStreamCredit(st, true)
-		}
+	target := st.nextStreamLimit()
+	if c.Scheduler.hasStreamGrant(st) || creditDue(st.RecvMaxData, target, st.recvWindow, force || st.RecvCredit >= st.RecvMaxData) {
+		c.Scheduler.queueStreamGrant(st, target)
 	}
 }
 
 // Provision an implicitly opened receive direction only when the owner asks
 // to grant it credit. Each absolute grant must fit the unread ring window.
-func (c *Conn) prepareStreamGrant(sid StreamID, limit uint64) bool {
-	if c.closing() || sid.Type() == StreamUni && sid.Initiator() == c.initiator {
-		return false
+func (c *Conn) prepareStreamGrant(sid StreamID, limit uint64) *Stream {
+	st, ok := c.lookupReceive(sid)
+	if !ok {
+		return nil
 	}
-	if st := c.Streams.Get(sid); st != nil {
-		return st.RecvState == StreamRecvRecv && st.readStop == 0 && st.RecvRing != nil &&
-			limit <= st.RecvRing.ReadOffset()+uint64(len(st.RecvRing.buf))
-	}
-	if c.Streams.isClosed(sid) || limit > uint64(c.recvBufferSize) {
-		return false
-	}
-	if sid.Initiator() != c.initiator {
-		opened := c.peerOpenedBidi
-		if sid.Type() == StreamUni {
-			opened = c.peerOpenedUni
+	if st != nil {
+		if !st.canGrantCredit() || st.RecvRing == nil || limit > st.RecvRing.ReadOffset()+uint64(len(st.RecvRing.buf)) {
+			return nil
 		}
-		if uint64(sid>>2) >= opened {
-			return false
-		}
-	} else if !c.Streams.localOpened(sid) {
-		return false
+		return st
 	}
-	c.materializeStream(sid)
-	return true
+	if limit > uint64(c.recvBufferSize) {
+		return nil
+	}
+	return c.materializeStream(sid)
 }
 
 func (c *Conn) retryLostCredit(path uint64, packets []int64) {
@@ -164,16 +199,11 @@ func (c *Conn) retryLostCredit(path uint64, packets []int64) {
 	if c.pathLimitCarrier.lostOn(path, packets) {
 		c.Scheduler.EnqueueMaxPathID(c.localMaxPathID)
 	}
-	if c.bidiCarrier.lostOn(path, packets) {
-		c.Scheduler.EnqueueMaxStreamsBidi(c.localMaxStreamsBidi)
-	}
-	if c.uniCarrier.lostOn(path, packets) {
-		c.Scheduler.EnqueueMaxStreamsUni(c.localMaxStreamsUni)
-	}
-	for _, st := range c.Streams.streams {
-		if st.creditCarrier.lostOn(path, packets) {
-			st.creditPending = true
-			c.updateStreamCredit(st, true)
+	for i, carrier := range c.streamCountCarrier {
+		if carrier.lostOn(path, packets) && c.Scheduler.acceptsFrames() {
+			g := &c.Scheduler.maxStreams[i]
+			g.lost = true
+			g.enqueue(c.localMaxStreams[i])
 		}
 	}
 }

@@ -33,41 +33,45 @@ type Conn struct {
 	RemoteCIDs   ConnIDSet
 	CryptoSt     *CryptoState
 
-	route                                   ConnRef
-	initiator                               StreamInitiator
-	confirmed                               bool
-	handler                                 Handler
-	closeCause                              error
-	onReadable                              func(StreamReader)
-	nextPN                                  int64
-	largestAckedPN                          int64
-	pathFirstPN                             int64
-	oldPathLoss                             map[int64]time.Time // frozen deadlines for outstanding packets on retired paths
-	nextLoss                                time.Time
-	lossArmed                               bool
-	localAckExponent, peerAckExponent       uint8
-	peerMaxAckDelay, localMaxAckDelay       time.Duration
-	peerStreamData                          [3]uint64 // bidi_local, bidi_remote, uni in the peer's parameters
-	localStreamData                         [3]uint64 // receive windows in our parameter order
-	localDatagramLimit, peerDatagramLimit   uint64    // complete RFC 9221 frame sizes
-	peerReliableReset                       bool
-	recvBufferSize                          int
-	localActiveCIDLimit                     uint64
-	peerOpenedBidi, peerOpenedUni           uint64 // cumulative peer-initiated opens
-	recvWindow, recvReleased                uint64
-	maxDataCarrier, bidiCarrier, uniCarrier packetCarrier
-	pathLimitCarrier                        packetCarrier
-	creditQueueFull                         bool
-	builder                                 PacketBuilder
-	pktBuf                                  [1472]byte // MTU-sized buffer
-	pathChallenge                           [8]byte    // pending PATH_CHALLENGE data
-	pathValidated                           bool       // set when PATH_RESPONSE matches
-	pathPending                             bool       // true when a challenge is outstanding
-	localMaxPathID, peerMaxPathID           uint64
-	initialPeerPathID                       uint64
-	localMaxStreamsBidi                     uint64 // initial or numbered bidirectional stream limit
-	localMaxStreamsUni                      uint64 // initial or numbered unidirectional stream limit
-	Token                                   []byte // NEW_TOKEN from server for 0-RTT resumption
+	route                                 ConnRef
+	extraRoutes                           [len(ConnIDSet{}.ids) - 1]cidRoute
+	initiator                             StreamInitiator
+	confirmed                             bool
+	handler                               Handler
+	closeCause                            error
+	onReadable                            func(StreamReader)
+	onWritable                            func(StreamWriter)
+	parkedAppend                          *streamWrite
+	nextPN                                int64
+	largestAckedPN                        int64
+	pathFirstPN                           int64
+	oldPathLoss                           map[int64]time.Time // frozen deadlines for outstanding packets on retired paths
+	nextLoss                              time.Time
+	lossArmed                             bool
+	localAckExponent, peerAckExponent     uint8
+	peerMaxAckDelay, localMaxAckDelay     time.Duration
+	peerStreamData                        [3]uint64 // bidi_local, bidi_remote, uni in the peer's parameters
+	localStreamData                       [3]uint64 // receive windows in our parameter order
+	localDatagramLimit, peerDatagramLimit uint64    // complete RFC 9221 frame sizes
+	peerReliableReset                     bool
+	recvBufferSize                        int
+	localActiveCIDLimit                   uint64
+	peerOpened                            [2]uint64 // cumulative peer-initiated opens by StreamType
+	recvWindow, recvReleased              uint64
+	maxDataCarrier                        packetCarrier
+	streamCountCarrier                    [2]packetCarrier
+	pathLimitCarrier                      packetCarrier
+	ownsStreamState                       bool // ApplicationFlight drives every terminal transition
+	terminalStreams                       *Stream
+	builder                               PacketBuilder
+	pktBuf                                [1472]byte // MTU-sized buffer
+	pathChallenge                         [8]byte    // pending PATH_CHALLENGE data
+	pathValidated                         bool       // set when PATH_RESPONSE matches
+	pathPending                           bool       // true when a challenge is outstanding
+	localMaxPathID, peerMaxPathID         uint64
+	initialPeerPathID                     uint64
+	localMaxStreams                       [2]uint64 // issued counts by StreamType
+	Token                                 []byte    // NEW_TOKEN from server for 0-RTT resumption
 
 	PathMgr   *PathManager         // optional multipath manager
 	Migration *MigrationController // optional migration controller
@@ -98,11 +102,10 @@ func NewConn(handler ServerHandler, initialMaxData uint64, initialMaxStreamsBidi
 		localMaxAckDelay:    25 * time.Millisecond,
 		largestAckedPN:      -1,
 		localAckExponent:    3, peerAckExponent: 3,
-		recvWindow:          initialMaxData,
-		recvBufferSize:      defaultStreamRecvBuffer,
-		localStreamData:     [3]uint64{defaultStreamRecvBuffer, defaultStreamRecvBuffer, defaultStreamRecvBuffer},
-		localMaxStreamsBidi: initialMaxStreamsBidi,
-		localMaxStreamsUni:  initialMaxStreamsUni,
+		recvWindow:      initialMaxData,
+		recvBufferSize:  defaultStreamRecvBuffer,
+		localStreamData: [3]uint64{defaultStreamRecvBuffer, defaultStreamRecvBuffer, defaultStreamRecvBuffer},
+		localMaxStreams: [2]uint64{initialMaxStreamsBidi, initialMaxStreamsUni},
 	}
 	c.builder = *NewPacketBuilder(c.pktBuf[:], MaxDatagramSize)
 	c.Streams.conn = c
@@ -130,7 +133,7 @@ func NewConnWithParams(handler ServerHandler, local, peer *TransportParams, recv
 	}
 	c := NewConn(handler, local.InitialMaxData, peer.InitialMaxStreamsBidi, peer.InitialMaxStreamsUni)
 	c.SendFlowCtrl = NewFlowController(peer.InitialMaxData, 0.5)
-	c.localMaxStreamsBidi, c.localMaxStreamsUni = local.InitialMaxStreamsBidi, local.InitialMaxStreamsUni
+	c.localMaxStreams = [2]uint64{local.InitialMaxStreamsBidi, local.InitialMaxStreamsUni}
 	c.localStreamData = [3]uint64{local.InitialMaxStreamDataBL, local.InitialMaxStreamDataBR, local.InitialMaxStreamDataUni}
 	c.recvBufferSize = recvBufferSize
 	c.localMaxAckDelay = time.Duration(local.MaxAckDelay) * time.Millisecond

@@ -76,79 +76,85 @@ func NewStreamID(init StreamInitiator, st StreamType, seq uint64) StreamID {
 }
 
 // Stream represents a single QUIC stream with receive and send state.
+// On a connection's send-only streams RecvRing is empty and RecvMaxData is zero.
 type Stream struct {
 	ID               StreamID
 	RecvState        StreamRecvState
 	SendState        StreamSendState
+	SendMaxDataKnown bool
 	RecvRing         *RingBuffer
 	RecvMaxData      uint64 // locally issued receive limit
 	RecvCredit       uint64 // largest receive offset counted against connection flow control
 	SendMaxData      uint64 // per-stream send flow control limit advertised by peer
-	SendMaxDataKnown bool
 	SendCredit       uint64 // largest sent offset counted against connection flow control
 	FinalSize        uint64
 	ReliableSize     uint64 // RESET_STREAM_AT: data up to this offset must be delivered
 	// ReliableSizeKnown records a received RESET_STREAM_AT reliable prefix.
 	// This is separate from ReliableSize so a zero reliable size is exact.
-	ReliableSizeKnown          bool
-	ReliableResetDelivered     bool
-	ResetErrorKnown            bool
-	ResetErrorCode             uint64
-	sendOnly                   bool
-	h3Closed                   bool
-	h3Rejected                 bool
-	unannounced                bool
-	resetDelivered             bool
-	creditPending              bool
-	readNotifyAt               uint64 // zero for first readability, an absolute end, or readPaused
-	readStop                   uint64 // application code plus one, zero while reading
-	readStopPrev, readStopNext *Stream
-	recvWindow                 uint64
-	creditCarrier              packetCarrier
+	ReliableSizeKnown      bool
+	ReliableResetDelivered bool
+	ResetErrorKnown        bool
+	ResetErrorCode         uint64
+	sendOnly               bool
+	h3Closed               bool
+	h3Rejected             bool
+	unannounced            bool
+	resetDelivered         bool
+	readStopped            bool
+	retiring               bool
+	nextEnding             *Stream // queued reset, then retirement only after acknowledgment
+	readNotifyAt           uint64  // zero for first readability, an absolute end, or readPaused
+	readValue              uint64  // pending receive limit, or STOP_SENDING code once stopped
+	readPrev, readNext     *Stream
+	recvWindow             uint64
+	grant                  streamLimit
 	sendProgress
 }
 
+type resetKind uint8
+
+const (
+	baseReset     resetKind = resetKind(FrameResetStream)
+	reliableReset resetKind = resetKind(FrameResetStreamAt)
+)
+
 type sendProgress struct {
 	writer       *streamWrite
-	sendReset    *outgoingReset
 	ackedBytes   sequenceSet
-	sendFinal    uint64
-	finalKnown   bool
-	sendFINAcked bool
+	resetCode    uint64
+	reliableEnd  uint64
+	sendReset    resetKind // zero until reset, including while finishing with FIN
+	finalKnown   bool      // SendCredit is now the final size
+	endAcked     bool      // FIN or the current reset
 	stopReceived bool
 }
 
 // NewStream creates a new stream with the given ID and receive buffer
 // capacity (must be a power of two).
 func NewStream(id StreamID, recvBufCap int) *Stream {
-	r := NewRingBuffer(recvBufCap)
-	r.presence = make([]uint64, (recvBufCap+63)/64)
 	return &Stream{
-		ID:          id,
-		RecvRing:    r,
-		RecvMaxData: uint64(recvBufCap),
-		recvWindow:  uint64(recvBufCap),
-		sendOnly:    id.Type() == StreamUni && id.Initiator() == StreamInitServer,
+		ID: id, sendOnly: id.Type() == StreamUni && id.Initiator() == StreamInitServer,
+		RecvRing: newReceiveRing(recvBufCap), RecvMaxData: uint64(recvBufCap), recvWindow: uint64(recvBufCap),
 	}
+}
+
+type localStreamCount struct {
+	next, limit uint64
 }
 
 // StreamMap tracks active and retired stream IDs and cumulative opening limits.
 type StreamMap struct {
-	conn         *Conn
-	streams      map[StreamID]*Stream
-	closed       [4]sequenceSet
-	maxBidiLocal uint64
-	maxUniLocal  uint64
-	nextBidi     uint64
-	nextUni      uint64
+	conn    *Conn
+	streams map[StreamID]*Stream
+	closed  [4]sequenceSet
+	local   [2]localStreamCount // indexed by StreamType
 }
 
 // NewStreamMap creates a stream map with the given initial limits.
 func NewStreamMap(maxBidi, maxUni uint64) *StreamMap {
 	return &StreamMap{
-		streams:      make(map[StreamID]*Stream),
-		maxBidiLocal: maxBidi,
-		maxUniLocal:  maxUni,
+		streams: make(map[StreamID]*Stream),
+		local:   [2]localStreamCount{StreamBidi: {limit: maxBidi}, StreamUni: {limit: maxUni}},
 	}
 }
 
@@ -177,7 +183,7 @@ func (m *StreamMap) Remove(id StreamID) {
 	if st == nil || m.conn != nil && !m.conn.closing() && !st.IsTerminal() {
 		return
 	}
-	m.retire(id, m.conn)
+	m.retire(st, m.conn)
 }
 
 // Len returns the number of active streams.
@@ -192,7 +198,8 @@ func (m *StreamMap) OpenBidi(init StreamInitiator, recvBufCap int) (*Stream, err
 	return m.open(init, StreamBidi, recvBufCap)
 }
 
-// OpenUni opens a new unidirectional stream under the same rules as OpenBidi.
+// OpenUni opens a new unidirectional stream. A connection-owned map requires
+// the local initiator and ignores recvBufCap on this send-only stream.
 func (m *StreamMap) OpenUni(init StreamInitiator, recvBufCap int) (*Stream, error) {
 	return m.open(init, StreamUni, recvBufCap)
 }
@@ -201,13 +208,10 @@ func (m *StreamMap) open(init StreamInitiator, kind StreamType, recvBufCap int) 
 	if init > StreamInitServer || m.conn != nil && (init != m.conn.initiator || m.conn.applicationClosed()) {
 		return nil, ErrInvalidTransition
 	}
-	next, limit := &m.nextBidi, m.maxBidiLocal
-	if kind == StreamUni {
-		next, limit = &m.nextUni, m.maxUniLocal
-	}
+	count := &m.local[kind]
 	retired := &m.closed[NewStreamID(init, kind, 0)]
-	limit = min(limit, MaxStreamsLimit)
-	for seq := retired.nextMissing(*next); seq < limit; seq = retired.nextMissing(seq + 1) {
+	limit := min(count.limit, MaxStreamsLimit)
+	for seq := retired.nextMissing(count.next); seq < limit; seq = retired.nextMissing(seq + 1) {
 		id := NewStreamID(init, kind, seq)
 		if m.streams[id] != nil {
 			continue
@@ -215,7 +219,7 @@ func (m *StreamMap) open(init StreamInitiator, kind StreamType, recvBufCap int) 
 		s := m.newStream(id, recvBufCap)
 		s.sendOnly = kind == StreamUni
 		m.streams[id] = s
-		*next = seq + 1
+		count.next = seq + 1
 		return s, nil
 	}
 	return nil, ErrStreamLimit
@@ -229,20 +233,17 @@ func (m *StreamMap) newStream(id StreamID, recvBufCap int) *Stream {
 }
 
 func (m *StreamMap) localOpened(id StreamID) bool {
-	if id.Type() == StreamBidi {
-		return uint64(id>>2) < m.nextBidi
-	}
-	return uint64(id>>2) < m.nextUni
+	return uint64(id>>2) < m.local[id.Type()].next
 }
 
 // SetMaxBidi raises the cumulative bidirectional stream limit.
 func (m *StreamMap) SetMaxBidi(limit uint64) {
-	m.maxBidiLocal = max(m.maxBidiLocal, limit)
+	m.raiseLimit(StreamBidi, limit)
 }
 
 // SetMaxUni raises the cumulative unidirectional stream limit.
 func (m *StreamMap) SetMaxUni(limit uint64) {
-	m.maxUniLocal = max(m.maxUniLocal, limit)
+	m.raiseLimit(StreamUni, limit)
 }
 
 // IsTerminal reports whether a stream has reached a terminal state
@@ -280,11 +281,13 @@ func (m *StreamMap) isClosed(id StreamID) bool {
 	return m.closed[id&3].contains(uint64(id >> 2))
 }
 
-func (m *StreamMap) retire(id StreamID, c *Conn) {
+func (m *StreamMap) retire(st *Stream, c *Conn) {
+	id := st.ID
 	seq := uint64(id >> 2)
 	m.closed[id&3].add(seq, seq+1)
 	delete(m.streams, id)
 	if c != nil {
+		c.Scheduler.removeStreamGrant(st)
 		c.retireStream(id)
 	}
 }
@@ -335,7 +338,7 @@ func (m *StreamMap) gc(c *Conn) (bidi, uni int) {
 		if !s.IsTerminal() {
 			continue
 		}
-		m.retire(id, c)
+		m.retire(s, c)
 		if id.Type() == StreamBidi {
 			bidi++
 		} else {

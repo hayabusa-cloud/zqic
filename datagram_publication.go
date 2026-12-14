@@ -38,16 +38,16 @@ type datagramSender interface {
 type datagramPublication struct {
 	owner     datagramSender
 	id        uint64
-	phase     uint8
 	size      int
 	at        time.Time
 	interval  time.Duration
 	idle      *idleClock
+	phase     uint8
+	levels    uint8
 	eliciting bool
-	paceWait  bool // ordinary output was deferred on the last preparation
+	paceWait  bool // the last preparation encountered the pacing limit
 	closing   *flightClose
 	reset     *resetPath
-	levels    uint8
 }
 
 // PreparedDatagram identifies immutable ciphertext in the caller's host draft.
@@ -74,8 +74,9 @@ func (p PreparedDatagram) current() bool {
 	return p.tx != nil && p.tx.id == p.id && p.tx.phase == datagramPrepared
 }
 
-// Eligible checks the original connection, destination, keys and send budget
-// at the last serviced owner time. Use EligibleAt when retrying on a later turn.
+// Eligible checks the connection, destination, keys, frame permissions and
+// send budget at the last serviced owner time. An ACK or a stream reset can
+// invalidate a waiting packet. Use EligibleAt when retrying on a later turn.
 func (p PreparedDatagram) Eligible() bool { return p.current() && p.tx.owner.sendEligible() }
 
 // EligibleAt services the flight's deadlines before checking this preparation.

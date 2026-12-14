@@ -8,6 +8,7 @@ package zqic
 
 import (
 	"errors"
+	"io"
 
 	"code.hybscloud.com/cove"
 	"code.hybscloud.com/iox"
@@ -22,6 +23,10 @@ var ErrAppendDenied = errors.New("zqic: stream append denied")
 // Append queues data for writing on the service owner. The owner checks grant
 // before each write attempt. A nil grant permits the write. Keep data valid
 // and immutable until done runs.
+//
+// The service retries a blocked suffix when an acknowledgment frees space.
+// Call [Service.Wake] when an external grant changes. Append leaves any
+// OnWritable request from [StreamWriter.Write] or [StreamWriter.Writable] unchanged.
 //
 // done receives the number of bytes accepted from data and the final error.
 // If grant returns false while the service and writer are open, done receives
@@ -38,23 +43,21 @@ func (s *Service) Append(w StreamWriter, data []byte, grant cove.Req[StreamWrite
 	if err := s.Err(); err != nil {
 		return err
 	}
-	if done == nil || w.state == nil || w.state.flight.conn.route.ep != s.endpoint {
+	if done == nil || w.state == nil || w.state.conn.route.ep != s.endpoint {
 		return ErrInvalidTransition
 	}
 	if err := w.state.checkWrite(len(data)); err != nil {
 		return err
 	}
-	if len(s.appends) >= s.limit || w.state.appendPending {
+	if len(s.appends) >= s.limit || w.state.appendSlot != 0 {
 		return iox.ErrWouldBlock
 	}
 	if err := s.driver.Wake(); err != nil {
 		return err
 	}
-	s.appends = append(s.appends, serviceAppend{
-		writer: w, ref: w.state.flight.conn.route, data: data,
-		grant: grant, done: done,
-	})
-	w.state.appendPending = true
+	s.appends = append(s.appends, serviceAppend{writer: w, data: data, grant: grant, done: done})
+	w.state.appendSlot = len(s.appends)
+	s.endpoint.queueAppend(w.state)
 	return nil
 }
 
@@ -70,30 +73,69 @@ var _ tempo.Residual[appendOffset, int, int] = appendOffset(0)
 
 type serviceAppend struct {
 	writer StreamWriter
-	ref    ConnRef
 	data   []byte
 	grant  cove.Req[StreamWriter]
 	offset appendOffset
 	done   func(int, error)
 }
 
+// The first offer is already queued. Only a blocked request needs its
+// grant checked on Wake. Keep it in the prefix until completion.
+func (s *Service) watchGrant(i int) {
+	j := s.guarded
+	if i != j {
+		s.appends[i], s.appends[j] = s.appends[j], s.appends[i]
+		s.appends[i].writer.state.appendSlot = i + 1
+		s.appends[j].writer.state.appendSlot = j + 1
+	}
+	s.guarded++
+}
+
+// Fill a vacant slot and repair the writer's index before the next callback.
+func (s *Service) moveAppend(to, from int) {
+	if to != from {
+		s.appends[to] = s.appends[from]
+		s.appends[to].writer.state.appendSlot = to + 1
+	}
+}
+
+func (s *Service) removeAppend(i int) {
+	s.appends[i].writer.state.appendSlot = 0
+	if i < s.guarded {
+		s.guarded--
+		s.moveAppend(i, s.guarded)
+		i = s.guarded
+	}
+	last := len(s.appends) - 1
+	s.moveAppend(i, last)
+	s.appends[last] = serviceAppend{}
+	s.appends = s.appends[:last]
+}
+
 func (a *serviceAppend) Dispatch(kont.Operation) (kont.Resumed, error) {
 	// One ring write always returns on this turn. Its error tells the owner
 	// whether the logical append must wait for another offer.
 	n, err := a.writer.state.write(a.data[a.offset.Observe():])
+	if n > 0 {
+		a.writer.state.conn.route.resume()
+	}
 	a.offset = a.offset.Step(n)
 	return err, nil
 }
 
-func (s *Service) appendCause(a *serviceAppend) error {
+func (s *Service) appendCause(w *streamWrite) error {
 	if err := s.Err(); err != nil {
 		return err
 	}
-	f := a.writer.state.flight
-	if f.conn.route == a.ref && f.State() == ConnEstablished {
-		return a.writer.state.checkWrite(0)
+	// A writer stays with its original connection. Reusing an endpoint
+	// slot attaches a different connection and leaves this one closed.
+	if w.conn.State == ConnEstablished && w.conn.route.ep == s.endpoint {
+		if w.sendClosed() {
+			return io.ErrClosedPipe
+		}
+		return nil
 	}
-	if err := f.CloseCause(); err != nil {
+	if err := w.conn.CloseCause(); err != nil {
 		return err
 	}
 	return ErrInvalidTransition
@@ -101,35 +143,57 @@ func (s *Service) appendCause(a *serviceAppend) error {
 
 func (s *Service) advanceAppend(i int) (accepted int, err error, parked bool) {
 	a := &s.appends[i]
-	if cause := s.appendCause(a); cause != nil {
+	w := a.writer.state
+	if cause := s.appendCause(w); cause != nil {
 		return a.offset.Observe(), cause, false
 	}
-	allowed := cove.Need(a.writer, a.grant)
-	// A grant can enqueue more writers and move the slice, or close this writer.
-	a = &s.appends[i]
-	if cause := s.appendCause(a); cause != nil {
-		return a.offset.Observe(), cause, false
-	}
-	if !allowed {
-		return a.offset.Observe(), ErrAppendDenied, false
+	if a.grant != nil {
+		allowed := cove.Need(a.writer, a.grant)
+		// A grant can enqueue more writers and move the slice, or close this writer.
+		a = &s.appends[i]
+		if cause := s.appendCause(w); cause != nil {
+			return a.offset.Observe(), cause, false
+		}
+		if !allowed {
+			return a.offset.Observe(), ErrAppendDenied, false
+		}
 	}
 	err = takt.ExecExpr(a, kont.ExprPerform(tryAppend{}))
 	return a.offset.Observe(), err, iox.IsWouldBlock(err)
 }
 
 func (s *Service) advanceAppends() {
-	// Each entry present at the start gets at most one offer. Remove it before
-	// its callback so the callback can enqueue another write on the same stream.
-	for i := len(s.appends) - 1; i >= 0; i-- {
+	ep := s.endpoint
+	// A full writer without a grant waits for its own release or close.
+	// Shutdown owes a reply to every request.
+	var n int
+	if s.Err() != nil {
+		n = len(s.appends)
+	} else if s.checkGrants {
+		n = s.guarded
+		s.checkGrants = false
+	}
+	for i := range n {
+		s.appends[i].writer.state.readyAppend()
+	}
+	// Detach this batch. A callback may move the table or admit another
+	// request, including on a writer that has just completed.
+	head := ep.readyAppend
+	ep.readyAppend = nil
+	for head != nil {
+		w := head
+		i := w.appendSlot - 1
 		n, err, parked := s.advanceAppend(i)
+		head, w.nextAppend = w.nextAppend, nil
 		if parked {
+			if i >= s.guarded && s.appends[i].grant != nil {
+				s.watchGrant(i)
+			}
+			w.parkAppend()
 			continue
 		}
 		done := s.appends[i].done
-		s.appends[i].writer.state.appendPending = false
-		last := len(s.appends) - 1
-		s.appends[i], s.appends[last] = s.appends[last], serviceAppend{}
-		s.appends = s.appends[:last]
+		s.removeAppend(i)
 		done(n, err)
 	}
 }

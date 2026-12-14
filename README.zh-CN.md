@@ -91,6 +91,8 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
+如果函数返回 `zqic.ErrStreamLimit`，可以使用 [`StreamAvailable`](transport.md#waiting-for-a-stream)，在对端允许再打开一条单向流时重试。接收端可以通过 [`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) 限制对端一次只能打开一条流。
+
 保留返回的写入句柄 `w`。发送 `abcdef` 时，先将 `session.mayReply` 设为 `true`。事件循环在每次尝试写入前都会检查这个值。
 
 ```go

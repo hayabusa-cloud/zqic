@@ -16,6 +16,34 @@ For a TLS or service-admission change, run the opening tests on Linux. They exer
 GOWORK=off go test -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpening)' .
 ```
 
+For stream opening, check each direction across grants, a held send, loss and withdrawal. The native tests exercise guarded writes, a reply on the first grant and an idle receiver admitting a silent peer. A retained reader must hold its slot even after the sender reports that it is blocked.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(Service)?(StreamAvailable|PeerStreamWindow)' .
+GOWORK=off go test -count=1 -run '^Test(StreamReceive|ReceiveWindowPublication|Implicit|PeerStreamFirstControl|PeerStreamReplyAtIntroduction|ServiceReplyOnFirstGrant|CloseDuringStreamIntroduction|StreamCredit.*OwnerClose|FeedbackRejectedRequest)' .
+GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive|ImplicitStopRead)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+`BenchmarkZeroWindowOpen` opens 64 bidirectional streams per flight with zero reply credit. Compare `waiting` with `granted`, which includes the first one-byte grant. Both cases include stream records and map growth and exclude flight setup and packet output.
+
+`BenchmarkPeerStreamReceive` measures the first frame on each of 64 peer streams per flight. Compare `initial` (one byte received) with `first-grant` (an empty frame and a grant of 64 bytes). Both include stream setup and exclude flight and frame construction. Compare bytes and allocations per stream at each capacity.
+
+`BenchmarkImplicitStopRead` stops 64 implicitly opened streams per flight. Each starts with 64 bytes of credit. Compare allocations per stop at buffer capacities of 128 and 65,536 bytes. The timer includes the new stream record and map growth. Flight setup and the first peer frame run outside the timer.
+
+For local ACKs, check range eviction, the delay on each side of a pending send and duplicate delivery across a service handoff. The benchmark measures PING dispatch and ACK policy with consecutive and alternate packet numbers. It excludes packet encoding and socket I/O.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(AckManagerReceiveFloor|AckManagerBoundedHistory|AckManagerFiniteReceiveSet|ApplicationACKAcrossEviction|ServiceACKAfterEviction)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkConnReceivePing$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+For CRYPTO reassembly, check all three levels and the transition from Initial to Handshake on urex. The client sends disjoint parts of one ClientHello in two datagrams. The benchmark fills a 4 KiB window in 32 chunks, with zero, eight or sixteen gaps before repair. Each iteration includes one read and excludes window allocation and TLS parsing.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(CryptoReceiveWindow|CryptoStateSparseWrap|ServiceOpeningCryptoEnd|CryptoConsumedPrefix|RingBufferGapOverflow)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkCryptoReassembly$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 To measure the cost of a urex owner turn on a listening socket, run the same wake and poll with zero, 64 and 1,024 pending accepts. Socket capacity is fixed. TLS preparation, registration and shutdown are outside the timed loop.
 
 ```sh
@@ -40,13 +68,80 @@ To measure connection admission, run the slot benchmarks at capacities 1, 64 and
 GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointAdmission$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
-The idle-turn benchmark calls `Endpoint.Service` and `Endpoint.Prepare` with established client flights and no queued output. It uses full endpoints of 1, 64 and 256 slots, then places one active connection at the first or last slot of a 65,536-slot endpoint. The last-slot case reserves all preceding slots before timing starts.
+For CID routing, give each of 1,024 connections one or eight active eight-byte IDs. Compare exact hits and misses with a complete packet turn that seals a PADDING packet and opens it on the endpoint. Setup and socket I/O are outside the timer. The tests force collisions across a retirement, compaction and slot reuse, and measure the first issuance of all remaining IDs on a full endpoint.
 
 ```sh
+GOWORK=off go test -count=1 -run '^Test(EndpointRouteCollisions|EndpointCIDIssueAllocs|EndpointCIDIngressAllocs|ServerPreferredCIDHandoff)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointRoute$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+The idle-turn benchmark calls `Endpoint.Service` and `Endpoint.Prepare` with established clients and no queued output. It covers full endpoints of 1, 64 and 256 slots and a single route at either end of 65,536 slots. The last-slot case reserves the preceding slots before timing starts.
+
+The timed cases negotiate 30 seconds of idle time. Compare a quiet socket with one rotating recipient among 256 connections, then give every connection input on a socket with 64 clients or just one. Each receipt delivers authenticated PADDING and restarts the idle timer without requesting an ACK. These cases include frame dispatch and exclude TLS, packet protection and UDP I/O.
+
+```sh
+GOWORK=off go test -run '^Test(Endpoint(Idle.*|ResetPeer.*|StatelessResetSharedPeer|MembershipDuringCloseCallback|DeadlineAfterServiceCallback|TurnAcrossVacantSlots)|ServiceIdle.*)$' .
 GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointIdleTurn$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
+For senders sharing one packet record, check the physical order across slot reuse, tied ACK deadlines and shutdown. The benchmark advances the endpoint, publishes one datagram, samples the blocked wake, settles the send and delivers an ACK before queuing another datagram. It excludes socket I/O.
+
+```sh
+GOWORK=off go test -count=1 -run '^TestEndpoint(SerialSend|Offer)' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointSerialSend$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+For connections waiting on feedback, check the next deadline with and without send capacity. Exercise a delayed ACK, a probe and both together. Queue a stream byte behind pacing, a full congestion window or a full sent history. Try a short draft before the pacing deadline and another at the wake.
+
+`FeedbackTurn` and `QueuedTurn` call `Service` and `Prepare` before the first deadline. The one-receipt and returning-peer cases deliver PADDING to a different connection each round.
+
+`FrameHistory` fills the frame table with two packets on one connection. It times a writable service turn and a dry preparation with 1, 64 or 256 additional writers awaiting feedback. The tests check DATAGRAM output, probing and reuse of the first free record after an ACK.
+
+`BlockedTurn` measures a service turn without send capacity after 256 ACKs have become due. In `separate`, only the extra writer has a report to renew. In `overlap`, each ACK sender also owes a later renewal. In `renewed`, all reports are pending and the host still lacks capacity. Setup, packet protection and socket I/O are outside the timed loop.
+
+```sh
+GOWORK=off go test -run '^Test(Endpoint(Feedback|FrameHistory|Port)|Pacing|RetrySplitAtCapacity)' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpoint((Feedback|Queued|Blocked)Turn|FrameHistory)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+For a probe carrying many stream heads, acknowledge only the first of three probes. Check that every blocked writer wakes once and later probes keep their flight charges. `RecoveryCarrierACK` measures an unrelated ACK against one interval, a shared history, a full history and distinct histories.
+
+```sh
+GOWORK=off go test -race -run '^Test(StreamWriterSharedProbeACK|RecoveryCarrier)' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkRecoveryCarrierACK$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+To check writers waiting for byte credit, acknowledge their first blocked reports. Compare a quiet turn on one and 256 connections, then give one of the 256 connections input on each turn. The batch benchmark reverses expiry and report order. It restores one, half or all the writers and reinserts them before any callback runs.
+
+```sh
+GOWORK=off go test -run '^Test(EndpointCredit.*|ByteCredit.*|ServiceWriterAtZeroCredit)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpointCredit(Turn|Batch)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+For a late wake, compare one, half and all of 1,024 parked clocks. Each iteration restores the due slots and reinserts just those clocks in slot order. The shared-peer benchmark registers and removes one or 1,024 existing paths in registration order. Both isolate owner bookkeeping and exclude callbacks and network I/O.
+
+```sh
+GOWORK=off go test -run '^$' -bench '^BenchmarkEndpoint(IdleBatch|ResetPeers)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
 Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented output. The portable examples cover DATAGRAM ownership in the connection and standalone scheduler, and a stream read across a gap. The Linux example binds a UDP socket to the urex service and polls its runtime. [Executable examples](refs/go-executable-examples.md)
+
+To check [stream reassembly](transport/streams.md), compare the ring to an absolute byte history across wraps. The Linux service test waits for a full suffix, delivers alternate bytes first, then repairs the gaps with one overlapping STREAM frame and FIN.
+
+```sh
+GOWORK=off go test -count=1 -run '^Test(GapSetRemove.*|StreamReassembly.*|StreamReaderRetransmissionAcrossWrap|StopReadSparseCoverage|ServiceReassemblyAcrossWrap|RingBufferGapSplitOverflowDoesNotExposeMissingSuffix)$' .
+GOWORK=off go test -run '^$' -bench '^Benchmark(StreamReassembly|StreamDuplicate|StreamRepair|PausedSparsePrefix|RingBufferNextMessageBatch)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+`StreamReassembly` measures insertion, a two-span peek and consumption of one 4 KiB or 64 KiB window. It uses 128-byte and 1 KiB chunks respectively. Compare ordered delivery, one gap and alternating gaps.
+
+`StreamDuplicate` replays a wrapped 1,152-byte range behind zero, eight or sixteen gaps. It counts bytes checked while the reader stays paused. `StreamRepair` varies the size of alternating runs before a full 8 KiB retransmission. It counts each delivered byte once. `PausedSparsePrefix` measures a repeated peek without consumption. Compare allocations and time within each workload on the same host.
+
+To check stream grant recovery, vary the open stream count while keeping eight readers active. Each round loses their protected grant packet and acknowledges the next three DATAGRAM packets. Stream setup runs outside the timed loop. Check the renewal order and allocations as well as the time per round.
+
+```sh
+GOWORK=off go test -run '^Test(StreamGrant|TrackerGrant)' -bench '^BenchmarkStreamGrantLoss$' -benchmem -benchtime=200ms -count=5 -cpu=1 .
+```
 
 To check coalesced service input, withdrawal of a blocked write grant, plaintext path selection and the WebTransport Boolean setting, run the corresponding public tests.
 
@@ -64,6 +159,27 @@ To compare an admitted guarded write with a direct write, run the benchmark belo
 
 ```sh
 GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAppendAndACK$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+To check how unrelated traffic affects parked writers, send a one-byte DATAGRAM between two urex services and drain its ACK. Each writer has a full four-byte window. `ParkedAppends` exhausts stream credit and `ConnectionBlockedAppends` exhausts connection credit. Compare time and allocations at each writer count. `checks/op` counts application grant calls per round trip. Expect zero until a writer regains space or the application explicitly wakes the service.
+
+```sh
+GOWORK=off go test -race -run '^TestService(ParkedAppendOffers|AppendWakeDuringGrant|AppendSharedACKAbort|AppendAfterSlotReuse)$' .
+GOWORK=off go test -race -run '^Test(PacingWriterCredit|StreamWriterCreditPass|StreamWriterCreditRefresh|ApplicationTerminalStreamGrants)$' .
+GOWORK=off go test -race -run '^Test(ByteCredit.*|BlockedWriterFeedback|ReceiveWindowPublication|ServiceWriterAtZeroCredit|ServiceBlockedAppendWaitsForGrantWake|ServiceAbortWithParkedAppend)$' .
+GOWORK=off go test -race -run '^Test(StreamGrant.*|CreditQueueAndLoss|StopReadGrantAlreadyPublished|ServiceRetainedReaderReturnsCredit)$' .
+GOWORK=off go test -race -run '^Test(Service)?ReliableReset(ReturnsCredit|CreditOverlap)$' .
+GOWORK=off go test -race -run '^Test(StreamWriterResetAt.*|StreamRecoveryShorterReset|ServiceAppendOnClosedWriter)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkService(ParkedAppends|ConnectionBlockedAppends)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+```
+
+Check that retiring an idle connection leaves another connection's ready writers in place. Abort from a grant, reuse the slot and stream number, and check both replies. Mix writes with and without grants while callbacks grow the table.
+
+Compare bytes per service with one and 1,024 reserved requests at the same connection capacity. For 1,024 full writers, compare the cost of a wake with zero, one and 1,024 grant callbacks. `Turnover` refuses one request on its first offer. `Stall` fills the window before timing, then blocks each request and withdraws its grant on a wake. `Retirement` times slot reservation, attachment, removal and the next append pass on a shared endpoint. These measurements exclude TLS and packet I/O.
+
+```sh
+GOWORK=off go test -race -run '^TestServiceAppend(UnrelatedRetirement|RetireDuringGrant|AfterSlotReuse|MixedGrants)$' .
+GOWORK=off go test -run '^$' -bench '^BenchmarkServiceAppend(Storage|Wake|Turnover|Stall|Retirement)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
 For a parser change, compare a valid frame, a partial input and a malformed complete frame. For a stream change, include a gap, a duplicate and FIN. For a scheduling change, fill a packet, retry with less space and acknowledge the original transmission. Use the published Initial packets to check protection in both directions, and the packet protection guide for fuzzing. [Interoperability checks](clients/interoperability.md) · [Packet protection](../protection.md)

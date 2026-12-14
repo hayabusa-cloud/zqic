@@ -10,17 +10,17 @@ require (
 	code.hybscloud.com/sock v0.3.4
 	code.hybscloud.com/takt v0.3.0
 	code.hybscloud.com/tempo v0.1.1
-	code.hybscloud.com/urex v0.1.1
-	code.hybscloud.com/uring v0.1.1
+	code.hybscloud.com/urex v0.2.1
+	code.hybscloud.com/uring v0.1.2
 	code.hybscloud.com/zcall v0.4.5
 )
 
 require (
-	code.hybscloud.com/atomix v0.2.0 // indirect
-	code.hybscloud.com/dwcas v0.2.1 // indirect
+	code.hybscloud.com/atomix v0.2.1 // indirect
+	code.hybscloud.com/dwcas v0.2.2 // indirect
 	code.hybscloud.com/framer v0.1.7 // indirect
-	code.hybscloud.com/iobuf v0.3.4 // indirect
-	code.hybscloud.com/lfq v0.2.2 // indirect
-	code.hybscloud.com/sess v0.2.0 // indirect
+	code.hybscloud.com/iobuf v0.3.5 // indirect
+	code.hybscloud.com/lfq v0.2.4 // indirect
+	code.hybscloud.com/sess v0.2.1 // indirect
 	code.hybscloud.com/spin v0.1.7 // indirect
 )

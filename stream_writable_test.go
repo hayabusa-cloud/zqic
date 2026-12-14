@@ -156,6 +156,80 @@ func TestStreamWriterWriteStep(t *testing.T) {
 	}
 }
 
+func TestStreamWriterProbeResumesWrite(t *testing.T) {
+	for _, role := range []struct {
+		name         string
+		sender, peer zqic.Role
+	}{{"client", zqic.ClientRole, zqic.ServerRole}, {"server", zqic.ServerRole, zqic.ClientRole}} {
+		t.Run(role.name, func(t *testing.T) {
+			var interest writeInterest
+			var received testHandler
+			cfg := appConfig(t, role.sender, appParams(), appParams(), &interest)
+			cfg.StreamSendBufferSize, cfg.OnWritable = 4, interest.onWritable
+			sender, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			peer := appFlight(t, role.peer, appParams(), appParams(), &received)
+			client, server := sender, peer
+			if role.sender == zqic.ServerRole {
+				client, server = peer, sender
+			}
+			at := time.Unix(2022, 0)
+			transferReadPacket(t, server, client, at) // HANDSHAKE_DONE
+			transferReadPacket(t, client, server, at.Add(50*time.Millisecond))
+			at = at.Add(time.Second)
+			st, w := openWriter(t, sender)
+			interest.writer = w
+			step := iox.WriteStep(w, []byte("abcdef"), iox.Ticket{Demand: 1}, &interest)
+			_, _, wait := step.Next()
+			interest.register(t, wait)
+
+			// Withhold the original and a short probe. Let the peer see
+			// only the next probe, with exactly the original budget.
+			var original, probe, scratch [1200]byte
+			p, first := appPrepare(t, sender, original[:], at)
+			appSent(t, appPublish(t, p, at), len(first))
+			due, ok := sender.NextDeadline(at)
+			if !ok || !due.After(at) {
+				t.Fatal("missing probe deadline", due)
+			}
+			p, short := appPrepare(t, sender, probe[:len(first)-2], due)
+			appSent(t, appPublish(t, p, due), len(short))
+			due, ok = sender.NextDeadline(due)
+			if !ok {
+				t.Fatal("missing second probe deadline")
+			}
+			p, retry := appPrepare(t, sender, probe[:len(first)], due)
+			appSent(t, appPublish(t, p, due), len(retry))
+			if sender.BytesInFlight() != len(first)+len(short)+len(retry) || st.SendCredit != 4 || w.Writable() != iox.ErrWouldBlock {
+				t.Fatal("probe changed the original charge, credit or writer window")
+			}
+			if err := peer.OpenPacket(scratch[:], retry, 1, due); err != nil || string(received.streamData) != "abcd" {
+				t.Fatalf("second probe delivered %q, error %v", received.streamData, err)
+			}
+			transferReadPacket(t, peer, sender, due.Add(50*time.Millisecond))
+			end, resumed := interest.ready.TryResume()
+			if !resumed {
+				t.Fatal("probe ACK did not resume the writer")
+			}
+			if n, err, next := end.Next(); n != 6 || err != nil || !next.IsZero() {
+				t.Fatal("resumed write", n, err, next.IsZero())
+			}
+			if err := peer.OpenPacket(scratch[:], first, 1, due.Add(60*time.Millisecond)); err != nil {
+				t.Fatal(err)
+			}
+			if err := w.CloseWrite(); err != nil {
+				t.Fatal(err)
+			}
+			transferReadPacket(t, sender, peer, due.Add(100*time.Millisecond))
+			if string(received.streamData) != "abcdef" || !received.streamFin {
+				t.Fatalf("after delayed original got %q, FIN %t", received.streamData, received.streamFin)
+			}
+		})
+	}
+}
+
 func TestStreamWriterWriteStepAfterAnotherAppend(t *testing.T) {
 	var interest writeInterest
 	received := new(testHandler)

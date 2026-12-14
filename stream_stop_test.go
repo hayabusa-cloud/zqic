@@ -330,6 +330,45 @@ func TestStopReadStillEnforcesWireLimits(t *testing.T) {
 	}
 }
 
+// After StopRead the only observation is completion. Repair both sides of
+// one position, then send FIN. Only that position's earlier arrival matters.
+func TestStopReadCompletionAcrossGap(t *testing.T) {
+	const data = "abcde"
+	now := time.Unix(42, 0)
+	for mask := range 1 << len(data) {
+		for i := range len(data) {
+			f, s, r := stopFlight(t, zqic.ClientRole, appParams(), func(zqic.StreamReader) {})
+			pn := int64(0)
+			receive := func(lo, hi int, fin bool) {
+				t.Helper()
+				if err := f.Receive(pn, appStream(uint64(s.ID), uint64(lo), data[lo:hi], fin), now); err != nil {
+					t.Fatal(mask, i, err)
+				}
+				pn++
+			}
+			for j := range len(data) {
+				if mask&(1<<j) != 0 {
+					receive(j, j+1, false)
+				}
+			}
+			if err := r.StopRead(7); err != nil {
+				t.Fatal(err)
+			}
+			if i > 0 {
+				receive(0, i, false)
+			}
+			receive(i+1, len(data), true)
+			if done := s.RecvState == zqic.StreamRecvDataRead; done != (mask&(1<<i) != 0) {
+				t.Fatalf("arrivals %05b, withheld %d, complete %t", mask, i, done)
+			}
+			receive(i, i+1, false)
+			if s.RecvState != zqic.StreamRecvDataRead {
+				t.Fatal("late repair", mask, i)
+			}
+		}
+	}
+}
+
 func TestStopReadSparseCoverage(t *testing.T) {
 	local := appParams()
 	local.InitialMaxStreamDataBL = 128
@@ -381,6 +420,63 @@ func TestRepeatedStopSendingNotifiesOnce(t *testing.T) {
 	}
 	if h.stopSendingSeen != 1 || h.stopSendingCode != 3 {
 		t.Fatal("retransmitted stop on a new packet", h.stopSendingSeen, h.stopSendingCode)
+	}
+}
+
+func TestStreamGrantBeforeSubmission(t *testing.T) {
+	for _, event := range []string{"stop", "FIN with gap", "reset", "unsent after stop"} {
+		t.Run(event, func(t *testing.T) {
+			local := appParams()
+			local.InitialMaxStreamDataBL = 8
+			f, st, r := stopFlight(t, zqic.ClientRole, local, func(zqic.StreamReader) {})
+			now, id := time.Unix(3006, 0), uint64(st.ID)
+			if err := f.Receive(0, appStream(id, 0, "abcd", false), now); err != nil || r.Consume(4) != nil ||
+				!f.SendStream(st.ID, 0, []byte("reply"), true) {
+				t.Fatal("prepare grant and reply", err)
+			}
+			var wire [1200]byte
+			p, data := appPrepare(t, f, wire[:], now)
+			keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			first, frames := stopFrames(t, keys, data, now)
+			if !slices.ContainsFunc(frames, func(fr zqic.Frame) bool {
+				return fr.Type == zqic.FrameMaxStreamData && fr.StreamID == id && fr.Length == 12
+			}) {
+				t.Fatal("missing provisional grant", frames)
+			}
+			var err error
+			switch event {
+			case "FIN with gap":
+				err = f.Receive(1, appStream(id, 7, "h", true), now)
+			case "reset":
+				err = f.Receive(1, []byte{byte(zqic.FrameResetStream), byte(id), 7, 8}, now)
+			case "stop":
+				err = r.StopRead(5)
+			case "unsent after stop":
+				a := appPublish(t, p, now)
+				if err := r.StopRead(5); err != nil {
+					t.Fatal(err)
+				}
+				p, err = a.Release(zqic.DatagramUnsent, 0)
+			}
+			if err != nil || p.EligibleAt(now) || p.Abandon() != nil {
+				t.Fatal("obsolete stream grant", err)
+			}
+			p, data = appPrepare(t, f, wire[:], now)
+			next, frames := stopFrames(t, keys, data, now)
+			reply := false
+			for _, fr := range frames {
+				if fr.Type == zqic.FrameMaxStreamData {
+					t.Fatal("reissued grant", fr)
+				}
+				if fr.Type.IsStream() {
+					reply = fr.StreamID == id && fr.Fin && string(fr.Data) == "reply"
+				}
+			}
+			appSent(t, appPublish(t, p, now), len(data))
+			if next <= first || !reply || st.RecvMaxData != 8 {
+				t.Fatal("rebuilt opposite direction", first, next, st.RecvMaxData, frames)
+			}
+		})
 	}
 }
 

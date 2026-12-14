@@ -244,8 +244,7 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 	if !ok {
 		return true
 	}
-	dest, _ := NewConnID(header.DCID)
-	if r, ok := e.routes[dest]; ok {
+	if r, ok := e.routes.lookup(header.DCID); ok {
 		s := &e.slots[r.slot]
 		o := s.opening
 		if o == nil || s.flight != nil && o.h.SpaceDiscarded(PNSpaceHandshake) {
@@ -259,9 +258,10 @@ func (e *Endpoint) openingDatagram(dst, wire []byte, path DatagramPath, now time
 			return true
 		}
 	}
-	if binary.BigEndian.Uint32(wire[1:5]) != Version1 || dest.Len() < 8 {
+	if binary.BigEndian.Uint32(wire[1:5]) != Version1 || len(header.DCID) < 8 {
 		return false
 	}
+	dest, _ := NewConnID(header.DCID)
 	// Before receiving the server's reply, a client can also send 0-RTT
 	// packets to the original destination. Scope that ID to the bound path.
 	key := initialRoute{path, dest}

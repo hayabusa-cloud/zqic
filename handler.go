@@ -8,7 +8,14 @@ package zqic
 type Handler interface {
 	// OnConnection is called when a new QUIC connection is established.
 	OnConnection(conn *ConnState)
-	// OnStream is called when a new stream is opened by the peer.
+	// OnStream runs once when the peer first names an admitted stream it initiated.
+	// If a higher ID opened the stream implicitly, a local StopRead preserves
+	// this notification while suppressing delivery of the stream's data.
+	// STREAM_DATA_BLOCKED can introduce it before any data arrives.
+	// If MAX_STREAM_DATA or STOP_SENDING introduces a bidirectional stream,
+	// the grant or stop already applies to replies from this callback.
+	// OnStopSending follows if the connection remains open.
+	// An owner can grant credit with [ApplicationFlight.RaiseStreamReceiveWindow].
 	OnStream(conn *ConnState, streamID StreamID)
 	// OnStreamData borrows data until the callback returns. Its capacity is its length.
 	OnStreamData(conn *ConnState, streamID StreamID, data []byte, fin bool)

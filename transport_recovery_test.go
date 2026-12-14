@@ -243,6 +243,48 @@ func TestStreamRecoveryFragmentACKOrder(t *testing.T) {
 	}
 }
 
+func TestStreamRecoveryShorterReset(t *testing.T) {
+	for _, order := range []string{"ACK first", "shorten first"} {
+		t.Run(order, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			c := newReliableResetConn(t, nil, 4, 0, 1, 4)
+			st, err := c.OpenUniStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if !c.ResetStreamAt(st.ID, 7, 4, 4) || !c.SendStream(uint64(st.ID), 0, []byte("ab"), false) {
+				t.Fatal("initial reset and data refused")
+			}
+			p, old := c.Tick(now)
+			if frames := decodedFrames(t, p); len(frames) != 2 || frames[0].Type != zqic.FrameResetStreamAt ||
+				frames[0].Offset != 4 || !frames[1].Type.IsStream() || string(frames[1].Data) != "ab" {
+				t.Fatalf("initial packet %v", frames)
+			}
+			if order == "ACK first" {
+				receiveACK(c, 0, old, old, now)
+			}
+			if !c.ResetStreamAt(st.ID, 7, 4, 2) {
+				t.Fatal("shorter reset refused")
+			}
+			p, current := c.Tick(now)
+			if frames := decodedFrames(t, p); len(frames) != 1 || frames[0].Type != zqic.FrameResetStreamAt ||
+				frames[0].Offset != 2 || frames[0].FinalSize != 4 || frames[0].ErrorCode != 7 {
+				t.Fatalf("replacement packet %v", frames)
+			}
+			if order == "shorten first" {
+				receiveACK(c, 0, old, old, now)
+			}
+			if st.IsTerminal() {
+				t.Fatal("old ACK settled the replacement reset")
+			}
+			receiveACK(c, 1, current, current, now)
+			if !st.IsTerminal() {
+				t.Fatal("lost the prefix ACK when replacing the reset")
+			}
+		})
+	}
+}
+
 func TestStreamRecoveryReliableReset(t *testing.T) {
 	now := time.Unix(100, 0)
 	c := newReliableResetConn(t, nil, 4096, 4, 4, 4096)

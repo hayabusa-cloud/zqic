@@ -45,8 +45,12 @@ type Endpoint struct {
 	vacancies  slotSet
 	active     slotSet // flights and openings that need service
 	activeEnd  int     // one past the last active slot
-	routes     map[ConnID]endpointRoute
-	resetPeers map[netip.AddrPort][]*resetPath
+	offers     slotSet // parked for service, still eligible for preparation
+	idle       idleQueue
+	sendTimers sendQueue
+	deferred   int // elapsed sends at the far end of sendTimers
+	routes     routeTable
+	resetPeers map[netip.AddrPort]resetPaths
 	cidLength  int
 	next       int
 	wakeOwner  func() error
@@ -54,11 +58,15 @@ type Endpoint struct {
 	waiting    acceptQueue
 	initials   map[initialRoute]*tlsOpening
 	stopErr    error // closes native admission before published sends settle
+
+	// A stream can regain space independently of its application's OnWritable.
+	readyAppend *streamWrite
 }
 
 type endpointSlot struct {
 	flight  *ApplicationFlight
 	opening *tlsOpening
+	route   cidRoute
 	path    DatagramPath
 	gen     uint64
 }
@@ -84,6 +92,7 @@ type ConnRef struct {
 // Locally queued work requests a later turn from the service that owns it.
 // A caller-driven endpoint has no driver to wake.
 func (r ConnRef) wake() {
+	r.resume()
 	if r.ep != nil && r.ep.wakeOwner != nil {
 		_ = r.ep.wakeOwner()
 	}
@@ -94,12 +103,18 @@ func NewEndpoint(cfg EndpointConfig) (*Endpoint, error) {
 	if cfg.Capacity <= 0 || cfg.LocalCIDLength < 1 || cfg.LocalCIDLength > 20 {
 		return nil, ErrTransportParam
 	}
+	// Every parked flight has a service clock and at most one earlier
+	// send timer. Both orders refer to the same clocks.
+	clocks := make([]*idleClock, 2*cfg.Capacity)
 	return &Endpoint{
-		slots:     make([]endpointSlot, cfg.Capacity),
-		vacancies: newSlotSet(cfg.Capacity, true),
-		active:    newSlotSet(cfg.Capacity, false),
-		routes:    make(map[ConnID]endpointRoute, cfg.Capacity),
-		cidLength: cfg.LocalCIDLength,
+		slots:      make([]endpointSlot, cfg.Capacity),
+		vacancies:  newSlotSet(cfg.Capacity, true),
+		active:     newSlotSet(cfg.Capacity, false),
+		offers:     newSlotSet(cfg.Capacity, false),
+		idle:       clocks[:0:cfg.Capacity],
+		sendTimers: clocks[cfg.Capacity:cfg.Capacity],
+		routes:     newRouteTable(cfg.Capacity),
+		cidLength:  cfg.LocalCIDLength,
 	}, nil
 }
 
@@ -118,14 +133,16 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 	ids := &flight.conn.LocalCIDs
 	entries := ids.ids[:ids.count]
 	hasRoute := false
-	for _, entry := range entries {
+	var links [len(ids.ids)]**cidRoute
+	for i, entry := range entries {
 		if !entry.active {
 			continue
 		}
 		if entry.cid.Len() != e.cidLength {
 			return ConnRef{}, ErrTransportParam
 		}
-		if _, exists := e.routes[entry.cid]; exists {
+		links[i] = e.routes.link(entry.cid.Bytes())
+		if *links[i] != nil {
 			return ConnRef{}, ErrInvalidTransition
 		}
 		hasRoute = true
@@ -137,12 +154,12 @@ func (e *Endpoint) Adopt(path DatagramPath, flight *ApplicationFlight) (ConnRef,
 	if err != nil {
 		return ConnRef{}, err
 	}
-	for _, entry := range entries {
+	e.attach(ref, flight)
+	for i, entry := range entries {
 		if entry.active {
-			e.routes[entry.cid] = endpointRoute{slot: ref.slot, sequence: entry.seqNum}
+			ref.addRoute(links[i], entry.cid, entry.seqNum)
 		}
 	}
-	e.attach(ref, flight)
 	ref.wake()
 	return ref, nil
 }
@@ -165,12 +182,13 @@ func (e *Endpoint) attach(ref ConnRef, flight *ApplicationFlight) {
 }
 
 func (e *Endpoint) reserve(path DatagramPath, cid ConnID) (ConnRef, error) {
-	if _, exists := e.routes[cid]; exists {
+	link := e.routes.link(cid.b[:cid.len])
+	if *link != nil {
 		return ConnRef{}, ErrInvalidTransition
 	}
 	ref, err := e.reserveSlot(path)
 	if err == nil {
-		e.routes[cid] = endpointRoute{slot: ref.slot}
+		ref.addRoute(link, cid, 0)
 	}
 	return ref, err
 }
@@ -241,7 +259,8 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 	if cid.Len() != r.ep.cidLength {
 		return 0, ErrTransportParam
 	}
-	if _, exists := r.ep.routes[cid]; exists {
+	link := r.ep.routes.link(cid.b[:cid.len])
+	if *link != nil {
 		return 0, ErrInvalidTransition
 	}
 	c := f.conn
@@ -257,7 +276,7 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 	if err != nil {
 		return 0, err
 	}
-	r.ep.routes[cid] = endpointRoute{r.slot, seq}
+	r.addRoute(link, cid, seq)
 	r.wake()
 	return seq, nil
 }
@@ -265,18 +284,19 @@ func (r ConnRef) IssueCID(cid ConnID, token [16]byte) (uint64, error) {
 func (e *Endpoint) remove(i int) {
 	s := &e.slots[i]
 	ref := ConnRef{e, i, s.gen}
+	s.route.unlink()
 	if o := s.opening; o != nil {
 		if !s.path.Local.IsValid() {
 			e.waiting.remove(o)
 		} else if o.cfg.Role == ServerRole {
 			delete(e.initials, initialRoute{s.path, o.original})
 		}
-		if s.flight == nil {
-			delete(e.routes, o.local)
-		}
 		o.closeTLS()
 	}
 	if f := s.flight; f != nil {
+		// Abort detaches the route before stopping the flight.
+		ref.resume()
+		f.conn.wakeAppends()
 		if r := f.resets; r != nil {
 			for i := range r.paths {
 				if p := &r.paths[i]; p.flight != nil {
@@ -284,11 +304,8 @@ func (e *Endpoint) remove(i int) {
 				}
 			}
 		}
-		ids := &f.conn.LocalCIDs
-		for _, entry := range ids.ids[:ids.count] {
-			if entry.active {
-				delete(e.routes, entry.cid)
-			}
+		for i := range f.conn.extraRoutes {
+			f.conn.extraRoutes[i].unlink()
 		}
 		f.conn.route = ConnRef{}
 	}
@@ -307,6 +324,18 @@ func (e *Endpoint) nextActive(start, end int) int {
 		return end
 	}
 	return min(end, e.active.firstFrom(start))
+}
+
+func (e *Endpoint) canPrepare() bool { return e.activeEnd != 0 || e.offers.root != 0 }
+
+// Both sets use physical slots. A saved offer can precede the next
+// serviceable flight, even if a callback just changed either set.
+func (e *Endpoint) nextOffer(start, end int) int {
+	i := e.nextActive(start, end)
+	if start < i && start < e.offers.end() {
+		return min(i, e.offers.firstFrom(start))
+	}
+	return i
 }
 
 // A service callback can change any slot, so look again after each visit.
@@ -399,8 +428,7 @@ func coalescedPayload(wire []byte, shortCIDLen int) (firstCID, short []byte, rec
 // processed packet or a caller scratch retry completes routing. Otherwise
 // the datagram can still carry a reset for any connection at the peer.
 func (e *Endpoint) receiveDatagram(dst, packet, dcid []byte, path DatagramPath, now time.Time, udpSize, received int) (ConnRef, bool, error) {
-	cid, _ := NewConnID(dcid)
-	route, ok := e.routes[cid]
+	route, ok := e.routes.lookup(dcid)
 	if !ok {
 		return ConnRef{}, false, nil
 	}
@@ -476,21 +504,27 @@ type OutboundDatagram struct {
 // On iox.ErrWouldBlock no preparation is held. Other errors identify their
 // connection in the result. A submitted target always settles its original flight.
 func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) {
-	for left := len(e.slots); left > 0; {
-		i := e.next
-		s := &e.slots[i]
-		f := s.flight
-		next := i + 1
-		if f == nil && !s.path.Local.IsValid() {
-			// Vacancies and unbound accepts consume positions up to the wrap point.
-			end := i + min(left, len(e.slots)-i)
-			next = e.nextActive(next, end)
-		}
-		left -= next - i
+	e.resumeDue(now, true)
+	if !e.canPrepare() {
+		// An empty revolution leaves the physical cursor where it started.
+		return OutboundDatagram{}, iox.ErrWouldBlock
+	}
+	// An earlier connection's callback can stop the owner mid-turn.
+	for left := len(e.slots); left > 0 && e.stopErr == nil; {
+		// Skipped positions count against the same physical revolution.
+		end := e.next + min(left, len(e.slots)-e.next)
+		i := e.nextOffer(e.next, end)
+		next := min(i+1, end)
+		left -= next - e.next
 		e.next = next
-		if next == len(e.slots) {
+		if e.next == len(e.slots) {
 			e.next = 0
 		}
+		if i == end {
+			continue
+		}
+		s := &e.slots[i]
+		f := s.flight
 		if f == nil {
 			if o := s.opening; o != nil && o.h != nil && (o.h.State() == ConnHandshake || o.h.State() == ConnClosing) {
 				p, n, err := o.h.prepare(dst, now)
@@ -527,6 +561,13 @@ func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) 
 		if err != iox.ErrWouldBlock {
 			return OutboundDatagram{p, ref, path, size}, err
 		}
+		// A steady receiver can finish every turn with no output. Wait for
+		// a gap in its input before moving it to the idle queue.
+		if clock := f.tx.idle; clock.recent {
+			clock.recent = false
+		} else if s.quiet() {
+			e.park(i, now)
+		}
 	}
 	return OutboundDatagram{}, iox.ErrWouldBlock
 }
@@ -537,13 +578,26 @@ func (e *Endpoint) Prepare(dst []byte, now time.Time) (OutboundDatagram, error) 
 // wakes can wait. Service again on capacity, input or a send result. Keep
 // reaping targets after route removal.
 func (e *Endpoint) Service(now time.Time, writable bool) (time.Time, bool) {
-	e.advance(now)
+	e.advance(now, writable)
 	return e.nextDeadline(now, writable)
 }
 
-func (e *Endpoint) advance(now time.Time) {
+func (e *Endpoint) advance(now time.Time, writable bool) {
+	e.resumeDue(now, writable)
+	if e.activeEnd == 0 {
+		return
+	}
 	for i := range e.activeSlots {
 		s := &e.slots[i]
+		if f := s.flight; !writable && f != nil && f.tx.idle.position != 0 {
+			// Still parked at our turn. Only the report can change.
+			// Its publication waits for capacity just like a due ACK.
+			e.deactivate(i)
+			if e.stopErr == nil {
+				f.serviceIdle(now, true)
+			}
+			continue
+		}
 		if o := s.opening; o != nil {
 			o.advance(now)
 		}
@@ -561,22 +615,45 @@ func (e *Endpoint) advance(now time.Time) {
 func (e *Endpoint) nextDeadline(now time.Time, writable bool) (time.Time, bool) {
 	// A later callback may have changed the deadline or incarnation of an
 	// earlier flight. Choose the wake from the connections that remain.
-	var deadline time.Time
-	var armed bool
+	var deadline flightDeadline
+	if len(e.idle) != 0 && e.idle[0].timed {
+		deadline.include(e.idle[0].held)
+	}
+	if writable && len(e.sendTimers) != 0 {
+		deadline.include(e.sendTimers[0].flight.sendAt)
+	}
+	if writable && e.offers.root != 0 {
+		// A writable clock query can precede the next preparation.
+		for i, end := 0, e.offers.end(); i < end; i++ {
+			i = e.offers.firstFrom(i)
+			if at, ok := e.slots[i].flight.nextDeadline(now, true); ok {
+				deadline.include(at)
+			}
+		}
+	}
+	if e.activeEnd == 0 {
+		return deadline.at, deadline.armed
+	}
 	for i := range e.activeSlots {
 		s := &e.slots[i]
 		f := s.flight
 		if f == nil {
-			if at, ok := s.opening.deadline(writable); ok && (!armed || at.Before(deadline)) {
-				deadline, armed = at, true
+			if at, ok := s.opening.deadline(writable); ok {
+				deadline.include(at)
 			}
 			continue
 		}
 		if f.State() == ConnClosed {
 			e.remove(i)
-		} else if at, ok := f.nextDeadline(now, writable); ok && (!armed || at.Before(deadline)) {
-			deadline, armed = at, true
+			continue
+		}
+		at, ok := f.nextDeadline(now, writable)
+		if ok {
+			deadline.include(at)
+		}
+		if !writable && (!ok || now.Before(at)) {
+			e.parkOffer(i, at, ok)
 		}
 	}
-	return deadline, armed
+	return deadline.at, deadline.armed
 }

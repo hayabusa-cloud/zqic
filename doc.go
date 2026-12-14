@@ -14,6 +14,10 @@
 // DATAGRAMs. A client can write at this point.
 // [ApplicationFlight.HandshakeConfirmed] reports when the client has
 // received confirmation from the server.
+// [ApplicationFlight.StreamAvailable] can wake the owner when the peer
+// allows another stream of the requested type.
+// [ApplicationFlight.SetPeerStreamWindow] controls how many streams the
+// peer can keep open in each direction.
 // [Service.Append] checks the caller's grant before each write attempt.
 //
 // [Service.Adopt] takes over an externally authenticated flight on a validated

@@ -402,7 +402,7 @@ func (f *ApplicationFlight) pathControl(p *endpointPath, capacity int, now time.
 	if e == nil {
 		return 0
 	}
-	budget := min(capacity, c.Congestion.CongestionWindow()-c.Congestion.BytesInFlight())
+	budget := min(capacity, c.Congestion.remainingWindow())
 	minimum := MaxDatagramSize
 	if allowance := p.amp.available(); allowance < MaxDatagramSize {
 		budget = min(budget, int(allowance))

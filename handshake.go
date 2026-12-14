@@ -43,6 +43,7 @@ type HandshakeFlight struct {
 type handshakeSpace struct {
 	key           *PacketKeys
 	discarded     bool
+	inputDone     bool // TLS moved on, but packet keys can still be live
 	pn            PNState
 	recoveryStart int64 // first packet number whose send or ACK can advance recovery
 	ack           AckManager
@@ -191,6 +192,19 @@ func (f *HandshakeFlight) ReadCrypto(space PacketNumberSpace) []byte {
 		return nil
 	}
 	return f.space[space].recv.Read()
+}
+
+// TLS consumed the last message at this level. Even bytes beyond a gap
+// would extend the flow (RFC 9001 §4.1.3). Retain the old bytes for
+// overlap checks until the packet space is discarded.
+func (s *handshakeSpace) finishInput() error {
+	r := s.recv.ring
+	if r.readOff != r.highOff {
+		return TransportCloseError{Code: ProtocolViolation}
+	}
+	s.inputDone = true
+	r.scratch, r.holes = nil, nil
+	return nil
 }
 
 // SpaceDiscarded reports whether the flight has retired an Initial or Handshake
@@ -351,6 +365,9 @@ func (f *HandshakeFlight) frames(space PacketNumberSpace, pn int64, payload []by
 		case FrameCrypto:
 			if !streamDataRangeOK(fr.Offset, uint64(len(fr.Data))) {
 				return f.reject(FrameEncodingError, payload, now)
+			}
+			if s.inputDone && len(fr.Data) != 0 && fr.Offset+uint64(len(fr.Data)) > s.recv.ReadOffset() {
+				return f.reject(ProtocolViolation, payload, now)
 			}
 			if err := s.recv.Write(fr.Offset, fr.Data); err != nil {
 				if err == ErrOverlap {

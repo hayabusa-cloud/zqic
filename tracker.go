@@ -16,6 +16,7 @@ const maxTrackedPackets = 256
 // sent while the ring is full can extend the history until feedback arrives.
 type SentPacketTracker struct {
 	entries      [maxTrackedPackets]SentPacket
+	limits       [maxTrackedPackets]*streamLimit // receive limits and send limits in frame order
 	pending      [maxTrackedPackets]SentPacket
 	probes       []SentPacket // exceptional PTO sends beyond the ordinary ring
 	extraPending []SentPacket // scratch when the live history exceeds pending
@@ -99,7 +100,7 @@ func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time
 		if !AckContains(af, sp.PacketNumber) {
 			continue
 		}
-		_, slot := t.remove(sp.PacketNumber)
+		_, slot := t.remove(sp.PacketNumber, nil)
 		if sp.PacketNumber < firstPN {
 			delete(oldPath, sp.PacketNumber)
 			continue
@@ -128,15 +129,15 @@ func (t *SentPacketTracker) settleACK(af *AckFrame, firstPN int64, now time.Time
 	return ack
 }
 
-func (t *SentPacketTracker) settleLost(packets []int64, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time, path *Path) {
+func (t *SentPacketTracker) settleLost(packets []int64, firstPN int64, now time.Time, cc CongestionController, oldPath map[int64]time.Time, path *Path, retry *Scheduler) {
 	batch, grouped := cc.(interface {
 		OnPacketsLost(int, time.Time, time.Time)
 	})
 	var latest time.Time
 	bytes := 0
 	for _, pn := range packets {
-		sp, ok := t.Remove(pn)
-		if !ok {
+		sp, slot := t.remove(pn, retry)
+		if slot < 0 {
 			continue
 		}
 		if pn < firstPN {
@@ -178,8 +179,11 @@ func (t *SentPacketTracker) trackReserved(sp SentPacket) int {
 	return slot
 }
 
-func (t *SentPacketTracker) trackSent(sp SentPacket, cc CongestionController) {
+func (t *SentPacketTracker) trackSent(sp SentPacket, cc CongestionController, limits *sentLimits) {
 	slot := t.trackReserved(sp)
+	if limits != nil {
+		limits.bind(&t.limits[slot])
+	}
 	if t.bbr != nil {
 		t.bbr.samples[slot] = t.bbr.controller.packetSent(sp.Size, sp.TimeSent)
 	} else {
@@ -224,6 +228,10 @@ func (t *SentPacketTracker) compact() {
 			if live != i {
 				dst := (t.head + live) % len(t.entries)
 				t.entries[dst] = sp
+				if first := t.limits[src]; first != nil {
+					t.limits[dst], t.limits[src] = first, nil
+					first.link = &t.limits[dst]
+				}
 				if t.bbr != nil {
 					t.bbr.samples[dst] = t.bbr.samples[src]
 				}
@@ -238,11 +246,11 @@ func (t *SentPacketTracker) compact() {
 // Remove marks a packet as acknowledged and removes it.
 // Returns the packet and true if found, false otherwise.
 func (t *SentPacketTracker) Remove(pn int64) (SentPacket, bool) {
-	sp, slot := t.remove(pn)
+	sp, slot := t.remove(pn, nil)
 	return sp, slot >= 0
 }
 
-func (t *SentPacketTracker) remove(pn int64) (SentPacket, int) {
+func (t *SentPacketTracker) remove(pn int64, retry *Scheduler) (SentPacket, int) {
 	if pn < 0 {
 		return SentPacket{}, -1
 	}
@@ -250,6 +258,9 @@ func (t *SentPacketTracker) remove(pn int64) (SentPacket, int) {
 		idx := (t.head + i) & (len(t.entries) - 1)
 		if t.entries[idx].PacketNumber == pn {
 			sp := t.entries[idx]
+			if t.limits[idx] != nil {
+				t.settleLimits(idx, retry)
+			}
 			if i == 0 {
 				t.head = (t.head + 1) & (len(t.entries) - 1)
 				t.count--

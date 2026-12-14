@@ -77,35 +77,61 @@ func (f *ApplicationFlight) recoveryDeadline() (at time.Time, armed, loss bool, 
 	return probe, hasProbe, false, space
 }
 
-// NextDeadline returns the earliest ACK, recovery, pacing, path validation, key
-// retirement, idle or closing deadline, including a linked handshake.
+// NextDeadline returns the earliest ACK, recovery, pacing, path validation,
+// blocked report, key retirement, idle or closing deadline, including a
+// linked handshake.
 func (f *ApplicationFlight) NextDeadline(now time.Time) (time.Time, bool) {
 	return f.nextDeadline(now, true)
 }
 
 func (f *ApplicationFlight) nextDeadline(now time.Time, writable bool) (time.Time, bool) {
-	c := f.conn
 	if cl := f.closing; cl != nil {
 		if now.After(cl.until) {
 			return now, true
 		}
 		return cl.until, true
 	}
-	if c.closing() {
+	if f.conn.closing() {
 		return time.Time{}, false
 	}
-	var a time.Time
-	var ok bool
+	service, send := f.deadlines(now, writable)
+	if send.before(service) {
+		service = send
+	}
+	if service.armed && service.at.Before(now) {
+		return now, true
+	}
+	return service.at, service.armed
+}
+
+type flightDeadline struct {
+	at    time.Time
+	armed bool
+}
+
+func (d flightDeadline) before(other flightDeadline) bool {
+	return d.armed && (!other.armed || d.at.Before(other.at))
+}
+
+func (d *flightDeadline) include(at time.Time) {
+	if !d.armed || at.Before(d.at) {
+		d.at, d.armed = at, true
+	}
+}
+
+// Service timers run even while the host waits for capacity. Evaluate
+// both minima in one pass so the endpoint can retain either observation.
+func (f *ApplicationFlight) deadlines(now time.Time, writable bool) (service, send flightDeadline) {
+	c := f.conn
 	if !f.inputHeld() {
-		a, ok, _, _ = f.recoveryDeadline()
+		service.at, service.armed, _, _ = f.recoveryDeadline()
 		ready := writable && !f.outputHeld()
 		if ready {
-			if (f.tx.paceWait || f.handshake != nil && f.handshake.tx.paceWait) &&
-				(!ok || c.Congestion.nextSend.Before(a)) {
-				a, ok = c.Congestion.nextSend, true
+			if f.tx.paceWait && f.ordinaryPending() || f.handshake != nil && f.handshake.tx.paceWait {
+				send.include(c.Congestion.nextSend)
 			}
-			if ack, on := c.AckMgr.deadline(now); on && (!ok || ack.Before(a)) && f.canSendACK(ack, now) {
-				a, ok = ack, true
+			if ack, on := c.AckMgr.deadline(now); on && f.canSendACK(ack, now) {
+				send.include(ack)
 			}
 		}
 		if r := f.paths; r != nil {
@@ -113,35 +139,31 @@ func (f *ApplicationFlight) nextDeadline(now time.Time, writable bool) (time.Tim
 				if p == nil {
 					continue
 				}
-				if expiry, on := r.expiry(p); on && (!ok || expiry.Before(a)) {
-					a, ok = expiry, true
+				if expiry, on := r.expiry(p); on {
+					service.include(expiry)
 				}
-				if k := p.check; k != nil {
-					due := c.Congestion.ordinaryAt(k.next)
-					if ready && k.n < len(k.sent) && now.Before(k.next) &&
-						(!ok || due.Before(a)) && f.pathControl(p, MaxDatagramSize, k.next, nil, nil) != 0 {
-						a, ok = due, true
-					}
+				if k := p.check; ready && k != nil && k.n < len(k.sent) && now.Before(k.next) &&
+					f.pathControl(p, MaxDatagramSize, k.next, nil, nil) != 0 {
+					send.include(c.Congestion.ordinaryAt(k.next))
 				}
 			}
 			if ready && f.pathControls(MaxDatagramSize, now, nil) != 0 {
-				due := c.Congestion.ordinaryAt(now)
-				if !ok || due.Before(a) {
-					a, ok = due, true
-				}
+				send.include(c.Congestion.ordinaryAt(now))
 			}
 		}
 	}
-	if k := f.keys; k.previous != nil && k.firstRead >= 0 && (!ok || k.retireAt.Before(a)) {
-		a, ok = k.retireAt, true
+	if k := f.keys; k.previous != nil && k.firstRead >= 0 {
+		service.include(k.retireAt)
 	}
-	if idle, on := f.idleDeadline(now); on && (!ok || idle.Before(a)) {
-		a, ok = idle, true
+	if idle, on := f.idleDeadline(now); on {
+		service.include(idle)
+		if writable {
+			if due, renew := f.reportDeadline(idle); renew {
+				send.include(due)
+			}
+		}
 	}
-	if ok && a.Before(now) {
-		a = now
-	}
-	return a, ok
+	return service, send
 }
 
 func (f *ApplicationFlight) canSendACK(due, now time.Time) bool {
@@ -169,6 +191,11 @@ func (f *ApplicationFlight) Service(now time.Time) {
 	if c.serviceErr() != nil {
 		return
 	}
+	// A caller can service a parked flight directly. Remove its saved
+	// deadlines before changing recovery state or invoking callbacks.
+	if f.tx.idle.position != 0 {
+		c.route.resume()
+	}
 	if f.tx.phase == datagramPrepared {
 		f.tx.at = now
 	}
@@ -183,7 +210,7 @@ func (f *ApplicationFlight) Service(now time.Time) {
 		}
 		c.Scheduler.discardOutput()
 	}
-	if c.closing() || f.expireIdle(now) {
+	if c.closing() || f.serviceIdle(now, true) {
 		return
 	}
 	f.keys.RetirePrevious(now)

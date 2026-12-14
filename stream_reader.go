@@ -13,8 +13,9 @@ import (
 // StreamReader reads one stream on its connection owner. Copies share the
 // same cursor and pending notification. A reader can outlive its callback
 // and the stream's collection. Drop retained copies when finished to release
-// their references to the stream and connection. Closing the connection
-// revokes its readers.
+// their references to the stream and connection. A reliable reset preserves
+// its promised prefix. The discarded suffix can fund other streams even
+// while a gap blocks this reader. Closing the connection revokes its readers.
 type StreamReader struct {
 	conn   *Conn
 	stream *Stream
@@ -23,12 +24,16 @@ type StreamReader struct {
 const readPaused uint64 = MaxVarint + 1
 
 // StreamReader returns the reader for an existing receive direction when the
-// flight was configured with OnReadable. Looking up an ID never opens it.
+// flight was configured with OnReadable. Looking up an implicitly opened
+// stream creates its record. Looking up an ID never opens it.
 func (f *ApplicationFlight) StreamReader(id StreamID) (StreamReader, error) {
 	c := f.conn
-	s := c.Streams.Get(id)
-	if c.onReadable == nil || c.applicationClosed() || s == nil || s.sendOnly || s.h3Rejected {
+	s, ok := c.lookupReceive(id)
+	if !ok || c.onReadable == nil {
 		return StreamReader{}, ErrInvalidTransition
+	}
+	if s == nil {
+		s = c.materializeStream(id)
 	}
 	return StreamReader{c, s}, nil
 }
@@ -63,7 +68,7 @@ func (r StreamReader) readError() error {
 		return ErrInvalidTransition
 	}
 	s := r.stream
-	if s.readStop != 0 {
+	if s.readStopped {
 		return io.ErrClosedPipe
 	}
 	if s.resetDelivered {
@@ -82,8 +87,8 @@ func (r StreamReader) readError() error {
 // remaining bytes. Readable neither consumes bytes nor grants peer credit.
 //
 // Copies share one wait. Each valid check replaces it. Consuming through a
-// copy preserves the absolute end of a pending wait. On a live receive
-// direction, n must be positive and fit the ring and stream offset range.
+// copy preserves the absolute end of a pending wait. Even before the first
+// grant, n must be positive and fit the configured capacity and offset range.
 // Otherwise Readable returns ErrOutOfWindow and preserves the previous wait.
 // A connection close ends the wait. Handle it in OnConnectionClose, where
 // [ApplicationFlight.CloseCause] identifies the cause.
@@ -93,7 +98,7 @@ func (r StreamReader) Readable(n int) error {
 	}
 	s := r.stream
 	off := s.RecvRing.ReadOffset()
-	if n <= 0 || n > len(s.RecvRing.buf) || uint64(n) > MaxVarint-off {
+	if n <= 0 || n > r.conn.recvBufferSize || uint64(n) > MaxVarint-off {
 		return ErrOutOfWindow
 	}
 	available := s.readableBytes()
@@ -120,7 +125,7 @@ func (r StreamReader) Consume(n int) error {
 	if r.conn == nil || r.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
-	if r.stream.readStop != 0 {
+	if r.stream.readStopped {
 		return io.ErrClosedPipe
 	}
 	if n == 0 {
@@ -145,7 +150,7 @@ func (r StreamReader) Consume(n int) error {
 func (r StreamReader) wakeForCredit() {
 	// Collecting a terminal stream can return a peer slot even when neither
 	// byte window needs an update.
-	if r.stream.creditPending || r.conn.Scheduler.maxDataPending || r.stream.IsTerminal() {
+	if r.conn.Scheduler.hasStreamGrant(r.stream) || r.conn.Scheduler.maxDataPending || r.stream.IsTerminal() {
 		r.conn.route.wake()
 	}
 }
@@ -168,7 +173,7 @@ func (s *Stream) completeReadPrefix(end uint64) bool {
 }
 
 func (c *Conn) notifyReadable(s *Stream, n int) {
-	if s.readStop != 0 || s.readNotifyAt == readPaused || c.applicationClosed() {
+	if s.readStopped || s.readNotifyAt == readPaused || c.applicationClosed() {
 		return
 	}
 	terminal := s.resetDelivered || s.RecvState == StreamRecvDataRead || s.RecvState == StreamRecvDataRecvd

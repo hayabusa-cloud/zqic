@@ -91,6 +91,8 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
+If the helper returns `zqic.ErrStreamLimit`, use [`StreamAvailable`](transport.md#waiting-for-a-stream) to retry when the peer grants another unidirectional stream. On the receiving side, [`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) lets the owner admit one stream at a time.
+
 Keep the returned writer as `w`. To send `abcdef`, start with `session.mayReply` set to `true`. The owner checks it before each write attempt.
 
 ```go

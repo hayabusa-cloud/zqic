@@ -491,6 +491,57 @@ func TestStreamReaderSparseFrontierAcrossConsumption(t *testing.T) {
 	}
 }
 
+func TestStreamReaderRetransmissionAcrossWrap(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		start uint64
+		off   uint64
+	}{
+		{"inline previous", 129, 0},
+		{"inline current", 129, 129},
+		{"sparse previous", 97, 0},
+		{"sparse current", 97, 129},
+		{"beyond written end", 97, 8},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := appParams()
+			local.InitialMaxStreamDataBL = 128
+			f, st, r := stopFlight(t, zqic.ClientRole, local, func(zqic.StreamReader) {})
+			now := time.Unix(5, 0)
+			var pn int64
+			put := func(offset uint64, data string) error {
+				pn++
+				return f.Receive(pn, appStream(uint64(st.ID), offset, data, false), now)
+			}
+			if err := put(0, strings.Repeat("a", 96)); err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Consume(96); err != nil {
+				t.Fatal(err)
+			}
+			var wire [1200]byte
+			p, data := appPrepare(t, f, wire[:], now)
+			appSent(t, appPublish(t, p, now), len(data))
+			for i := tc.start; i < 136; i += 2 {
+				if err := put(i, "b"); err != nil {
+					t.Fatal(i, err)
+				}
+			}
+			// Offset 128 is missing, so 0 survives. Offset 129 replaced 1.
+			// Offset 136 is past the last write, so 8 also survives.
+			if err := put(0, "a!a!a!a!a"); err != nil {
+				t.Fatal("overwritten byte compared", err)
+			}
+			if err := put(129, "b"); err != nil {
+				t.Fatal("matching retransmission", err)
+			}
+			if err := put(tc.off, "!"); !errors.Is(err, zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+				t.Fatal("conflicting resident byte", err)
+			}
+		})
+	}
+}
+
 func TestStreamReaderLeastDistinguishingInput(t *testing.T) {
 	const source = "abcd"
 	const width = len(source)

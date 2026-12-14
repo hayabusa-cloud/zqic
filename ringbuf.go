@@ -5,7 +5,9 @@
 package zqic
 
 import (
+	"bytes"
 	"encoding/binary"
+	"math/bits"
 
 	"code.hybscloud.com/iox"
 )
@@ -15,29 +17,59 @@ import (
 // power of two for bitwise masking.
 type RingBuffer struct {
 	buf     []byte
-	scratch []byte
+	scratch []byte // only for rings that expose single-slice reads
 	mask    uint64
 	readOff uint64 // stream offset of the read cursor
 	highOff uint64 // one past the highest offset ever written
 	gaps    GapSet
-	// Stream rings provision one bit per byte for reorderings that exceed the
-	// inline gap table. In-order traffic stays on the compact gap path.
-	presence  []uint64
+	// STREAM and CRYPTO receivers spill the gap table into a bitmap.
+	// Slots outside [readOff, highOff) are always clear, as are received
+	// slots. Neither in-order extension nor consumption needs a bitmap write.
+	holes     []uint64
 	sparse    bool
-	sparseEnd uint64 // first missing offset in the bitmap, or highOff
+	sparseEnd uint64 // first missing offset while sparse
 }
 
-// NewRingBuffer creates a ring buffer with the given power-of-two
-// capacity. It panics if capacity is not a power of two.
+// NewRingBuffer creates a standalone ring with room for eight gaps.
+// Insert returns ErrGapOverflow if a jump or split needs another gap.
+// NewRingBuffer panics if capacity is not a positive power of two.
 func NewRingBuffer(capacity int) *RingBuffer {
+	r := new(RingBuffer)
+	r.reserve(capacity, true)
+	return r
+}
+
+func (r *RingBuffer) reserve(capacity int, singleSlice bool) {
 	if capacity <= 0 || capacity&(capacity-1) != 0 {
 		panic("zqic: ring buffer capacity must be a power of two")
 	}
-	return &RingBuffer{
-		buf:     make([]byte, capacity),
-		scratch: make([]byte, capacity),
-		mask:    uint64(capacity - 1),
+	r.buf = make([]byte, capacity)
+	if singleSlice {
+		r.scratch = make([]byte, capacity)
 	}
+	r.mask = uint64(capacity - 1)
+}
+
+func newReceiveRing(capacity int) *RingBuffer {
+	r := new(RingBuffer)
+	r.reserveReceive(capacity, true)
+	return r
+}
+
+// Reserve a fresh receiver's payload and gap storage together, before
+// the peer can send any bytes.
+func (r *RingBuffer) reserveReceive(capacity int, singleSlice bool) {
+	r.reserve(capacity, singleSlice)
+	r.holes = receiveHoles(uint64(capacity))
+}
+
+// Each gap needs one missing byte and a distinct received byte after it.
+// Reserve a bitmap only if the window can exceed the inline gap table.
+func receiveHoles(window uint64) []uint64 {
+	if window/2 <= maxGaps {
+		return nil
+	}
+	return make([]uint64, (window+63)/64)
 }
 
 // Insert writes data at the given stream offset into the ring buffer.
@@ -59,11 +91,21 @@ func (r *RingBuffer) Insert(offset uint64, data []byte) error {
 		return ErrOutOfWindow
 	}
 
-	for i, b := range data {
-		off := offset + uint64(i)
-		if off < r.highOff && r.present(off) && r.buf[off&r.mask] != b {
+	if offset < r.highOff {
+		lo, hi, ok := r.checkOverlap(offset, data[:min(end, r.highOff)-offset], false)
+		if !ok {
 			return ErrOverlap
 		}
+		// Extend the repair through any new tail. A matching duplicate
+		// needs neither a payload copy nor a coverage update.
+		if end > r.highOff {
+			hi = end
+		}
+		if lo == hi {
+			return nil
+		}
+		data = data[lo-offset : hi-offset]
+		offset, end = lo, hi
 	}
 
 	if err := r.recordRange(offset, end); err != nil {
@@ -75,111 +117,182 @@ func (r *RingBuffer) Insert(offset uint64, data []byte) error {
 	return nil
 }
 
+// checkOverlap compares the requested turn's resident bytes. For the current
+// turn it also bounds all holes in one interval, or returns [end,end) if
+// there are none. The previous turn still owns the slots under those holes.
+func (r *RingBuffer) checkOverlap(offset uint64, data []byte, previous bool) (first, last uint64, ok bool) {
+	if r.sparse {
+		return r.checkSparseOverlap(offset, data, previous)
+	}
+	end := offset + uint64(len(data))
+	first, last = end, end
+	for i := range r.gaps.Len() {
+		g := r.gaps.Get(i)
+		if g.Start >= end {
+			break
+		}
+		if g.End <= offset {
+			continue
+		}
+		lo, hi := max(offset, g.Start), min(end, g.End)
+		if previous {
+			if !r.equalAt(lo, data[lo-offset:hi-offset]) {
+				return 0, 0, false
+			}
+		} else {
+			if lo > offset && !r.equalAt(offset, data[:lo-offset]) {
+				return 0, 0, false
+			}
+			first, last = min(first, lo), hi
+		}
+		data = data[hi-offset:]
+		offset = hi
+	}
+	return first, last, previous || len(data) == 0 || r.equalAt(offset, data)
+}
+
+func (r *RingBuffer) equalAt(offset uint64, data []byte) bool {
+	a, b := r.spans(offset, len(data))
+	return bytes.Equal(a, data[:len(a)]) && bytes.Equal(b, data[len(a):])
+}
+
+// Check one physical word at a time, even for alternating single-byte gaps.
+func (r *RingBuffer) checkSparseOverlap(start uint64, data []byte, previous bool) (first, last uint64, ok bool) {
+	end := start + uint64(len(data))
+	first, last = end, end
+	for start < end {
+		i, shift, n := r.wordSpan(start, end)
+		all := uint64(1)<<n - 1
+		holes := (r.holes[i] >> shift) & all
+		resident := holes
+		if !previous {
+			if holes != 0 {
+				first = min(first, start+uint64(bits.TrailingZeros64(holes)))
+				last = start + uint64(bits.Len64(holes))
+			}
+			resident ^= all
+		}
+		pos := start & r.mask
+		if resident == all {
+			if !bytes.Equal(r.buf[pos:pos+n], data[:n]) {
+				return 0, 0, false
+			}
+		} else {
+			for resident != 0 {
+				bit := uint64(bits.TrailingZeros64(resident))
+				if r.buf[pos+bit] != data[bit] {
+					return 0, 0, false
+				}
+				resident &= resident - 1
+			}
+		}
+		data = data[n:]
+		start += n
+	}
+	return first, last, true
+}
+
 // Record a nonempty range inside the backed window. A locally stopped
-// stream uses the same coverage after dropping both payload buffers.
+// stream uses the same coverage after releasing its payload storage.
 func (r *RingBuffer) recordRange(offset, end uint64) error {
-	// Track gaps: if this insert is after the current highOff,
-	// there's a gap between highOff and offset.
+	if offset == r.highOff {
+		r.highOff = end
+		return nil
+	}
 	if !r.sparse {
-		gaps := r.gaps
 		var err error
 		if offset > r.highOff {
-			err = gaps.Add(r.highOff, offset)
-		}
-		if err == nil {
-			err = gaps.Remove(offset, end)
-		}
-		if err == nil {
-			r.gaps = gaps
+			err = r.gaps.Add(r.highOff, offset)
 		} else {
-			if r.presence == nil {
-				return err
-			}
-			for pos := r.readOff; pos < r.highOff; pos++ {
-				if !r.gaps.Contains(pos) {
-					r.markPresent(pos)
-				}
-			}
-			r.sparseEnd = r.gaps.ContiguousFrom(r.readOff, r.highOff)
-			r.sparse = true
+			err = r.gaps.Remove(offset, end)
 		}
-	}
-	if r.sparse {
-		for pos := offset; pos < end; pos++ {
-			r.markPresent(pos)
+		if err == nil {
+			r.highOff = max(r.highOff, end)
+			return nil
 		}
-	}
-
-	// Advance highOff if this extends the written frontier.
-	if end > r.highOff {
-		r.highOff = end
-	}
-	if r.sparse && offset <= r.sparseEnd && r.sparseEnd < end {
-		r.sparseEnd = end
-		for r.sparseEnd < r.highOff && r.present(r.sparseEnd) {
-			r.sparseEnd++
+		if r.holes == nil {
+			return err
 		}
+		// Both insertion and splitting leave the full table intact on overflow.
+		for i := range r.gaps.Len() {
+			g := r.gaps.Get(i)
+			r.setHoles(g.Start, g.End, true)
+		}
+		r.sparseEnd = r.gaps.Get(0).Start
+		r.gaps.Reset()
+		r.sparse = true
 	}
-
+	if offset > r.highOff {
+		r.setHoles(r.highOff, offset, true)
+	} else {
+		r.setHoles(max(offset, r.sparseEnd), min(end, r.highOff), false)
+	}
+	r.highOff = max(r.highOff, end)
+	if offset <= r.sparseEnd && r.sparseEnd < end {
+		r.sparseEnd = r.firstHole(end)
+		r.sparse = r.sparseEnd < r.highOff
+	}
 	return nil
 }
 
-func (r *RingBuffer) markPresent(off uint64) {
-	i := off & r.mask
-	r.presence[i/64] |= uint64(1) << (i % 64)
+// wordSpan stops at both a word boundary and the wrap of a sub-word ring.
+func (r *RingBuffer) wordSpan(start, end uint64) (index, shift, n uint64) {
+	i := start & r.mask
+	return i / 64, i % 64, min(end-start, min(r.mask+1, 64)-i%64)
 }
 
-func (r *RingBuffer) present(off uint64) bool {
-	if !r.sparse {
-		return !r.gaps.Contains(off)
+func (r *RingBuffer) setHoles(start, end uint64, missing bool) {
+	for start < end {
+		i, shift, n := r.wordSpan(start, end)
+		mask := (uint64(1)<<n - 1) << shift
+		if missing {
+			r.holes[i] |= mask
+		} else {
+			r.holes[i] &^= mask
+		}
+		start += n
 	}
-	i := off & r.mask
-	return r.presence[i/64]&(uint64(1)<<(i%64)) != 0
 }
 
-func (r *RingBuffer) contiguousEnd(start, limit uint64) uint64 {
-	if !r.sparse {
-		return r.gaps.ContiguousFrom(start, limit)
+func (r *RingBuffer) firstHole(start uint64) uint64 {
+	for start < r.highOff {
+		i, shift, n := r.wordSpan(start, r.highOff)
+		if bit := uint64(bits.TrailingZeros64(r.holes[i] >> shift)); bit < n {
+			return start + bit
+		}
+		start += n
 	}
-	if start <= r.sparseEnd {
-		return min(r.sparseEnd, limit)
+	return r.highOff
+}
+
+func (r *RingBuffer) contiguousEnd() uint64 {
+	if r.sparse {
+		return r.sparseEnd
 	}
-	for start < limit && r.present(start) {
-		start++
+	if r.gaps.Len() > 0 {
+		return r.gaps.Get(0).Start
 	}
-	return start
+	return r.highOff
 }
 
 func (r *RingBuffer) acceptedPrefixConflicts(offset uint64, data []byte) bool {
-	if len(data) == 0 || offset >= r.readOff {
+	// Only the last window of consumed bytes can still occupy a slot.
+	width := uint64(len(r.buf))
+	lo := max(offset, r.readOff-min(r.readOff, width))
+	hi := min(offset+uint64(len(data)), r.readOff)
+	if lo >= hi {
 		return false
 	}
-	limit := r.readOff - offset
-	if dataLen := uint64(len(data)); limit > dataLen {
-		limit = dataLen
-	}
-	for i := 0; uint64(i) < limit; i++ {
-		off := offset + uint64(i)
-		if r.acceptedOffsetRetained(off) && r.buf[off&r.mask] != data[i] {
-			return true
-		}
-	}
-	return false
-}
+	data = data[lo-offset : hi-offset]
 
-func (r *RingBuffer) acceptedOffsetRetained(off uint64) bool {
-	if off >= r.readOff {
-		return false
+	// Project into the current window. Beyond highOff no slot has been reused.
+	next := lo + width
+	if next >= r.highOff {
+		return !r.equalAt(next, data)
 	}
-	capacity := uint64(len(r.buf))
-	next := off + capacity
-	if next < off || next < r.readOff {
-		return false
-	}
-	if next < r.highOff && r.present(next) {
-		return false
-	}
-	return true
+	n := min(r.highOff-next, uint64(len(data)))
+	_, _, ok := r.checkOverlap(next, data[:n], true)
+	return !ok || n < uint64(len(data)) && !r.equalAt(next+n, data[n:])
 }
 
 // Peek returns contiguous readable data from the read cursor.
@@ -226,19 +339,9 @@ func (r *RingBuffer) bytesAt(off uint64, n int) []byte {
 	return out
 }
 
-// Advance moves the read cursor forward by n bytes. The caller must
-// have consumed the data returned by Peek before calling Advance.
+// Advance moves the read cursor forward by n consumed bytes.
+// The caller must take at most Available bytes.
 func (r *RingBuffer) Advance(n uint64) {
-	if r.sparse {
-		for off := r.readOff; off < r.readOff+n; off++ {
-			i := off & r.mask
-			r.presence[i/64] &^= uint64(1) << (i % 64)
-		}
-		if r.readOff+n == r.highOff {
-			r.sparse = false
-			r.gaps.Reset()
-		}
-	}
 	r.readOff += n
 }
 
@@ -247,8 +350,7 @@ func (r *RingBuffer) Available() int {
 	if r.buf == nil {
 		return 0
 	}
-	contiguous := r.contiguousEnd(r.readOff, r.highOff)
-	return int(contiguous - r.readOff)
+	return int(r.contiguousEnd() - r.readOff)
 }
 
 // ReadOffset returns the current read cursor position (stream offset).
@@ -268,7 +370,8 @@ func (r *RingBuffer) WriteOffset() uint64 {
 // the ring's scratch when it wraps. Its capacity equals its length. Consume or
 // copy it before the next Peek, NextMessage, Insert, or Advance.
 func (r *RingBuffer) NextMessage() ([]byte, error) {
-	if r.buf == nil || !r.hasBytes(r.readOff, 4) {
+	available := r.Available()
+	if available < 4 {
 		return nil, iox.ErrWouldBlock
 	}
 
@@ -277,22 +380,11 @@ func (r *RingBuffer) NextMessage() ([]byte, error) {
 		return nil, ErrFrameTruncated
 	}
 	payload := r.readOff + 4
-	if !r.hasBytes(payload, n) {
+	if n > uint64(available-4) {
 		return nil, iox.ErrWouldBlock
 	}
 
 	msg := r.bytesAt(payload, int(n))
 	r.Advance(4 + n)
 	return msg[:len(msg):len(msg)], nil
-}
-
-// hasBytes checks a range beginning at or before the written frontier.
-func (r *RingBuffer) hasBytes(off, n uint64) bool {
-	if n > r.highOff-off {
-		return false
-	}
-	if !r.sparse && r.gaps.Len() == 0 {
-		return true
-	}
-	return r.contiguousEnd(off, off+n) == off+n
 }

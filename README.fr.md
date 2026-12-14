@@ -91,6 +91,8 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
+Si la fonction renvoie `zqic.ErrStreamLimit`, utilisez [`StreamAvailable`](transport.md#waiting-for-a-stream) pour réessayer dès que le pair autorise l’ouverture d’un autre flux unidirectionnel. Côté réception, [`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) permet de n’accepter qu’un flux à la fois.
+
 Conservez cet objet dans `w`. Pour envoyer `abcdef`, donnez à `session.mayReply` la valeur initiale `true`. La boucle d’événements vérifie cette autorisation avant chaque tentative d’écriture.
 
 ```go

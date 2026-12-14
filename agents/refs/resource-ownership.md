@@ -6,7 +6,7 @@
 | `PacketBuilder` output | The caller supplies the backing buffer. Reusing it overwrites earlier output. |
 | `Conn.Tick` output | The connection lends its plaintext buffer until the next tick. The packet owner must preserve sealed output through host release. |
 | Accepted stream and connected DATAGRAM writes | The connection owns the admitted bytes. Reliable ranges survive loss until settled. DATAGRAMs use best-effort delivery. |
-| Stream receive state | The stream keeps its read offset, gaps and known final size across packets. An active connection keeps state required for missing data or ACKs. |
+| Stream receive state | On a flight, a receive direction with zero initial credit reserves its buffers on the first positive grant request. A send-only stream needs none. Stopping a read drops the bytes and keeps coverage for outstanding gaps. A consumed FIN or delivered reset releases the window. Offsets and the terminal result survive while the reply writer remains open. |
 | Path and connection ID state | The connection retains the identities needed for validation, retirement and delayed feedback. The host carries the addresses used on each path. |
 
 [Go caller guide](../../transport.md)

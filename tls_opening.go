@@ -213,10 +213,10 @@ func (q *openingTLS) inputLevel() tls.QUICEncryptionLevel {
 }
 
 func (q *openingTLS) handleData(level tls.QUICEncryptionLevel, data []byte, active func() bool) error {
+	if level != q.inputLevel() {
+		return alertUnexpectedMessage
+	}
 	for len(data) != 0 {
-		if level != q.inputLevel() {
-			return alertUnexpectedMessage
-		}
 		if len(q.partial) < 4 {
 			n := min(4-len(q.partial), len(data))
 			q.partial = append(q.partial, data[:n]...)
@@ -244,6 +244,10 @@ func (q *openingTLS) handleData(level tls.QUICEncryptionLevel, data []byte, acti
 		q.partial = nil
 		if err := q.message(msg, active); err != nil {
 			return err
+		}
+		// The final message at this level must end its CRYPTO stream.
+		if len(data) != 0 && level != q.inputLevel() {
+			return TransportCloseError{Code: ProtocolViolation}
 		}
 	}
 	return nil

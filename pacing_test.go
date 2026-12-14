@@ -95,6 +95,66 @@ func TestPacingPricesTheSuccessfulPublication(t *testing.T) {
 	}
 }
 
+func TestPacingWriterCredit(t *testing.T) {
+	for _, blocked := range []string{"stream", "connection"} {
+		t.Run(blocked, func(t *testing.T) {
+			peer := appParams()
+			if blocked == "stream" {
+				peer.InitialMaxStreamDataUni = 0
+			} else {
+				peer.InitialMaxData = 0
+			}
+			f := appFlight(t, zqic.ClientRole, appParams(), peer, nil)
+			var buf [1200]byte
+			now := time.Unix(5001, 0)
+			send := func() int {
+				if err := f.QueueDatagram(nil); err != nil {
+					t.Fatal(err)
+				}
+				p, wire := appPrepare(t, f, buf[:], now)
+				appSent(t, appPublish(t, p, now), len(wire))
+				return len(wire)
+			}
+			send()
+			const rtt = 100 * time.Millisecond
+			now = now.Add(rtt)
+			if err := f.Receive(0, appSingleACK(buf[:], 0), now); err != nil {
+				t.Fatal(err)
+			}
+			st, w := openWriter(t, f)
+			if n, err := w.Write([]byte("x")); n != 1 || err != nil || w.CloseWrite() != nil {
+				t.Fatal(n, err)
+			}
+			// Send the blocked indication with the DATAGRAM. Waiting for the
+			// grant alone must not keep the pacing timer armed.
+			due := now.Add(sendGap(rtt, send()))
+			if _, _, err := f.Prepare(buf[:], now); err != iox.ErrWouldBlock {
+				t.Fatal(err)
+			}
+			if at, ok := f.NextDeadline(now); ok && !at.After(due) {
+				t.Errorf("waiting for %s credit armed pacing at %v", blocked, at)
+			}
+			in := zqic.NewPacketBuilder(buf[:], len(buf))
+			in.WriteMaxStreamData(uint64(st.ID), 1)
+			in.WriteMaxData(1)
+			if err := f.Receive(1, in.Bytes(), now); err != nil {
+				t.Fatal(err)
+			}
+			if _, _, err := f.Prepare(buf[:], now); err != iox.ErrWouldBlock {
+				t.Fatal("sent before pacing allowed", err)
+			}
+			if at, ok := f.NextDeadline(now); !ok || !at.Equal(due) {
+				t.Fatal("missing pacing wake after grant", at, ok)
+			}
+			keys := appConfig(t, zqic.ServerRole, peer, appParams(), nil).Keys
+			if _, got := numberedWriterPacket(t, f, keys, 1200, due); len(got) != 1 ||
+				got[0] != (writerFrame{uint64(st.ID), 0, "x", true}) {
+				t.Fatal("after grant", got)
+			}
+		})
+	}
+}
+
 func TestPacingEndpointACKAndWritableWake(t *testing.T) {
 	f := routedFlight(t, zqic.ServerRole, "aa", "bb", 0, nil)
 	ep, _ := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 2, LocalCIDLength: 2})
@@ -223,18 +283,20 @@ func TestPacingHandoffAndCoalescing(t *testing.T) {
 		t.Fatal("expected only a Handshake ACK", fr.Type, err)
 	}
 	appSent(t, appPublish(t, p, now), len(wire))
-	if _, _, err := h.Prepare(buf[:], now); err != iox.ErrWouldBlock {
-		t.Fatal("opening sent early", err)
-	}
-	if _, _, err := f.Prepare(buf[:], now); err != iox.ErrWouldBlock {
-		t.Fatal("handoff minted a second send slot", err)
-	}
 	want := now.Add(sendGap(rtt, 1200))
-	if got, ok := h.NextDeadline(); !ok || !got.Equal(want) {
-		t.Fatal("opening pacing deadline", got, want)
-	}
-	if got, ok := f.NextDeadline(now); !ok || !got.Equal(want) {
-		t.Fatal("application pacing deadline", got, want)
+	for _, dst := range [][]byte{buf[:], nil} {
+		if _, _, err := h.Prepare(dst, now); err != iox.ErrWouldBlock {
+			t.Fatal("opening sent early", err)
+		}
+		if _, _, err := f.Prepare(dst, now); err != iox.ErrWouldBlock {
+			t.Fatal("handoff minted a second send slot", err)
+		}
+		if got, ok := h.NextDeadline(); !ok || !got.Equal(want) {
+			t.Errorf("opening with %d bytes: deadline %v, want %v", len(dst), got, want)
+		}
+		if got, ok := f.NextDeadline(now); !ok || !got.Equal(want) {
+			t.Errorf("application with %d bytes: deadline %v, want %v", len(dst), got, want)
+		}
 	}
 	p, wire = appPrepare(t, f, buf[:], want)
 	appSent(t, appPublish(t, p, want), len(wire))
@@ -323,11 +385,13 @@ func TestPacingWideIntervalAndZeroDeadline(t *testing.T) {
 	p, wire = prepareHandshake(t, h, buf[:], pub)
 	appSent(t, appPublish(t, p, pub), len(wire))
 	writeHandshake(t, h, 0, "third")
-	if _, _, err := h.Prepare(buf[:], want.Add(-1)); err != iox.ErrWouldBlock {
-		t.Fatal("early send before zero time", err)
-	}
-	if at, ok := h.NextDeadline(); !ok || !at.Equal(want) {
-		t.Fatal("wide interval", at, ok)
+	for _, dst := range [][]byte{buf[:1199], buf[:]} {
+		if _, _, err := h.Prepare(dst, want.Add(-1)); err != iox.ErrWouldBlock {
+			t.Fatal("early send before zero time", err)
+		}
+		if at, ok := h.NextDeadline(); !ok || !at.Equal(want) {
+			t.Errorf("wide interval with %d bytes: deadline %v, want %v", len(dst), at, want)
+		}
 	}
 	p, _ = prepareHandshake(t, h, buf[:], want)
 	if err := p.Abandon(); err != nil {

@@ -19,7 +19,7 @@ type applicationDraft struct {
 	check                           *pathCheck
 	control                         bool
 	pn                              int64
-	grants                          [12]creditGrant // eight stream byte limits and four connection limits
+	grants                          [maxStreamGrants + 4]creditGrant // plus four connection limits
 	nGrants                         int
 	afterACK                        ackEpoch
 	largestCID                      uint64
@@ -35,6 +35,21 @@ type applicationDraft struct {
 
 // ApplicationFlight seals a four-byte packet number and a 16-byte authentication tag.
 func applicationOverhead(peer ConnID) int { return 1 + peer.Len() + 4 + 16 }
+
+// A larger host draft can help ordinary output only if the path can
+// carry at least one payload byte and record the resulting packet.
+// ACKs, probes and validation packets have separate wake conditions.
+func (f *ApplicationFlight) ordinaryPending() bool {
+	c := f.conn
+	if !c.Tracker.hasRoom() || !c.Scheduler.pendingData(c.Scheduler.recovery.canRecord()) {
+		return false
+	}
+	minimum := applicationOverhead(f.peer) + 1
+	if r := f.paths; r != nil && (!r.active.hasPeer || !r.active.amp.CanSend(uint64(minimum))) {
+		return false
+	}
+	return c.Congestion.remainingWindow() >= minimum
+}
 
 // Prepare seals one short-header packet directly into dst. Refusal returns
 // iox.ErrWouldBlock with no host attempt. A successful prefix stays immutable
@@ -64,8 +79,10 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 	if f.outputHeld() {
 		return PreparedDatagram{}, 0, iox.ErrWouldBlock
 	}
-	f.tx.paceWait = false
 	pacing := c.Congestion.deferSend(now)
+	// Remember the pacing decision even if dst cannot hold the header.
+	// The deadline query checks what could leave with a full draft.
+	f.tx.paceWait = pacing && !f.probe
 	d := &f.draft
 	*d = applicationDraft{peer: f.peer, pn: c.nextPN, probeEpoch: f.probeEpoch}
 	if f.tx.id == math.MaxUint64 || d.pn > MaxVarint {
@@ -74,12 +91,8 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 	limit := min(len(dst), MaxDatagramSize)
 	if r := f.paths; r != nil {
 		controlBudget := 0
-		if !c.closing() {
-			if pacing {
-				f.tx.paceWait = f.pathControls(limit, now, nil) != 0
-			} else {
-				controlBudget = f.pathControls(limit, now, d)
-			}
+		if !c.closing() && !pacing {
+			controlBudget = f.pathControls(limit, now, d)
 		}
 		if controlBudget != 0 {
 			limit = controlBudget
@@ -101,7 +114,7 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 	offset := 1 + d.peer.Len()
 	dst[0] = 0x43
 	copy(dst[1:], d.peer.b[:d.peer.len])
-	c.builder = PacketBuilder{buf: dst[offset+4 : offset+4+room : offset+4+room], maxSize: room, carrier: packetCarrier{number: d.pn + 1}, draft: d}
+	c.builder = PacketBuilder{buf: dst[offset+4 : offset+4+room : offset+4+room], maxSize: room, draft: d}
 	if d.control {
 		if d.hasResponse {
 			c.builder.WritePathResponse(d.response.token)
@@ -118,23 +131,26 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 			c.Scheduler.buildConnectionClose(&c.builder)
 		}
 	} else {
-		budget := min(room, c.Congestion.CongestionWindow()-c.Congestion.BytesInFlight()-h)
+		budget := min(room, c.Congestion.remainingWindow()-h)
 		canTrack := c.Tracker.canTrack()
 		d.probe = f.probe
-		deferred := pacing && !d.probe && budget > 0 && canTrack
 		if d.probe {
 			budget = room
-			c.builder.WritePing()
 		} else if pacing {
 			// Give a due ACK the whole available draft while data waits.
 			budget = 0
 		}
-		d.eliciting = c.buildValidatedPayload(0, now, budget, canTrack) || d.probe
+		d.eliciting = c.buildValidatedPayload(0, now, budget, canTrack)
+		if d.probe && !d.eliciting {
+			if !c.Scheduler.recovery.writeStreamProbe(&c.builder, c) {
+				c.builder.WritePing()
+			}
+			d.eliciting = true
+		}
 		// A pending ACK can use space left by ordinary output before its timer fires.
 		if d.eliciting && !d.autoACK && !d.manualACK && c.AckMgr.pending > 0 && c.builder.Remaining() > 0 {
 			c.writeAutoACK(c.AckMgr, 0, false, now)
 		}
-		f.tx.paceWait = f.tx.paceWait || deferred && c.Scheduler.pendingData()
 	}
 	payload := c.builder.Written()
 	if limit == MaxDatagramSize && (d.hasResponse || d.hasChallenge) {
@@ -160,8 +176,21 @@ func (f *ApplicationFlight) prepare(dst []byte, now time.Time) (PreparedDatagram
 
 func (f *ApplicationFlight) sendEligible() bool {
 	c, d := f.conn, &f.draft
-	if f.err != nil || !f.keys.InWritePhase(d.pn) || d.pn+1 == c.Scheduler.recovery.obsoleteStop {
+	if f.err != nil || !f.keys.InWritePhase(d.pn) || c.Scheduler.recovery.withdrawn {
 		return false
+	}
+	// Stream grants stay provisional outside recovery until a full send.
+	for _, g := range d.grants[:d.nGrants] {
+		switch g.kind {
+		case FrameMaxStreamData:
+			if !c.Streams.Get(StreamID(g.streamID)).canGrantCredit() {
+				return false
+			}
+		case FrameMaxStreamsBidi, FrameMaxStreamsUni:
+			if g.limit > c.Scheduler.maxStreams[g.kind-FrameMaxStreamsBidi].limit {
+				return false
+			}
+		}
 	}
 	if p := d.path; p != nil {
 		e := c.RemoteCIDs.entry(p.peerSeq)
@@ -183,7 +212,7 @@ func (f *ApplicationFlight) sendEligible() bool {
 	// An ordinary draft had room when sealed. A probe whose timeout has
 	// since retired must qualify for an ordinary receipt before publication.
 	return (!d.probe || c.Tracker.hasRoom()) && !c.Congestion.deferSend(f.tx.at) &&
-		f.tx.size <= c.Congestion.CongestionWindow()-c.Congestion.BytesInFlight()
+		f.tx.size <= c.Congestion.remainingWindow()
 }
 
 func (f *ApplicationFlight) sendInterval(size int) time.Duration {
@@ -198,9 +227,8 @@ func (f *ApplicationFlight) abandonSend() {
 	f.conn.AckMgr.afterSeal = nil
 	if !f.conn.closing() {
 		f.skipped.add(d.pn)
-		// The packet was never observable. Reopen obligations still carried
-		// by this seal without charging congestion or declaring network loss.
-		f.conn.Scheduler.recovery.lost(0, []int64{d.pn})
+		// Keep any loss established while the host held a probe copy.
+		f.conn.Scheduler.recovery.abandon()
 	}
 	if d.peer != f.peer {
 		f.trimDatagrams()
@@ -232,21 +260,25 @@ func (f *ApplicationFlight) commitSend(at time.Time, written int) {
 	f.sentCID = max(f.sentCID, d.largestCID)
 	s := &c.Scheduler
 	carrier := packetCarrier{number: d.pn + 1}
+	var limits sentLimits
 	for _, g := range d.grants[:d.nGrants] {
-		c.issueGrant(g, carrier)
+		c.issueGrant(g, carrier, &limits)
 		s.settleGrant(g)
 	}
+	s.recovery.withdrawn = false
+	s.recovery.settleReports(selectedReport, streamReport(carrier.number))
+	s.recovery.settleBlockedWriters(&limits)
 	for i := range s.recovery.fragments {
-		r := &s.recovery.fragments[i]
-		if !r.live() || r.latest != carrier {
+		if !s.recovery.fragments[i].prepared {
 			continue
 		}
+		r := s.recovery.commit(i, carrier)
 		if r.kind == FrameStream && r.fin {
 			if st := c.Streams.Get(StreamID(r.streamID)); st != nil && st.SendState < StreamSendDataSent {
 				st.SendState = StreamSendDataSent
 			}
-		} else if r.kind == FrameResetStreamAt && r.reset != nil {
-			if st := c.Streams.Get(StreamID(r.reset.StreamID)); st != nil && st.sendReset == r.reset {
+		} else if r.kind == FrameResetStreamAt {
+			if st := c.Streams.Get(StreamID(r.streamID)); st != nil {
 				st.SendState = StreamSendDataSent
 			}
 		}
@@ -294,8 +326,10 @@ func (f *ApplicationFlight) commitSend(at time.Time, written int) {
 		c.Congestion.paceSent(at, f.tx.interval)
 		sp := SentPacket{PacketNumber: d.pn, TimeSent: at, Size: written, AckEliciting: true, Space: PNSpaceApplication}
 		if c.Tracker.canTrack() {
-			c.Tracker.trackSent(sp, c.Congestion)
+			c.Tracker.trackSent(sp, c.Congestion, &limits)
 		} else {
+			// At a full history only a probe or path control can elicit
+			// an ACK. Neither can carry a receive grant.
 			c.Tracker.trackProbe(sp, c.Congestion)
 		}
 		f.lastSent = at
@@ -305,7 +339,6 @@ func (f *ApplicationFlight) commitSend(at time.Time, written int) {
 	if d.probe && d.probeEpoch == f.probeEpoch {
 		f.probe = false
 	}
-	c.flushStreamCredit()
 	*d = applicationDraft{}
 }
 
@@ -366,6 +399,12 @@ func (f *ApplicationFlight) beginRetirement(now time.Time, cause error, code uin
 
 func (f *ApplicationFlight) retireRecovery() {
 	c := f.conn
+	c.wakeAppends()
+	// Readers and writers can outlive the connection. Drop the stream
+	// table without visiting idle streams. A published send owns its bytes.
+	unlinkEndings(c.terminalStreams)
+	c.terminalStreams = nil
+	*c.Streams = StreamMap{conn: c}
 	c.AckMgr.afterSeal = nil
 	c.Tracker = SentPacketTracker{}
 	c.Congestion.bytesInFlight, c.Congestion.limitedFlight = 0, 0

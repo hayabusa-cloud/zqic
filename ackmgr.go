@@ -38,11 +38,9 @@ type AckManager struct {
 	ackEpoch
 	afterSeal *ackEpoch // epoch that survives a full send of the outstanding ACK
 
-	// Reordering detection
-	largestRecvPN int64 // largest received ack-eliciting packet number
-	recvRanges    [maxLocalACKRanges]ResolvedRange
-	recvRangeTime [maxLocalACKRanges]time.Time
-	nRecvRanges   int
+	received        packetHistory
+	largestRecvTime time.Time // time of the largest packet in the report
+	largestRecvPN   int64     // largest ack-eliciting packet, possibly smaller
 }
 
 // NewAckManager creates an ACK manager with RFC 9000 defaults:
@@ -58,12 +56,18 @@ func NewAckManager() *AckManager {
 }
 
 // OnPacketReceived records a received packet. Only ack-eliciting packets open
-// an ACK epoch; other packets are included in ACKs sent for another reason.
+// an ACK epoch. Other packets are included in ACKs sent for another reason.
 // pn must be a validated QUIC packet number in this manager's space.
-// Duplicate packet numbers already in ACK history do not reopen ACK state.
+// Duplicate packets and numbers at or below a discarded range are ignored.
 // The caller should check ShouldACK after calling this.
 func (am *AckManager) OnPacketReceived(pn int64, ackEliciting bool, now time.Time) {
-	if !am.recordRecvRange(pn, now) || !ackEliciting {
+	if !am.received.record(pn) {
+		return
+	}
+	if pn == am.received.ranges[0].Largest {
+		am.largestRecvTime = now
+	}
+	if !ackEliciting {
 		return
 	}
 	am.largestRecvPN = max(am.largestRecvPN, pn)
@@ -96,19 +100,18 @@ func (am *AckManager) ackOnReordering(pn, largestAckedPN int64) bool {
 	if pn <= reportedMissing {
 		return true
 	}
-	// Find the smallest unreported missing packet using ascending ranges.
-	missing := max(int64(0), reportedMissing+1)
-	for i := am.nRecvRanges - 1; i >= 0; i-- {
-		r := am.recvRanges[i]
-		if r.Largest < missing {
-			continue
-		}
-		if r.Smallest > missing {
-			break
-		}
-		missing = r.Largest + 1
+	// A nonempty reordering window has a missing packet unless one
+	// contiguous range covers it. Search from the newest packets first.
+	lo, hi := max(int64(0), reportedMissing+1), am.largestRecvPN-threshold
+	if hi < lo {
+		return false
 	}
-	return am.largestRecvPN-missing >= threshold
+	for _, r := range am.received.ranges[:am.received.n] {
+		if r.Smallest <= hi {
+			return r.Largest < hi || r.Smallest > lo
+		}
+	}
+	return true
 }
 
 // ShouldACK returns true if an ACK should be generated now.
@@ -133,8 +136,8 @@ func (am *AckManager) deadline(now time.Time) (time.Time, bool) {
 // ACKSent commits the current cumulative AckFrame and clears its pending epoch.
 // Call it after committing that output, before receiving another packet.
 func (am *AckManager) ACKSent(now time.Time) {
-	if am.nRecvRanges > 0 {
-		am.largestAckedPN = am.recvRanges[0].Largest
+	if am.received.n > 0 {
+		am.largestAckedPN = am.received.ranges[0].Largest
 	}
 	am.pending = 0
 	am.epochStart = time.Time{}
@@ -175,16 +178,14 @@ func (am *AckManager) onAckFrequency(f AckFreqFrame) (bool, TransportError) {
 // AckFrame returns cumulative ranges with delay already in encoded wire units.
 func (am *AckManager) AckFrame(delay int64) AckFrame {
 	var af AckFrame
-	if am.nRecvRanges == 0 {
+	if am.received.n == 0 {
 		return af
 	}
-	first := am.recvRanges[0]
+	first := am.received.ranges[0]
 	af.LargestAcked = first.Largest
 	af.AckDelay = delay
 	af.FirstAckRange = first.Largest - first.Smallest
-	for i := 0; i < am.nRecvRanges; i++ {
-		af.setRange(i, am.recvRanges[i])
-	}
+	af.RangeCount = copy(af.ranges[:], am.received.ranges[:am.received.n])
 	return af
 }
 
@@ -193,97 +194,10 @@ func (am *AckManager) ackFrame(now time.Time, exponent uint8) AckFrame {
 }
 
 func (am *AckManager) ackDelay(now time.Time) int64 {
-	if am.nRecvRanges == 0 {
+	if am.received.n == 0 || now.Before(am.largestRecvTime) {
 		return 0
 	}
-	t := am.recvRangeTime[0]
-	if now.Before(t) {
-		return 0
-	}
-	return int64(now.Sub(t) / time.Microsecond)
-}
-
-func (am *AckManager) recordRecvRange(pn int64, now time.Time) bool {
-	if pn < 0 {
-		return false
-	}
-	if am.nRecvRanges == 0 {
-		am.recvRanges[0] = ResolvedRange{Largest: pn, Smallest: pn}
-		am.recvRangeTime[0] = now
-		am.nRecvRanges = 1
-		return true
-	}
-
-	for i := 0; i < am.nRecvRanges; i++ {
-		r := am.recvRanges[i]
-		if pn >= r.Smallest && pn <= r.Largest {
-			return false
-		}
-		if pn == r.Largest+1 {
-			am.recvRanges[i].Largest = pn
-			am.recvRangeTime[i] = now
-			am.mergeRecvRangeUp(i)
-			return true
-		}
-		if pn+1 == r.Smallest {
-			am.recvRanges[i].Smallest = pn
-			am.mergeRecvRangeDown(i)
-			return true
-		}
-	}
-
-	insertAt := am.nRecvRanges
-	for i := 0; i < am.nRecvRanges; i++ {
-		if pn > am.recvRanges[i].Largest {
-			insertAt = i
-			break
-		}
-	}
-	if am.nRecvRanges < len(am.recvRanges) {
-		copy(am.recvRanges[insertAt+1:], am.recvRanges[insertAt:am.nRecvRanges])
-		copy(am.recvRangeTime[insertAt+1:], am.recvRangeTime[insertAt:am.nRecvRanges])
-		am.nRecvRanges++
-	} else if insertAt == am.nRecvRanges {
-		return false
-	} else {
-		copy(am.recvRanges[insertAt+1:], am.recvRanges[insertAt:am.nRecvRanges-1])
-		copy(am.recvRangeTime[insertAt+1:], am.recvRangeTime[insertAt:am.nRecvRanges-1])
-	}
-	am.recvRanges[insertAt] = ResolvedRange{Largest: pn, Smallest: pn}
-	am.recvRangeTime[insertAt] = now
-	return true
-}
-
-func (am *AckManager) mergeRecvRangeUp(i int) {
-	if i == 0 {
-		return
-	}
-	prev := &am.recvRanges[i-1]
-	cur := am.recvRanges[i]
-	if prev.Smallest == cur.Largest+1 {
-		prev.Smallest = cur.Smallest
-		copy(am.recvRanges[i:], am.recvRanges[i+1:am.nRecvRanges])
-		copy(am.recvRangeTime[i:], am.recvRangeTime[i+1:am.nRecvRanges])
-		am.nRecvRanges--
-		am.recvRanges[am.nRecvRanges] = ResolvedRange{}
-		am.recvRangeTime[am.nRecvRanges] = time.Time{}
-	}
-}
-
-func (am *AckManager) mergeRecvRangeDown(i int) {
-	if i+1 >= am.nRecvRanges {
-		return
-	}
-	cur := &am.recvRanges[i]
-	next := am.recvRanges[i+1]
-	if cur.Smallest == next.Largest+1 {
-		cur.Smallest = next.Smallest
-		copy(am.recvRanges[i+1:], am.recvRanges[i+2:am.nRecvRanges])
-		copy(am.recvRangeTime[i+1:], am.recvRangeTime[i+2:am.nRecvRanges])
-		am.nRecvRanges--
-		am.recvRanges[am.nRecvRanges] = ResolvedRange{}
-		am.recvRangeTime[am.nRecvRanges] = time.Time{}
-	}
+	return now.Sub(am.largestRecvTime).Microseconds()
 }
 
 // BuildAckFrequency creates an ACK_FREQUENCY frame with the current

@@ -25,6 +25,7 @@ type handshakePacket struct {
 
 func (p *handshakePacket) eliciting() bool { return p.hi > p.lo || p.ping }
 func (p *handshakePacket) inFlight() bool  { return p.eliciting() || p.padding > 0 }
+func (p *handshakePacket) ordinary() bool  { return p.inFlight() && !p.probe }
 
 type handshakeOutput struct {
 	packet [2]handshakePacket
@@ -56,7 +57,8 @@ func (f *HandshakeFlight) prepare(dst []byte, now time.Time) (PreparedHandshake,
 	if f.tx.phase != 0 || f.application != nil && f.application.tx.phase != 0 {
 		return PreparedHandshake{}, 0, iox.ErrWouldBlock
 	}
-	room := int(min(uint64(len(dst)), uint64(MaxDatagramSize), f.amp.available()))
+	capacity := int(min(uint64(MaxDatagramSize), f.amp.available()))
+	room := min(len(dst), capacity)
 	f.tx.paceWait = false
 	var o handshakeOutput
 	if c := f.closing; c != nil {
@@ -70,13 +72,22 @@ func (f *HandshakeFlight) prepare(dst []byte, now time.Time) (PreparedHandshake,
 		if err != nil {
 			return PreparedHandshake{}, 0, err
 		}
-		if f.cc.deferSend(now) && o.inFlight() {
+		paced := f.cc.deferSend(now)
+		if paced && o.inFlight() {
 			// Unpadded ACKs and an armed PTO can still use this datagram.
 			o, err = f.planOutput(room, false)
 			if err != nil {
 				return PreparedHandshake{}, 0, err
 			}
 			f.tx.paceWait = !o.inFlight()
+		} else if paced && room < capacity {
+			// A fresh draft at the pacing deadline can fit more, including
+			// an Initial with mandatory padding. Keep the path allowance.
+			full, err := f.planOutput(capacity, true)
+			if err != nil {
+				return PreparedHandshake{}, 0, err
+			}
+			f.tx.paceWait = full.packet[0].ordinary() || full.packet[1].ordinary()
 		}
 	}
 	if o.size == 0 {
@@ -138,7 +149,7 @@ func (f *HandshakeFlight) planClose(room int) handshakeOutput {
 }
 
 func (f *HandshakeFlight) planOutput(room int, ordinary bool) (handshakeOutput, error) {
-	window := f.cc.CongestionWindow() - f.cc.BytesInFlight()
+	window := f.cc.remainingWindow()
 	o := handshakeOutput{peer: f.peerCID}
 	initial := f.plan(PNSpaceInitial, room, window, ordinary || f.space[0].probe)
 	if f.retryToken != nil && initial.hi == initial.lo && !f.initialByteFits(f.peerCID, len(f.retryToken), MaxVarint-1) {
@@ -149,7 +160,7 @@ func (f *HandshakeFlight) planOutput(room int, ordinary bool) (handshakeOutput, 
 	}
 	o.packet[0] = initial
 	used := 0
-	if initial.inFlight() && !initial.probe {
+	if initial.ordinary() {
 		used = initial.size
 	}
 	allowHandshake := ordinary || f.space[1].probe
@@ -158,7 +169,7 @@ func (f *HandshakeFlight) planOutput(room int, ordinary bool) (handshakeOutput, 
 	if initial.size > 0 && (f.role == ClientRole || initial.eliciting()) && o.size < MaxDatagramSize {
 		pad := MaxDatagramSize - o.size
 		charge := initial.size + pad
-		if p := &o.packet[1]; p.inFlight() && !p.probe {
+		if p := &o.packet[1]; p.ordinary() {
 			charge += p.size
 		}
 		if room >= MaxDatagramSize && (initial.probe || ordinary && charge <= window && f.space[0].hasReceiptRoom()) {
@@ -330,7 +341,7 @@ func (f *HandshakeFlight) sendEligible() bool {
 			charge += part.size
 		}
 	}
-	return charge == 0 || !f.cc.deferSend(f.tx.at) && charge <= f.cc.CongestionWindow()-f.cc.BytesInFlight()
+	return charge == 0 || !f.cc.deferSend(f.tx.at) && charge <= f.cc.remainingWindow()
 }
 
 func (f *HandshakeFlight) sendInterval(size int) time.Duration {

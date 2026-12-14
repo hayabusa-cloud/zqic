@@ -396,6 +396,7 @@ func (o *tlsOpening) drive(now time.Time) error {
 		}
 		var data []byte
 		var level tls.QUICEncryptionLevel
+		var input *handshakeSpace
 		for i, l := range [...]tls.QUICEncryptionLevel{tls.QUICEncryptionLevelInitial, tls.QUICEncryptionLevelHandshake} {
 			space := PacketNumberSpace(i)
 			if o.h.SpaceDiscarded(space) {
@@ -404,6 +405,7 @@ func (o *tlsOpening) drive(now time.Time) error {
 			}
 			if data = o.h.ReadCrypto(space); len(data) != 0 {
 				level = l
+				input = &o.h.space[space]
 				break
 			}
 		}
@@ -416,6 +418,13 @@ func (o *tlsOpening) drive(now time.Time) error {
 		}
 		if err = o.q.handleData(level, data, o.active); err != nil {
 			return err
+		}
+		// A server can derive application secrets while still waiting for
+		// the client's Finished. Only the TLS reader decides the boundary.
+		if input != nil && o.active() && o.q.inputLevel() != level {
+			if err := input.finishInput(); err != nil {
+				return err
+			}
 		}
 	}
 }

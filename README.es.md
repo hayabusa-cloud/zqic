@@ -91,6 +91,8 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
+Si la función devuelve `zqic.ErrStreamLimit`, usa [`StreamAvailable`](transport.md#waiting-for-a-stream) para volver a intentarlo cuando el otro extremo permita abrir otro flujo unidireccional. En el extremo receptor, [`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) permite admitir un flujo a la vez.
+
 Guarda el escritor devuelto como `w`. Para enviar `abcdef`, asigna a `session.mayReply` el valor inicial `true`. El bucle de eventos comprueba el permiso antes de cada intento de escritura.
 
 ```go

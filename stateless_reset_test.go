@@ -223,6 +223,51 @@ func TestEndpointStatelessResetSharedPeer(t *testing.T) {
 	}
 }
 
+func TestEndpointResetPeerRetirement(t *testing.T) {
+	at, path := time.Unix(100, 0), endpointPath()
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 5, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// Equal tokens make the order of the surviving candidates observable.
+	token := [16]byte{1}
+	adopt := func(id string, timeout uint64) zqic.ConnRef {
+		t.Helper()
+		r, err := ep.Adopt(path, resetFlight(t, id, token, at, timeout))
+		if err != nil {
+			t.Fatal(err)
+		}
+		return r
+	}
+	adopt("aa", 7000)
+	b := adopt("bb", 0)
+	adopt("cc", 5000)
+	d := adopt("dd", 0)
+	adopt("ee", 6000)
+	var scratch [1200]byte
+	if _, err := ep.Prepare(scratch[:], at); err != iox.ErrWouldBlock {
+		t.Fatal(err)
+	}
+	at = at.Add(7 * time.Second)
+	if _, armed := ep.Service(at, true); armed {
+		t.Fatal("retired clock still armed")
+	}
+	// Reusing the first physical slot appends a new candidate after d.
+	f := adopt("ff", 0)
+	for _, want := range []zqic.ConnRef{b, d, f} {
+		got, err := ep.OpenPacket(scratch[:], resetPacket("xx", token), path, at)
+		if err != zqic.ErrStatelessReset || got != want {
+			t.Fatalf("matched %v, %v, want %v", got, err, want)
+		}
+		if err := want.Abort(zqic.ErrStatelessReset); err != nil {
+			t.Fatal(err)
+		}
+	}
+	if got, err := ep.OpenPacket(scratch[:], resetPacket("xx", token), path, at); err != nil || got != (zqic.ConnRef{}) {
+		t.Fatal("retired peer", got, err)
+	}
+}
+
 func TestEndpointAuthenticatedPacketBeforeReset(t *testing.T) {
 	for _, tc := range []struct {
 		name  string

@@ -409,6 +409,69 @@ func TestConnImmediateACKDuringDatagramCallback(t *testing.T) {
 	checkACK(2)
 }
 
+func TestEndpointFeedbackDuringReceive(t *testing.T) {
+	for _, tc := range []struct {
+		name      string
+		role      zqic.Role
+		challenge string
+	}{
+		{"delayed ACK", zqic.ClientRole, ""},
+		{"challenge after callback", zqic.ClientRole, "original"},
+		{"callback after send result", zqic.ServerRole, ""},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			x := routedCIDRole(t, tc.role, 2)
+			if tc.role == zqic.ServerRole {
+				x.sent(x.outbound()) // sibling's HANDSHAKE_DONE
+			}
+			h := new(firstDatagramHandler)
+			f := routedFlight(t, tc.role, "zz", "qq", 0, h)
+			ref, err := x.ep.Adopt(endpointPath(), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.onFirst = func() {
+				// The current packet cannot be acknowledged yet. A dry
+				// pass here can set both this flight and its sibling aside.
+				var buf [1200]byte
+				if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+					t.Fatal("prepare inside callback", err)
+				}
+			}
+			payload := []byte{byte(zqic.FrameDatagramLen), 1, 'x'}
+			due := x.now.Add(25 * time.Millisecond)
+			if tc.challenge != "" {
+				payload = append(payload, byte(zqic.FramePathChallenge))
+				payload = append(payload, tc.challenge...)
+				due = x.now
+			}
+			if tc.role == zqic.ServerRole {
+				p := x.outbound() // ACK of HANDSHAKE_DONE defers the suffix.
+				attempt := appPublish(t, p.PreparedDatagram, x.now)
+				x.open("zz", ref, nil, append(handshakeACK(0, 0), payload...)...)
+				if h.onFirst == nil {
+					t.Fatal("delivered before send result")
+				}
+				appSent(t, attempt, p.Size)
+			} else {
+				x.open("zz", ref, nil, payload...)
+			}
+			if h.onFirst != nil {
+				t.Fatal("missing datagram callback")
+			}
+			if at, ok := x.ep.Service(x.now, true); !ok || !at.Equal(due) {
+				t.Fatalf("deadline after callback %v, %t, want %v", at, ok, due)
+			}
+			x.now = due
+			reply := x.outbound()
+			if reply.Conn != ref || reply.largestACK != 0 || string(reply.response) != tc.challenge {
+				t.Fatal("reply after callback", reply)
+			}
+			x.sent(reply)
+		})
+	}
+}
+
 func TestEndpointACKPreparedDuringChallengePacket(t *testing.T) {
 	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
 	if err != nil {

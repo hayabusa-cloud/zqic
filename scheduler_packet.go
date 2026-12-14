@@ -74,11 +74,10 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 	// Priority 2: Control frames
 	for c != nil && s.abandonHead != nil {
 		p := s.abandonHead
-		slot := s.recovery.freeSlot()
-		if slot < 0 || !pb.WritePathAbandon(PathAbandonFrame{PathID: p.PathID}) {
+		if !s.recovery.canRecord() || !pb.WritePathAbandon(PathAbandonFrame{PathID: p.PathID}) {
 			break
 		}
-		s.recovery.sent(slot, recoveryFrame{kind: FramePathAbandon, queuedData: queuedData{streamID: p.PathID}}, pb.carrier)
+		s.recovery.record(recoveryFrame{kind: FramePathAbandon, streamID: p.PathID}, pb)
 		s.abandonHead, p.abandonNext = p.abandonNext, nil
 		if s.abandonHead == nil {
 			s.abandonTail = nil
@@ -110,9 +109,8 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 			if entry == nil {
 				continue
 			}
-			slot := s.recovery.freeSlot()
-			if slot >= 0 && pb.writeNewConnectionID(entry) {
-				s.recovery.sent(slot, recoveryFrame{kind: FrameNewConnectionID, cidSequence: seq}, pb.carrier)
+			if s.recovery.canRecord() && pb.writeNewConnectionID(entry) {
+				s.recovery.record(recoveryFrame{kind: FrameNewConnectionID, cidSequence: seq}, pb)
 				ackEliciting = true
 				n++
 				continue
@@ -127,13 +125,9 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 	for i := 0; i < s.nRetireCID; i++ {
 		retire := s.retireCID[i]
 		seq := retire.sequence
-		slot := 0
-		if c != nil {
-			slot = s.recovery.freeSlot()
-		}
-		if slot >= 0 && pb.WriteRetireConnectionID(seq) {
+		if (c == nil || s.recovery.canRecord()) && pb.WriteRetireConnectionID(seq) {
 			if c != nil {
-				s.recovery.sent(slot, recoveryFrame{kind: FrameRetireConnectionID, cidSequence: seq}, pb.carrier)
+				s.recovery.record(recoveryFrame{kind: FrameRetireConnectionID, cidSequence: seq}, pb)
 			}
 			ackEliciting = true
 			n++
@@ -160,39 +154,21 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 		}
 	}
 
-	keepMaxStreamData := 0
-	for i := 0; i < s.nMaxStreamData; i++ {
-		msd := s.maxStreamData[i]
-		var st *Stream
-		if c != nil {
-			st = c.Streams.Get(StreamID(msd.streamID))
-			if st == nil || st.RecvState != StreamRecvRecv || st.readStop != 0 {
-				continue // the receive direction finished while the grant was queued
-			}
-			msd.maxData = max(st.RecvMaxData, msd.maxData)
-		}
-		if pb.WriteMaxStreamData(msd.streamID, msd.maxData) {
-			consumed := pb.issue(c, creditGrant{FrameMaxStreamData, msd.streamID, msd.maxData})
-			ackEliciting = true
-			n++
-			if consumed {
-				continue
-			}
-		}
-		s.maxStreamData[keepMaxStreamData] = msd
-		keepMaxStreamData++
+	if count := s.writeStreamGrants(pb, c); count > 0 {
+		ackEliciting = true
+		n += count
 	}
-	for i := keepMaxStreamData; i < s.nMaxStreamData; i++ {
-		s.maxStreamData[i] = schedMaxStreamData{}
-	}
-	s.nMaxStreamData = keepMaxStreamData
-
-	if grant := &s.maxStreamsBidi; grant.pending {
-		if c != nil {
-			grant.limit = max(grant.limit, c.localMaxStreamsBidi)
+	for i := range s.maxStreams {
+		grant := &s.maxStreams[i]
+		if !grant.pending {
+			continue
 		}
-		if pb.WriteMaxStreamsBidi(grant.limit) {
-			if pb.issue(c, creditGrant{kind: FrameMaxStreamsBidi, limit: grant.limit}) {
+		if c != nil {
+			grant.limit = max(grant.limit, c.localMaxStreams[i])
+		}
+		kind := FrameMaxStreamsBidi + FrameType(i)
+		if pb.writeLimit(kind, grant.limit) {
+			if pb.issue(c, creditGrant{kind: kind, limit: grant.limit}) {
 				grant.pending = false
 			}
 			ackEliciting = true
@@ -200,16 +176,16 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 		}
 	}
 
-	if grant := &s.maxStreamsUni; grant.pending {
-		if c != nil {
-			grant.limit = max(grant.limit, c.localMaxStreamsUni)
-		}
-		if pb.WriteMaxStreamsUni(grant.limit) {
-			if pb.issue(c, creditGrant{kind: FrameMaxStreamsUni, limit: grant.limit}) {
-				grant.pending = false
-			}
+	if pb.draft != nil && s.recovery.reportsDue() {
+		if count := s.recovery.writeBlockedStreams(pb, c.Streams); count > 0 {
 			ackEliciting = true
-			n++
+			n += count
+		}
+	}
+	if pb.draft != nil && s.byteReportsDue() {
+		if count := s.writeByteReports(pb); count > 0 {
+			ackEliciting = true
+			n += count
 		}
 	}
 
@@ -226,31 +202,16 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 		}
 	}
 
-	for st := s.readStopHead; st != nil; st = s.readStopHead {
-		slot := s.recovery.freeSlot()
-		if slot < 0 || !pb.writeStreamControl(FrameStopSending, uint64(st.ID), st.readStop-1) {
+	for st := s.readStops.head; st != nil; st = s.readStops.head {
+		if !s.recovery.canRecord() || !pb.writeStreamControl(FrameStopSending, uint64(st.ID), st.readValue) {
 			break
 		}
-		s.recovery.sent(slot, recoveryFrame{kind: FrameStopSending, queuedData: queuedData{streamID: uint64(st.ID)}}, pb.carrier)
-		s.removeReadStop(st)
+		s.recovery.record(recoveryFrame{kind: FrameStopSending, streamID: uint64(st.ID)}, pb)
+		s.readStops.remove(st)
 		ackEliciting = true
 		n++
 	}
-	for r := s.stopHead; r != nil; r = s.stopHead {
-		slot := 0
-		if c != nil {
-			slot = s.recovery.freeSlot()
-		}
-		if slot < 0 || !pb.writeResetStream(r) {
-			break
-		}
-		if c != nil {
-			s.recovery.sent(slot, recoveryFrame{kind: FrameResetStream, reset: r}, pb.carrier)
-		}
-		s.stopHead, r.next = r.next, nil
-		if s.stopHead == nil {
-			s.stopTail = nil
-		}
+	for s.resetHead != nil && s.writeStreamReset(pb, c) {
 		ackEliciting = true
 		n++
 	}
@@ -258,13 +219,9 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 	keepResetStreamAt := 0
 	for i := 0; i < s.nResetStreamAt; i++ {
 		r := s.resetStreamAt[i]
-		slot := 0
-		if c != nil && r.owned != nil {
-			slot = s.recovery.freeSlot()
-		}
-		if slot >= 0 && pb.WriteResetStreamAt(r.ResetStreamAtFrame) {
-			if c != nil && r.owned != nil {
-				s.recovery.sent(slot, recoveryFrame{kind: FrameResetStreamAt, reset: r.owned}, pb.carrier)
+		if (c == nil || !r.owned || s.recovery.canRecord()) && pb.WriteResetStreamAt(r.ResetStreamAtFrame) {
+			if c != nil && r.owned {
+				s.recovery.record(recoveryFrame{kind: FrameResetStreamAt, streamID: r.StreamID}, pb)
 				if st := c.Streams.Get(StreamID(r.StreamID)); pb.draft == nil && st != nil {
 					st.SendState = StreamSendDataSent
 				}
@@ -281,13 +238,10 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 	}
 	s.nResetStreamAt = keepResetStreamAt
 
-	if c != nil && s.handshakeDone {
-		slot := s.recovery.freeSlot()
-		if slot >= 0 && pb.writeHandshakeDone() {
-			s.recovery.sent(slot, recoveryFrame{kind: FrameHandshakeDone}, pb.carrier)
-			s.handshakeDone, ackEliciting = false, true
-			n++
-		}
+	if c != nil && s.handshakeDone && s.recovery.canRecord() && pb.writeHandshakeDone() {
+		s.recovery.record(recoveryFrame{kind: FrameHandshakeDone}, pb)
+		s.handshakeDone, ackEliciting = false, true
+		n++
 	}
 	if s.ping {
 		if pb.WritePing() {
@@ -345,13 +299,35 @@ func (s *Scheduler) buildPacket(pb *PacketBuilder, c *Conn) (int, bool) {
 	}
 	s.nStream = keepStream
 
-	if c != nil && s.writeHead != nil {
+	if c != nil && s.hasWriter() {
 		written := s.writeBufferedStreams(pb)
+		// The last assigned byte can exhaust either or both grants.
+		if pb.draft != nil && s.byteReportsDue() {
+			written += s.writeByteReports(pb)
+		}
 		n += written
 		ackEliciting = ackEliciting || written != 0
 	}
 	datagrams := s.writeDatagrams(pb)
 	return n + datagrams, ackEliciting || datagrams != 0
+}
+
+func (s *Scheduler) writeStreamReset(pb *PacketBuilder, c *Conn) bool {
+	if c != nil && !s.recovery.canRecord() {
+		return false
+	}
+	st := s.resetHead
+	if !pb.writeResetStream(st) {
+		return false
+	}
+	if c != nil {
+		s.recovery.record(recoveryFrame{kind: FrameType(st.sendReset), streamID: uint64(st.ID)}, pb)
+	}
+	s.resetHead, st.nextEnding = st.nextEnding, nil
+	if s.resetHead == nil {
+		s.resetTail = nil
+	}
+	return true
 }
 
 func (s *Scheduler) writeDatagrams(pb *PacketBuilder) int {
@@ -386,17 +362,17 @@ func (s *Scheduler) writeDatagrams(pb *PacketBuilder) int {
 }
 
 func (s *Scheduler) writeData(pb *PacketBuilder, frame queuedData, c *Conn, kind FrameType) (int, bool) {
-	slot := 0
-	if c != nil {
-		slot = s.recovery.freeSlot()
-		if slot < 0 {
-			return 0, false
-		}
+	if c != nil && !s.recovery.canRecord() {
+		return 0, false
 	}
-	n, full := pb.writeDataPrefix(kind, frame)
+	data := sendRange{buf: frame.data, size: len(frame.data)}
+	n, full := pb.writeDataPrefix(kind, frame.streamID, frame.offset, data, frame.fin)
 	if c != nil && (n > 0 || full) {
-		frame.data, frame.fin = frame.data[:n], frame.fin && full
-		s.recovery.sent(slot, recoveryFrame{kind: kind, queuedData: frame}, pb.carrier)
+		data.size, frame.fin = n, frame.fin && full
+		s.recovery.record(recoveryFrame{
+			kind: kind, streamID: frame.streamID, offset: frame.offset,
+			source: frame.source, data: data, fin: frame.fin,
+		}, pb)
 		if frame.fin && pb.draft == nil {
 			if stream := c.Streams.Get(StreamID(frame.streamID)); stream != nil && stream.SendState < StreamSendDataSent {
 				stream.SendState = StreamSendDataSent
@@ -408,63 +384,57 @@ func (s *Scheduler) writeData(pb *PacketBuilder, frame queuedData, c *Conn, kind
 
 // Newly queued and lost data use the same wire budget. A complete empty
 // frame (including a FIN) is distinguished from a prefix that did not fit.
-func (pb *PacketBuilder) writeDataPrefix(kind FrameType, f queuedData) (int, bool) {
+func (pb *PacketBuilder) writeDataPrefix(kind FrameType, streamID, offset uint64, data sendRange, fin bool) (int, bool) {
 	if kind == FrameCrypto {
-		if pb.WriteCrypto(f.offset, f.data) {
-			return len(f.data), true
+		buf := data.buf[data.start : data.start+data.size]
+		if pb.WriteCrypto(offset, buf) {
+			return data.size, true
 		}
-		n := cryptoPayloadFit(f.offset, len(f.data), pb.Remaining())
+		n := cryptoPayloadFit(offset, data.size, pb.Remaining())
 		if n > 0 {
-			pb.WriteCrypto(f.offset, f.data[:n])
+			pb.WriteCrypto(offset, buf[:n])
 		}
 		return n, false
 	}
-	if pb.WriteStream(f.streamID, f.offset, f.data, f.fin) {
-		return len(f.data), true
+	if pb.writeStream(streamID, offset, data, fin) {
+		return data.size, true
 	}
-	n := streamPayloadFit(f.streamID, f.offset, len(f.data), pb.Remaining())
-	if n > 0 {
-		pb.WriteStream(f.streamID, f.offset, f.data[:n], false)
+	data.size = streamPayloadFit(streamID, offset, data.size, pb.Remaining())
+	if data.size > 0 {
+		pb.writeStream(streamID, offset, data, false)
 	}
-	return n, false
+	return data.size, false
 }
 
-func cryptoPayloadFit(offset uint64, dataLen int, maxSize int) int {
-	if dataLen <= 0 || maxSize <= 0 {
-		return 0
-	}
-	lo, hi := 1, dataLen
-	best := 0
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		size := CryptoFrameSize(offset, mid)
-		if size >= 0 && size <= maxSize {
-			best = mid
-			lo = mid + 1
-			continue
-		}
-		hi = mid - 1
-	}
-	return best
+func cryptoPayloadFit(offset uint64, dataLen, room int) int {
+	return dataPayloadFit(0, offset, dataLen, room)
 }
 
-func streamPayloadFit(streamID, offset uint64, dataLen int, maxSize int) int {
-	if dataLen <= 0 || maxSize <= 0 {
+func streamPayloadFit(streamID, offset uint64, dataLen, room int) int {
+	return dataPayloadFit(VarintLen(streamID), offset, dataLen, room)
+}
+
+// STREAM and CRYPTO both pay for a type, an offset and a length.
+// Only STREAM pays for an ID. A wider length field first fits when
+// there is room for both the field and its smallest payload.
+func dataPayloadFit(idLen int, offset uint64, dataLen, room int) int {
+	offLen := VarintLen(offset)
+	header := 1 + idLen + offLen
+	if idLen < 0 || offLen < 0 || dataLen <= 0 || room <= header+1 {
 		return 0
 	}
-	lo, hi := 1, dataLen
-	best := 0
-	for lo <= hi {
-		mid := lo + (hi-lo)/2
-		size := streamFrameSize(streamID, offset, mid)
-		if size >= 0 && size <= maxSize {
-			best = mid
-			lo = mid + 1
-			continue
-		}
-		hi = mid - 1
+	room -= header
+	switch {
+	case room < 1<<6+2:
+		room = min(room-1, 1<<6-1)
+	case room < 1<<14+4:
+		room = min(room-2, 1<<14-1)
+	case room < 1<<30+8:
+		room = min(room-4, 1<<30-1)
+	default:
+		room -= 8
 	}
-	return best
+	return int(min(uint64(min(dataLen, room)), MaxVarint-offset))
 }
 
 func (s *Scheduler) buildConnectionClose(pb *PacketBuilder) int {

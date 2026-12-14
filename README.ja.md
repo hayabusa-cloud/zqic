@@ -91,6 +91,8 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
+この関数が `zqic.ErrStreamLimit` を返した場合は、[`StreamAvailable`](transport.md#waiting-for-a-stream) を使うと、相手が新たな単方向ストリームの作成を許可した時点で再試行できます。受信側では、[`SetPeerStreamWindow`](transport.md#limiting-incoming-streams) を使って、相手が同時に開けるストリームを 1 本に制限できます。
+
 返されたライターを `w` として保持します。`abcdef` を送るには `session.mayReply` の初期値を `true` にします。イベントループは書き込みを試みるたびにこの値を確認します。
 
 ```go

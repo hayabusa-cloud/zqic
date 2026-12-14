@@ -153,6 +153,154 @@ func BenchmarkRingBufferInsert(b *testing.B) {
 	}
 }
 
+func BenchmarkCryptoReassembly(b *testing.B) {
+	const width = 4096
+	for _, gaps := range []int{0, 8, 16} {
+		b.Run("gaps="+strconv.Itoa(gaps), func(b *testing.B) {
+			cs := zqic.NewCryptoState(width)
+			var chunk [128]byte
+			var order []int
+			for i := 1; i < 2*gaps; i += 2 {
+				order = append(order, i)
+			}
+			for i := range width / len(chunk) {
+				if i%2 == 0 || i >= 2*gaps {
+					order = append(order, i)
+				}
+			}
+			b.ReportAllocs()
+			b.SetBytes(width)
+			for b.Loop() {
+				base := cs.ReadOffset()
+				for _, i := range order {
+					if err := cs.Write(base+uint64(i*len(chunk)), chunk[:]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if len(cs.Read()) != width {
+					b.Fatal("incomplete CRYPTO window")
+				}
+			}
+		})
+	}
+}
+
+func BenchmarkStreamReassembly(b *testing.B) {
+	for _, size := range []struct{ window, chunk int }{{4096, 128}, {65536, 1024}} {
+		n, step := size.window, size.chunk
+		data := make([]byte, n)
+		for i := range data {
+			data[i] = byte(i)
+		}
+		var ordered, reordered []int
+		for i := 0; i < n; i += step {
+			ordered = append(ordered, i)
+		}
+		// Leave alternating holes, then repair the leading one last.
+		for i := step; i < n; i += 2 * step {
+			reordered = append(reordered, i)
+		}
+		for i := n - 2*step; i >= 0; i -= 2 * step {
+			reordered = append(reordered, i)
+		}
+		for _, tc := range []struct {
+			name  string
+			order []int
+		}{
+			{"ordered", ordered},
+			{"one-gap", append([]int{n - step}, ordered[:len(ordered)-1]...)},
+			{"reordered", reordered},
+		} {
+			b.Run(strconv.Itoa(n)+"/"+tc.name, func(b *testing.B) {
+				r := zqic.NewStream(0, n).RecvRing
+				if err := r.Insert(0, data[:37]); err != nil {
+					b.Fatal(err)
+				}
+				r.Advance(37)
+				b.SetBytes(int64(n))
+				b.ReportAllocs()
+				for b.Loop() {
+					base := r.ReadOffset()
+					for _, i := range tc.order {
+						if err := r.Insert(base+uint64(i), data[i:i+step]); err != nil {
+							b.Fatal(err)
+						}
+					}
+					a, c := r.PeekVec()
+					if len(a)+len(c) != n {
+						b.Fatal(r.Available())
+					}
+					r.Advance(uint64(n))
+				}
+			})
+		}
+	}
+}
+
+// Replay a wrapped STREAM range while a reader holds the window open.
+func BenchmarkStreamDuplicate(b *testing.B) {
+	const window, size = 4096, 1152
+	var data [size]byte
+	for i := range data {
+		data[i] = byte(i)
+	}
+	for _, gaps := range []int{0, 8, 16} {
+		b.Run("gaps="+strconv.Itoa(gaps), func(b *testing.B) {
+			r := zqic.NewStream(0, window).RecvRing
+			base := uint64(window - size/2 - 2*gaps)
+			if err := r.Insert(0, make([]byte, base)); err != nil {
+				b.Fatal(err)
+			}
+			r.Advance(base)
+			for i := range gaps {
+				if err := r.Insert(base+uint64(2*i+1), data[:1]); err != nil {
+					b.Fatal(err)
+				}
+			}
+			offset := r.WriteOffset()
+			if err := r.Insert(offset, data[:]); err != nil {
+				b.Fatal(err)
+			}
+			b.SetBytes(size)
+			b.ReportAllocs()
+			for b.Loop() {
+				if err := r.Insert(offset, data[:]); err != nil {
+					b.Fatal(err)
+				}
+			}
+		})
+	}
+}
+
+// The final insertion spans both holes and bytes already received.
+func BenchmarkStreamRepair(b *testing.B) {
+	const n = 8192
+	for _, step := range []int{1, 8, 64, 256} {
+		b.Run(strconv.Itoa(step), func(b *testing.B) {
+			r := zqic.NewStream(0, n).RecvRing
+			data, other := make([]byte, n), make([]byte, n)
+			for i := range data {
+				data[i], other[i] = byte(i), ^byte(i)
+			}
+			b.SetBytes(n)
+			b.ReportAllocs()
+			for b.Loop() {
+				data, other = other, data
+				base := r.ReadOffset()
+				for i := step; i < n; i += 2 * step {
+					if err := r.Insert(base+uint64(i), data[i:i+step]); err != nil {
+						b.Fatal(err)
+					}
+				}
+				if err := r.Insert(base, data); err != nil || r.Available() != n {
+					b.Fatal("repair", err)
+				}
+				r.Advance(n)
+			}
+		})
+	}
+}
+
 func BenchmarkPausedSparsePrefix(b *testing.B) {
 	for _, n := range []int{64, 4096} {
 		b.Run(strconv.Itoa(n), func(b *testing.B) {
@@ -238,6 +386,29 @@ func BenchmarkRingBufferPeekVecWrap(b *testing.B) {
 		if len(first)+len(second) != 6 {
 			b.Fatalf("peek=%d", len(first)+len(second))
 		}
+	}
+}
+
+func BenchmarkConnReceivePing(b *testing.B) {
+	for _, tc := range []struct {
+		name string
+		step int64
+	}{{"ordered", 1}, {"gaps", 2}} {
+		b.Run(tc.name, func(b *testing.B) {
+			c := zqic.NewConn(nil, 4096, 4, 4)
+			c.AckMgr = zqic.NewAckManager()
+			ping := []zqic.ParsedFrame{{Type: zqic.FramePing}}
+			now := time.Unix(1, 0)
+			var pn int64
+			b.ReportAllocs()
+			for b.Loop() {
+				c.OnPacketReceived(pn, ping, now)
+				if c.AckMgr.ShouldACK(now) {
+					c.AckMgr.ACKSent(now)
+				}
+				pn += tc.step
+			}
+		})
 	}
 }
 

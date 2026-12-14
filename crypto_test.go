@@ -5,8 +5,10 @@
 package zqic_test
 
 import (
+	"bytes"
 	"math"
 	"testing"
+	"time"
 
 	"code.hybscloud.com/zqic"
 )
@@ -55,6 +57,89 @@ func TestCryptoStateEmpty(t *testing.T) {
 	}
 	if cs.ReadOffset() != 0 {
 		t.Fatal("offset should be 0")
+	}
+}
+
+func TestCryptoReceiveWindow(t *testing.T) {
+	const width = 4096
+	var data [width]byte
+	for i := range data {
+		data[i] = byte(i*31 + i/256)
+	}
+	now := time.Unix(1, 0)
+	for _, level := range []string{"Initial", "Handshake", "Application"} {
+		t.Run(level, func(t *testing.T) {
+			var receive func(int64, []byte, time.Time) error
+			var read func() []byte
+			if level == "Application" {
+				f := appFlight(t, zqic.ClientRole, appParams(), appParams(), nil)
+				receive, read = f.Receive, f.ReadCrypto
+			} else {
+				client, _ := handshakePeers(t, width)
+				space := zqic.PNSpaceInitial
+				if level == "Handshake" {
+					space = zqic.PNSpaceHandshake
+				}
+				receive = func(pn int64, b []byte, at time.Time) error {
+					return client.f.Receive(space, pn, b, at)
+				}
+				read = func() []byte { return client.f.ReadCrypto(space) }
+			}
+
+			// Fill the window in alternating 128-byte chunks. The last
+			// fragment reaches the window edge before the first arrives.
+			var pn int64
+			for _, first := range []int{128, 0} {
+				for i := first; i < width; i += 256 {
+					frame := cryptoAt(uint64(i), string(data[i:i+128]))
+					if err := receive(pn, frame, now); err != nil {
+						t.Fatalf("offset %d: %v", i, err)
+					}
+					clear(frame)
+					pn++
+					var want []byte
+					if first == 0 {
+						want = data[i : i+256]
+					}
+					if got := read(); !bytes.Equal(got, want) || read() != nil {
+						t.Fatalf("offset %d: read %d bytes, want %d once", i, len(got), len(want))
+					}
+				}
+			}
+		})
+	}
+}
+
+func TestCryptoStateSparseWrap(t *testing.T) {
+	const width = 128
+	data := make([]byte, width)
+	for i := range data {
+		data[i] = byte(i)
+	}
+	cs := zqic.NewCryptoState(width)
+	if err := cs.Write(0, data[:width-6]); err != nil || !bytes.Equal(cs.Read(), data[:width-6]) {
+		t.Fatal("position cursor", err)
+	}
+	allocs := testing.AllocsPerRun(100, func() {
+		base := cs.ReadOffset()
+		// Split the first of eight gaps, then repair across the wrap.
+		for _, i := range [...]uint64{3, 5, 7, 9, 11, 13, 15, 17, 1} {
+			if err := cs.Write(base+i, data[i:i+1]); err != nil {
+				t.Fatal("split", i, err)
+			}
+		}
+		if err := cs.Write(base, data[1:3]); err != zqic.ErrOverlap || cs.Read() != nil {
+			t.Fatal("conflict filled a hole", err)
+		}
+		if err := cs.Write(base+width, data[:1]); err != zqic.ErrOutOfWindow {
+			t.Fatal("past window", err)
+		}
+		if err := cs.Write(base, data); err != nil || !bytes.Equal(cs.Read(), data) || cs.ReadOffset() != base+width {
+			t.Fatal("wrapped repair", err)
+		}
+	})
+	if allocs != 0 {
+		t.Fatalf("sparse window: %g allocations", allocs)
 	}
 }
 

@@ -61,9 +61,9 @@ type ApplicationFlight struct {
 	lastSent       time.Time
 	cryptoEnd      uint64
 	backoff        uint
-	probe          bool
 	probeEpoch     uint64
 	err            error
+	probe          bool
 	receiveResetAt bool
 	closing        *flightClose
 	paths          *endpointPaths
@@ -73,7 +73,8 @@ type ApplicationFlight struct {
 	peerCIDLimit   uint64
 	sentCID        uint64 // greatest local sequence issued by the handshake or a completed send
 	writeSize      int
-	onWritable     func(StreamWriter)
+	sendAt         time.Time // next send, or the remaining renewal while deferred
+	sendIndex      int       // one-based position in the send heap or deferred suffix
 }
 
 // NewApplicationFlight installs fresh 1-RTT keys after TLS and peer parameter
@@ -134,6 +135,7 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 		return nil, err
 	}
 	c.State = ConnEstablished
+	c.ownsStreamState = true
 	c.LocalCIDs.add(localID, cfg.Local.StatelessResetToken, cfg.Local.HasStatelessResetToken)
 	var sentCID uint64
 	if hasLocalPreferred {
@@ -147,14 +149,14 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 	}
 	c.CIDRot = NewCIDRotator(&c.LocalCIDs, &c.RemoteCIDs)
 	c.confirmed = cfg.Role == ServerRole
-	c.onReadable = cfg.OnReadable
+	c.onReadable, c.onWritable = cfg.OnReadable, cfg.OnWritable
 	c.Scheduler.handshakeDone = c.confirmed
 	if cfg.Role == ClientRole {
 		c.initiator = StreamInitClient
 	}
 	maxInput := int(min(cfg.Local.MaxUDPPayloadSize, 65527))
 	f := &ApplicationFlight{conn: c, keys: cfg.Keys, peer: cfg.PeerCID, handshake: h, receiveResetAt: cfg.Local.ReliableResetEnabled,
-		writeSize: writeSize, onWritable: cfg.OnWritable, peerCIDLimit: cfg.Peer.ActiveCIDLimit, sentCID: sentCID, nonProbingPN: -1}
+		writeSize: writeSize, peerCIDLimit: cfg.Peer.ActiveCIDLimit, sentCID: sentCID, nonProbingPN: -1}
 	if cfg.Role == ServerRole {
 		f.handoffPath = &endpointPath{id: originalPathID, hasPeer: true, mtu: true}
 	}
@@ -221,6 +223,7 @@ func (f *ApplicationFlight) HandshakeConfirmed() bool { return f.conn.confirmed 
 func (f *ApplicationFlight) BytesInFlight() int { return f.conn.Congestion.BytesInFlight() }
 
 // SetPeerCID selects a live peer-issued destination for subsequent seals on the same path.
+// Changing the destination wakes the owning service to reconsider queued output.
 // Queued best-effort messages too large for the new header are discarded once
 // the current reservation settles.
 func (f *ApplicationFlight) SetPeerCID(peer ConnID) error {
@@ -232,17 +235,24 @@ func (f *ApplicationFlight) SetPeerCID(peer ConnID) error {
 	if e == nil {
 		return ErrInvalidTransition
 	}
+	var changed bool
 	if r := f.paths; r != nil {
 		p := r.active
 		if e.path != 0 && e.path != p.id && !(p.hasPeer && p.peerSeq == e.seqNum) {
 			return ErrDatagramPath
 		}
+		changed = !p.hasPeer || p.peerSeq != e.seqNum
 		p.useCID(e)
 	} else {
+		changed = f.peer != peer
 		e.path = originalPathID
 	}
 	c.CIDRot.SetActiveSeq(e.seqNum)
 	f.setPeerCID(peer)
+	// A shorter header can make a packet fit the existing congestion window.
+	if changed {
+		c.route.wake()
+	}
 	return nil
 }
 
@@ -272,10 +282,14 @@ func (f *ApplicationFlight) trimDatagrams() {
 	s.keepDatagrams(keep)
 }
 
-// OpenStream opens a locally initiated bidirectional stream.
+// OpenStream opens a locally initiated bidirectional stream. On [ErrStreamLimit]
+// use [ApplicationFlight.StreamAvailable] with [StreamBidi] to wait for credit.
+// The flight maintains the returned stream's fields. Treat them as read-only.
 func (f *ApplicationFlight) OpenStream() (*Stream, error) { return f.conn.OpenStream() }
 
-// OpenUniStream opens a locally initiated send-only stream.
+// OpenUniStream opens a locally initiated send-only stream without reserving
+// a receive window. On [ErrStreamLimit] use [ApplicationFlight.StreamAvailable]
+// with [StreamUni] to wait for credit. Treat the stream's fields as read-only.
 func (f *ApplicationFlight) OpenUniStream() (*Stream, error) { return f.conn.OpenUniStream() }
 
 // SendStream copies the entire offered range and optional FIN on success.
@@ -349,7 +363,12 @@ func (f *ApplicationFlight) InitiateKeyUpdate(now time.Time) error {
 	if err := f.checkActive(now); err != nil {
 		return err
 	}
-	return f.keys.InitiateUpdate(f.conn.confirmed, now)
+	if err := f.keys.InitiateUpdate(f.conn.confirmed, now); err != nil {
+		return err
+	}
+	// A new read generation replaces the previous retirement timer.
+	f.conn.route.resume()
+	return nil
 }
 
 func (f *ApplicationFlight) checkActive(now time.Time) error {

@@ -11,14 +11,16 @@ type CryptoState struct {
 	ring *RingBuffer
 }
 
-// NewCryptoState creates a CRYPTO reassembly buffer.
+// NewCryptoState creates a CRYPTO receive window of bufCap bytes.
+// Fragments within the window may arrive in any order. The constructor
+// panics if bufCap is not a positive power of two.
 func NewCryptoState(bufCap int) *CryptoState {
-	return &CryptoState{
-		ring: NewRingBuffer(bufCap),
-	}
+	return &CryptoState{ring: newReceiveRing(bufCap)}
 }
 
-// Write inserts CRYPTO frame data at the given offset.
+// Write inserts data at its absolute CRYPTO offset. Matching retransmissions
+// are accepted. A conflict with a resident byte returns ErrOverlap. A range
+// past the receive window returns ErrOutOfWindow.
 func (cs *CryptoState) Write(offset uint64, data []byte) error {
 	if !streamDataRangeOK(offset, uint64(len(data))) {
 		return ErrOutOfWindow
@@ -37,8 +39,8 @@ func (cs *CryptoState) Write(offset uint64, data []byte) error {
 	return cs.ring.Insert(offset, data)
 }
 
-// Read returns contiguous reassembled CRYPTO data starting from the
-// current read position. Returns nil if no complete data is available.
+// Read consumes the contiguous prefix at ReadOffset. It returns nil if
+// the next byte is missing. A prefix can end inside a TLS message.
 // The returned bytes are read-only and borrow ring storage until the next write.
 func (cs *CryptoState) Read() []byte {
 	data := cs.ring.Peek()

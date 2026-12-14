@@ -57,8 +57,10 @@ type Service struct {
 		path DatagramPath
 	}
 
-	appends []serviceAppend
-	limit   int
+	appends     []serviceAppend
+	guarded     int // appends[:guarded] have a grant and have blocked at least once
+	limit       int
+	checkGrants bool
 }
 
 // NewService provisions the packet host and the QUIC driver. One output
@@ -243,12 +245,13 @@ func (s *Service) admitOpening(role Role, path DatagramPath, p *PreparedOpening)
 	return ref, nil
 }
 
-// Wake schedules an owner turn after the application changes an append grant.
+// Wake schedules a check of all pending grants on the next owner turn.
 // Queuing transport output on an adopted connection wakes its owner directly.
 func (s *Service) Wake() error {
 	if err := s.Err(); err != nil {
 		return err
 	}
+	s.checkGrants = true
 	return s.driver.Wake()
 }
 
@@ -338,20 +341,25 @@ func (s *Service) park(kind urex.PacketWaitKind) {
 	s.wait = w
 }
 
+func (s *Service) canSend() bool {
+	return s.target == (urex.PacketAttempt{}) && s.wait == (urex.PacketWait{})
+}
+
 func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 	if stopping {
 		s.Close()
 	}
 	if s.Err() == nil {
 		s.reap(now)
-		s.endpoint.advance(now)
+		s.endpoint.advance(now, s.canSend())
 	}
 	s.advanceAppends()
-	if s.Err() == nil && s.LocalAddr().IsValid() && s.target == (urex.PacketAttempt{}) && s.wait == (urex.PacketWait{}) {
+	if s.Err() == nil && s.LocalAddr().IsValid() && s.canSend() {
 		s.send(now)
 	}
 	if err := s.Err(); err != nil {
 		// Shutdown owes every waiting accept a result in physical slot order.
+		s.endpoint.resumeAll()
 		for i := range s.endpoint.waiting.slots {
 			s.endpoint.activate(i)
 		}
@@ -375,7 +383,7 @@ func (s *Service) step(now time.Time, stopping bool) urex.DriverState {
 		}
 		return urex.DriverState{Ready: len(s.appends) != 0, Retired: len(s.appends) == 0 && s.target == (urex.PacketAttempt{})}
 	}
-	at, _ := s.endpoint.nextDeadline(now, s.target == (urex.PacketAttempt{}) && s.wait == (urex.PacketWait{}))
+	at, _ := s.endpoint.nextDeadline(now, s.canSend())
 	return urex.DriverState{Deadline: at}
 }
 
@@ -400,7 +408,7 @@ func (s *Service) sendError(ref ConnRef, err error) {
 
 func (s *Service) send(now time.Time) {
 	if s.packet == (urex.Packet{}) {
-		if s.endpoint.activeEnd == 0 && s.version.size == 0 {
+		if !s.endpoint.canPrepare() && s.version.size == 0 {
 			return
 		}
 		d, err := s.host.Borrow(MaxDatagramSize)
@@ -518,7 +526,9 @@ func (s *Service) reap(now time.Time) {
 			if o := ref.pendingOpening(); o != nil {
 				o.handle(err)
 			}
-		} else {
+		} else if _, live := ref.Flight(); live {
+			// Release also returns the old cause after Abort. The host
+			// still owned the packet, but that connection has retired.
 			s.report(ref, err)
 		}
 	}

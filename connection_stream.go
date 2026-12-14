@@ -4,12 +4,21 @@
 
 package zqic
 
-func (c *Conn) finishH3Stream(st *Stream) {
-	if c.H3State == nil || st.h3Rejected || st.h3Closed || st.unannounced || !st.IsTerminal() {
+// Either direction can finish last. Several fragments of a single ACK
+// can observe that same terminal state before the next output turn.
+func (c *Conn) finishStream(st *Stream) {
+	if st.retiring || !st.IsTerminal() {
+		return
+	}
+	if c.ownsStreamState && !c.closing() {
+		st.retiring = true
+		st.nextEnding, c.terminalStreams = c.terminalStreams, st
+	}
+	if c.H3State == nil || st.h3Rejected || st.h3Closed || st.unannounced {
 		return
 	}
 	st.h3Closed = true
-	if st.sendOnly && st.sendReset != nil {
+	if st.sendOnly && st.sendReset != 0 {
 		if p := c.H3State.pushOnStream(uint64(st.ID)); p != nil {
 			c.H3State.settlePush(p.id, &c.H3State.canceledPushes)
 		}
@@ -37,41 +46,65 @@ func (c *Conn) sendControlStream(sid StreamID) *Stream {
 		}
 		return c.materializeStream(sid)
 	}
-	st := c.recvStream(sid)
-	if st != nil && !c.introduceStream(st) {
-		return nil
+	return c.recvStream(sid)
+}
+
+// A nil stream with ok=true is already open by use of a higher ID.
+// Leave it sparse until the requested operation has passed its checks.
+func (c *Conn) lookupOpenStream(id StreamID) (*Stream, bool) {
+	if c.applicationClosed() {
+		return nil, false
 	}
-	return st
+	if st := c.Streams.Get(id); st != nil {
+		return st, !st.h3Rejected
+	}
+	if c.Streams.isClosed(id) {
+		return nil, false
+	}
+	if id.Initiator() == c.initiator {
+		return nil, c.Streams.localOpened(id)
+	}
+	return nil, uint64(id>>2) < c.peerOpened[id.Type()]
+}
+
+func (c *Conn) lookupReceive(id StreamID) (*Stream, bool) {
+	if id.Type() == StreamUni && id.Initiator() == c.initiator {
+		return nil, false
+	}
+	return c.lookupOpenStream(id)
 }
 
 func (c *Conn) materializeStream(sid StreamID) *Stream {
 	st := c.newStream(sid, c.recvBufferSize)
-	st.unannounced = sid.Initiator() != c.initiator
 	c.Streams.Insert(st)
 	return st
 }
 
-// introduceStream reports whether the current frame can proceed after OnStream.
-func (c *Conn) introduceStream(st *Stream) bool {
-	if !st.unannounced {
-		return true
-	}
+// admitStream handles an unannounced peer stream and reports whether OnStream is due.
+// HTTP/3 rejection decides the reset code before a peer stop can do so.
+func (c *Conn) admitStream(st *Stream) bool {
 	st.unannounced = false
 	if c.H3State != nil && !c.H3State.CanOpenStream(uint64(st.ID)) {
 		st.h3Rejected = true
 		if isH3RequestStreamID(uint64(st.ID)) {
 			c.resetSend(st, uint64(H3RequestRejected))
 		}
-		return true
+		return false
 	}
 	if c.H3State != nil && isH3RequestStreamID(uint64(st.ID)) {
 		c.H3State.StreamOpened()
 	}
-	if c.handler != nil {
-		c.handler.OnStream(&c.State, st.ID)
-		return !c.applicationClosed()
-	}
-	return true
+	return c.handler != nil
+}
+
+func (c *Conn) notifyStream(st *Stream) bool {
+	c.handler.OnStream(&c.State, st.ID)
+	return !c.applicationClosed()
+}
+
+// introduceStream reports whether the current frame can proceed after OnStream.
+func (c *Conn) introduceStream(st *Stream) bool {
+	return !st.unannounced || !c.admitStream(st) || c.notifyStream(st)
 }
 
 // SendStream admits a copy of data and its optional FIN for numbered output
@@ -105,7 +138,7 @@ func (c *Conn) sendStream(streamID, offset uint64, data []byte, fin bool, urgenc
 			return false
 		}
 		if st.SendState == StreamSendDataRecvd || st.SendState == StreamSendResetRecvd ||
-			st.sendReset != nil && (st.sendReset.base || fin || end > st.sendReset.ReliableSize) {
+			st.sendReset != 0 && (st.sendReset == baseReset || fin || end > st.reliableEnd) {
 			return false
 		}
 	}
@@ -119,7 +152,7 @@ func (c *Conn) sendStream(streamID, offset uint64, data []byte, fin bool, urgenc
 		return false
 	}
 	s.appendStream(queuedData{source: source, streamID: streamID, offset: offset, data: source.buf, fin: fin,
-		urgency: urgency, prioritySource: prioritySource, keepOnReset: st != nil && st.sendReset != nil})
+		urgency: urgency, prioritySource: prioritySource, keepOnReset: st != nil && st.sendReset != 0})
 	st = c.commitSendCredit(sid, end, fin, st)
 	if st.SendState == StreamSendReady {
 		st.SendState = StreamSendSend
@@ -142,12 +175,9 @@ func (c *Conn) canSendOn(sid StreamID, st *Stream) bool {
 		if c.H3State != nil && (st == nil || st.unannounced) && !c.H3State.CanOpenStream(uint64(sid)) {
 			return false
 		}
-		return sid.Type() == StreamBidi && (st != nil || seq < c.peerOpenedBidi)
+		return sid.Type() == StreamBidi && (st != nil || seq < c.peerOpened[StreamBidi])
 	}
-	if sid.Type() == StreamBidi {
-		return seq < c.Streams.maxBidiLocal
-	}
-	return seq < c.Streams.maxUniLocal
+	return seq < c.Streams.local[sid.Type()].limit
 }
 
 // SetPeerStreamDataLimits installs the peer's initial_max_stream_data values
@@ -179,26 +209,65 @@ func (c *Conn) initialSendLimit(sid StreamID) uint64 {
 
 func (c *Conn) initSendLimit(st *Stream) {
 	if st.ID.Type() != StreamUni || st.ID.Initiator() == c.initiator {
-		st.SendMaxData = max(st.SendMaxData, c.initialSendLimit(st.ID))
-		st.SendMaxDataKnown = true
+		c.raiseSendLimit(st, c.initialSendLimit(st.ID))
 	}
 }
 
-func (c *Conn) newStream(id StreamID, capacity int) *Stream {
-	window := c.localStreamData[1] // peer-initiated bidirectional
-	if id.Type() == StreamUni {
-		window = c.localStreamData[2]
-	} else if id.Initiator() == c.initiator {
-		window = c.localStreamData[0]
+func (c *Conn) raiseSendLimit(st *Stream, limit uint64) {
+	st.SendMaxDataKnown = true
+	if limit > st.SendMaxData {
+		st.SendMaxData = limit
+		if w := st.writer; w != nil && w.queue != nil && w.queue != &c.Scheduler.writers[allWriters] {
+			c.Scheduler.removeWriter(w)
+			c.Scheduler.scheduleWriter(w)
+		}
 	}
-	if uint64(capacity) < window {
+}
+
+func (c *Conn) initialReceiveWindow(id StreamID) uint64 {
+	if id.Type() == StreamUni {
+		return c.localStreamData[2]
+	}
+	if id.Initiator() == c.initiator {
+		return c.localStreamData[0]
+	}
+	return c.localStreamData[1]
+}
+
+// Initial limits and introduction depend on the stream ID, regardless of
+// whether the owner needs payload storage.
+func (c *Conn) newStreamState(id StreamID) *Stream {
+	local := id.Initiator() == c.initiator
+	st := &Stream{ID: id, sendOnly: local && id.Type() == StreamUni, unannounced: !local}
+	c.initSendLimit(st)
+	if !st.sendOnly {
+		st.RecvMaxData = c.initialReceiveWindow(id)
+		st.recvWindow = st.RecvMaxData
+	}
+	return st
+}
+
+func (c *Conn) newStream(id StreamID, capacity int) *Stream {
+	st := c.newStreamState(id)
+	st.RecvRing = new(RingBuffer)
+	// A flight can wait for the first positive grant before reserving
+	// storage. A standalone Conn also accepts caller-sized rings.
+	if st.sendOnly || c.ownsStreamState && st.recvWindow == 0 {
+		return st
+	}
+	if uint64(capacity) < st.RecvMaxData {
 		capacity = c.recvBufferSize
 	}
-	st := NewStream(id, capacity)
-	st.sendOnly = id.Type() == StreamUni && id.Initiator() == c.initiator
-	st.RecvMaxData, st.recvWindow = window, window
-	c.initSendLimit(st)
+	c.reserveStreamReceive(st, capacity)
 	return st
+}
+
+func (c *Conn) reserveStreamReceive(st *Stream, capacity int) {
+	// A flight delivers peer streams only through handler spans or
+	// StreamReader. OpenStream and a standalone Conn's stream map expose
+	// the ring itself, so Peek must also handle a wrap in one slice.
+	singleSlice := !c.ownsStreamState || st.ID.Initiator() == c.initiator
+	st.RecvRing.reserveReceive(capacity, singleSlice)
 }
 
 func (c *Conn) checkSendCredit(sid StreamID, st *Stream, end uint64) bool {
@@ -219,12 +288,8 @@ func (c *Conn) commitSendCredit(sid StreamID, end uint64, final bool, st *Stream
 		st = c.materializeStream(sid)
 	}
 	if sid.Initiator() == c.initiator {
-		next := uint64(sid>>2) + 1
-		if sid.Type() == StreamBidi {
-			c.Streams.nextBidi = max(c.Streams.nextBidi, next)
-		} else {
-			c.Streams.nextUni = max(c.Streams.nextUni, next)
-		}
+		count := &c.Streams.local[sid.Type()]
+		count.next = max(count.next, uint64(sid>>2)+1)
 	}
 	if end > st.SendCredit {
 		c.SendFlowCtrl.consumed += end - st.SendCredit
@@ -246,29 +311,61 @@ func (c *Conn) OpenUniStream() (*Stream, error) {
 	return c.Streams.OpenUni(c.initiator, c.recvBufferSize)
 }
 
-// The local writer or a STOP_SENDING from the peer can abort the send half.
-// Queue its single base reset independently of the optional extension slots.
+// A peer stop can still cancel a writer waiting for credit. Once the reset
+// is queued, its final size and error code are fixed.
 func (c *Conn) resetSend(st *Stream, code uint64) {
-	if st.sendReset != nil || st.SendState >= StreamSendDataRecvd {
+	if st.SendState >= StreamSendDataRecvd || st.sendReset != 0 && st.finalKnown {
 		return
 	}
-	reset := &outgoingReset{ResetStreamAtFrame: ResetStreamAtFrame{
-		StreamID: uint64(st.ID), ErrorCode: code, FinalSize: st.SendCredit,
-	}, base: true}
+	c.startReset(st, code, 0)
+}
+
+// Remove carriers of the previous ending before changing the decision.
+// Their ACKs can still cover surviving bytes, never the new reset.
+func (s *Scheduler) setReset(st *Stream, kind resetKind, code, reliableSize uint64) {
+	s.trimStream(uint64(st.ID), reliableSize)
+	st.sendReset, st.resetCode, st.reliableEnd = kind, code, reliableSize
+	st.endAcked = false
+}
+
+func (c *Conn) startReset(st *Stream, code, reliableSize uint64) {
+	s := &c.Scheduler
+	kind := baseReset
+	if reliableSize != 0 {
+		kind = reliableReset
+	}
+	s.setReset(st, kind, code, reliableSize)
 	if w := st.writer; w != nil {
-		c.Scheduler.removeWriter(w)
-		w.waiting = false
+		w.finished, w.waiting = false, false
+		w.readyAppend()
+		// Keep the writer's place and charge only bytes actually assigned.
+		// The peer may grant further credit only after reading this prefix.
+		if st.SendCredit < reliableSize {
+			w.end = reliableSize
+			return
+		}
+		if st.SendCredit < w.end {
+			w.end = st.SendCredit
+			s.recovery.finishDemand()
+		}
+		s.removeWriter(w)
+	}
+	s.queueStreamReset(st)
+}
+
+// Each send direction owns one reset independently of optional frame slots.
+func (s *Scheduler) queueStreamReset(st *Stream) {
+	if w := st.writer; w != nil {
+		// Recovery records retain their own slices of the promised prefix.
 		w.source.buf = nil
 	}
-	c.Scheduler.trimStream(uint64(st.ID), 0)
-	st.sendReset, st.SendState, st.finalKnown = reset, StreamSendResetSent, true
-	s := &c.Scheduler
-	if s.stopTail == nil {
-		s.stopHead = reset
+	st.SendState, st.finalKnown = StreamSendResetSent, true
+	if s.resetTail == nil {
+		s.resetHead = st
 	} else {
-		s.stopTail.next = reset
+		s.resetTail.nextEnding = st
 	}
-	s.stopTail = reset
+	s.resetTail = st
 }
 
 // ResetStreamAt queues a reliable stream reset and fixes the final size
@@ -297,11 +394,11 @@ func (c *Conn) ResetStreamAt(streamID StreamID, errorCode, finalSize, reliableSi
 		if st.SendCredit > finalSize || st.finalKnown && st.SendCredit != finalSize {
 			return false
 		}
-		if prev := st.sendReset; prev != nil {
-			if prev.base || errorCode != prev.ErrorCode || reliableSize > prev.ReliableSize {
+		if st.sendReset != 0 {
+			if st.sendReset == baseReset || errorCode != st.resetCode || reliableSize > st.reliableEnd {
 				return false
 			}
-			if reliableSize == prev.ReliableSize {
+			if reliableSize == st.reliableEnd {
 				return true
 			}
 		}
@@ -309,17 +406,35 @@ func (c *Conn) ResetStreamAt(streamID StreamID, errorCode, finalSize, reliableSi
 			return false
 		}
 	}
-	reset := &outgoingReset{ResetStreamAtFrame: f}
-	if !c.Scheduler.enqueueReset(f, reset) {
+	if !c.Scheduler.enqueueReset(f, true) {
 		return false
 	}
-	c.Scheduler.trimStream(uint64(streamID), reliableSize)
 	st = c.commitSendCredit(streamID, finalSize, true, st)
-	if st.sendReset == nil {
+	if st.sendReset == 0 {
 		st.SendState = StreamSendResetSent
 	}
-	st.sendReset = reset
+	c.Scheduler.setReset(st, reliableReset, errorCode, reliableSize)
 	return true
+}
+
+// The reset and retirement queues share this link. A retained handle must
+// not keep the rest of either queue alive after its owner discards it.
+func unlinkEndings(head *Stream) {
+	for head != nil {
+		head, head.nextEnding = head.nextEnding, nil
+	}
+}
+
+func (c *Conn) collectStreams() {
+	if !c.ownsStreamState {
+		// A standalone Conn also admits caller-managed stream transitions.
+		c.Streams.gc(c)
+		return
+	}
+	for st := c.terminalStreams; st != nil; st = c.terminalStreams {
+		c.terminalStreams, st.nextEnding = st.nextEnding, nil
+		c.Streams.retire(st, c)
+	}
 }
 
 func (c *Conn) retireStream(id StreamID) {
@@ -328,10 +443,7 @@ func (c *Conn) retireStream(id StreamID) {
 		c.H3State.RemoveStreamPriority(uint64(id))
 	}
 	if id.Initiator() != c.initiator && !c.closing() {
-		if id.Type() == StreamBidi {
-			c.Scheduler.maxStreamsBidi.returnSlot(c.localMaxStreamsBidi)
-		} else {
-			c.Scheduler.maxStreamsUni.returnSlot(c.localMaxStreamsUni)
-		}
+		kind := id.Type()
+		c.Scheduler.maxStreams[kind].returnSlot(c.localMaxStreams[kind])
 	}
 }

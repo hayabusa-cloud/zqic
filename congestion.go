@@ -85,6 +85,8 @@ func (nr *NewReno) paceSent(at time.Time, interval time.Duration) {
 
 func (nr *NewReno) deferSend(now time.Time) bool { return nr.paced && now.Before(nr.nextSend) }
 
+func (nr *NewReno) remainingWindow() int { return nr.cwnd - nr.bytesInFlight }
+
 func (nr *NewReno) ordinaryAt(at time.Time) time.Time {
 	if nr.deferSend(at) {
 		return nr.nextSend
@@ -109,7 +111,7 @@ func (nr *NewReno) Reset() {
 // OnPacketSent records bytes entering the network.
 func (nr *NewReno) OnPacketSent(bytes int, now time.Time) {
 	nr.bytesInFlight += bytes
-	if nr.cwnd-nr.bytesInFlight < MaxDatagramSize {
+	if nr.remainingWindow() < MaxDatagramSize {
 		nr.limitedFlight = nr.bytesInFlight
 		nr.limitedThrough = now
 	}

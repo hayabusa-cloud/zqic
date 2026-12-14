@@ -30,13 +30,15 @@ func (x *routedCIDTest) ingress(p zqic.DatagramPath, wire []byte, want zqic.Conn
 
 type portPacket struct {
 	zqic.OutboundDatagram
-	dcid       string
-	challenge  []byte
-	response   []byte
-	datagram   []byte
-	largestACK int64
-	ackDelay   uint64
-	ordinary   bool
+	dcid        string
+	challenge   []byte
+	response    []byte
+	datagram    []byte
+	largestACK  int64
+	smallestACK int64
+	ackDelay    uint64
+	maxData     uint64
+	ordinary    bool
 }
 
 func (x *routedCIDTest) outbound() portPacket {
@@ -80,8 +82,16 @@ func decodePortPacket(t *testing.T, wire []byte, peer *zqic.ApplicationKeys, now
 		default:
 			p.ordinary = true
 			if f.Type == zqic.FrameACK {
-				p.largestACK = int64(f.LargestAcked)
+				parsed, err := f.ParsedFrameChecked()
+				if err != nil {
+					t.Fatal(err)
+				}
+				af := &parsed.AckFrameValue
+				p.largestACK = af.LargestAcked
+				p.smallestACK = af.Range(af.NumRanges() - 1).Smallest
 				p.ackDelay = f.AckDelay
+			} else if f.Type == zqic.FrameMaxData {
+				p.maxData = f.Length
 			} else if f.Type == zqic.FrameDatagram || f.Type == zqic.FrameDatagramLen {
 				p.datagram = bytes.Clone(f.ParsedFrame().Data)
 			}
@@ -505,6 +515,10 @@ func TestEndpointPortAllowanceAndDeadline(t *testing.T) {
 	if sent != 3*len(ping) {
 		t.Fatal("new port send budget", sent, 3*len(ping))
 	}
+	// Let the owner observe a second dry turn without new input.
+	if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+		t.Fatal("exhausted allowance", err)
+	}
 	x.now = x.now.Add(50 * time.Millisecond)
 	for _, writable := range []bool{false, true} {
 		if at, ok := x.ep.Service(x.now, writable); !ok || !at.After(x.now) {
@@ -564,6 +578,14 @@ func TestEndpointPortDelayedACKAllowance(t *testing.T) {
 			}
 			x.sent(data)
 
+			// Let the owner set this flight aside before the ACK timer.
+			// A late wake must recheck the actual encoded size.
+			var buf [1200]byte
+			for range 2 {
+				if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+					t.Fatal("early output", err)
+				}
+			}
 			due := x.now.Add(maxDelay)
 			at, ok := x.ep.Service(x.now, true)
 			if !ok || at.Before(due) || at.Equal(due) != (tc.left >= 29) {
@@ -571,7 +593,6 @@ func TestEndpointPortDelayedACKAllowance(t *testing.T) {
 			}
 			x.now = x.now.Add(tc.wake)
 			if tc.left < tc.ackSize {
-				var buf [1200]byte
 				if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
 					t.Fatal("prepare at insufficient allowance", err)
 				}

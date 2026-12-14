@@ -14,6 +14,111 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
+// One flag byte, a two-byte ID, four packet-number bytes, a 16-byte
+// tag and five bytes for a STREAM frame carrying one byte at offset zero.
+const shortCIDPacketSize = 1 + 2 + 4 + 16 + 5
+
+// Queue a stream byte behind a flight of DATAGRAMs. Before HANDSHAKE_DONE
+// the client has no application probe timer. Settle the ACK first so the
+// destination change is the only reason for another turn.
+func clientWithCIDChoice(t *testing.T, now time.Time, remaining int) (*zqic.ApplicationFlight, zqic.ConnID) {
+	t.Helper()
+	f := routedFlight(t, zqic.ClientRole, "cl", "long-peer-id", 0, nil)
+	short, _ := zqic.NewConnID([]byte("sv"))
+	frame := append([]byte{byte(zqic.FrameNewConnectionID), 1, 0, 2, 's', 'v'}, make([]byte, 16)...)
+	if err := f.Receive(0, frame, now.Add(-time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	var buf [zqic.MaxDatagramSize]byte
+	p, wire := appPrepare(t, f, buf[:], now)
+	appSent(t, appPublish(t, p, now), len(wire))
+
+	n, _ := f.MaxDatagramPayload()
+	overhead := len(buf) - n
+	payload := make([]byte, n)
+	for left := zqic.InitialWindow() - remaining; left > 0; left -= len(buf) {
+		size := min(left, len(buf))
+		if err := f.QueueDatagram(payload[:size-overhead]); err != nil {
+			t.Fatal(err)
+		}
+		p, wire := appPrepare(t, f, buf[:size], now)
+		appSent(t, appPublish(t, p, now), len(wire))
+	}
+	if got := zqic.InitialWindow() - f.BytesInFlight(); got != remaining {
+		t.Fatalf("remaining window = %d, want %d", got, remaining)
+	}
+	st, err := f.OpenUniStream()
+	if err != nil {
+		t.Fatal(err)
+	}
+	w, err := f.StreamWriter(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if n, err := w.Write([]byte("x")); n != 1 || err != nil {
+		t.Fatal("queue stream byte", n, err)
+	}
+	return f, short
+}
+
+func TestEndpointShorterPeerCID(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		room int
+	}{
+		{"one byte short", shortCIDPacketSize - 1},
+		{"exact fit", shortCIDPacketSize},
+		{"old header and one byte fit", 1 + len("long-peer-id") + 4 + 16 + 1},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			now := time.Unix(100, 0)
+			f, short := clientWithCIDChoice(t, now, tc.room)
+			ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := ep.Adopt(endpointPath(), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+			var buf [zqic.MaxDatagramSize]byte
+			if _, err := ep.Prepare(buf[:], now); err != iox.ErrWouldBlock {
+				t.Fatal("long destination", err)
+			}
+			if err := f.SetPeerCID(zqic.ConnID{}); err != zqic.ErrInvalidTransition {
+				t.Fatal("unknown destination", err)
+			}
+			long, _ := zqic.NewConnID([]byte("long-peer-id"))
+			if err := f.SetPeerCID(long); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ep.Prepare(buf[:], now); err != iox.ErrWouldBlock {
+				t.Fatal("unchanged destination", err)
+			}
+			if err := f.SetPeerCID(short); err != nil {
+				t.Fatal(err)
+			}
+			out, err := ep.Prepare(buf[:], now)
+			if tc.room < shortCIDPacketSize {
+				if err != iox.ErrWouldBlock {
+					t.Fatal("insufficient window", err)
+				}
+				return
+			}
+			if err != nil || out.Conn != ref || out.Size != shortCIDPacketSize || !bytes.Equal(buf[1:3], short.Bytes()) {
+				t.Fatal("short destination", out.Size, out.Conn, err)
+			}
+			keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			var scratch [zqic.MaxDatagramSize]byte
+			body, _, err := keys.OpenTo(scratch[:], buf[:out.Size], 3, now, time.Second)
+			if err != nil || !bytes.Equal(body, appStream(2, 0, "x", false)) {
+				t.Fatalf("stream payload = %x, err = %v", body, err)
+			}
+			appSent(t, appPublish(t, out.PreparedDatagram, now), out.Size)
+		})
+	}
+}
+
 type routedCIDTest struct {
 	t       *testing.T
 	ep      *zqic.Endpoint
@@ -526,8 +631,8 @@ func TestEndpointCIDNetworkLoss(t *testing.T) {
 		t.Fatal("retirement waited for a redundant advertisement")
 	}
 	retry, err := a.Release(zqic.DatagramUnsent, 0)
-	if err != nil {
-		t.Fatal(err)
+	if err != nil || retry.EligibleAt(x.now) {
+		t.Fatal("retired ID still eligible for advertisement", err)
 	}
 	if err := retry.Abandon(); err != nil {
 		t.Fatal(err)
@@ -576,6 +681,43 @@ func TestEndpointCIDAbortDuringInput(t *testing.T) {
 		x.open(dst, zqic.ConnRef{}, nil, byte(zqic.FramePing))
 	}
 	x.open("aa", x.ref, nil, byte(zqic.FramePing))
+}
+
+func TestEndpointCIDIssueAllocs(t *testing.T) {
+	// Give the warm-up and measured runs separate, fully occupied sockets.
+	var sockets [2][2]zqic.ConnRef
+	for i := range sockets {
+		ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 2, LocalCIDLength: 2})
+		if err != nil {
+			t.Fatal(err)
+		}
+		for j := range sockets[i] {
+			local, peer := appParams(), appParams()
+			local.InitialSourceCID = []byte{byte(j), 0}
+			peer.ActiveCIDLimit = 8
+			f := appFlight(t, zqic.ClientRole, local, peer, nil)
+			sockets[i][j], err = ep.Adopt(endpointPath(), f)
+			if err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+	run := 0
+	allocs := testing.AllocsPerRun(1, func() {
+		for owner, ref := range sockets[run] {
+			for n := byte(1); n < 8; n++ {
+				cid, _ := zqic.NewConnID([]byte{byte(owner), n})
+				seq, err := ref.IssueCID(cid, [16]byte{byte(owner), n})
+				if err != nil || seq != uint64(n) {
+					t.Fatal(owner, n, seq, err)
+				}
+			}
+		}
+		run++
+	})
+	if allocs != 0 {
+		t.Fatalf("issuing all remaining IDs on a full endpoint: %g allocations", allocs)
+	}
 }
 
 func TestEndpointCIDIngressAllocs(t *testing.T) {

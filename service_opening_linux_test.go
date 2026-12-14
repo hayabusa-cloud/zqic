@@ -781,13 +781,9 @@ func TestServiceOpeningDeadlineOnInput(t *testing.T) {
 			relay := openingPeer(t)
 			cfg := openingCredentials(t)
 			var established [2]bool
-			const timeout = 300 * time.Millisecond
 			for i, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
 				open := zqic.OpeningConfig{Role: role, TLS: cfg, LocalCIDLength: 2,
 					OnEstablished: func(zqic.ConnRef, zqic.PeerState) { established[i] = true }}
-				if i == tc.side {
-					open.Timeout = timeout
-				}
 				prep, err := zqic.PrepareOpening(open)
 				if err != nil {
 					t.Fatal(err)
@@ -810,7 +806,7 @@ func TestServiceOpeningDeadlineOnInput(t *testing.T) {
 				t.Fatalf("opening finished before the queued Handshake: %v", cause)
 			}
 			if tc.late {
-				time.Sleep(timeout)
+				zqic.ReachOpeningDeadlineForTest(t, p.refs[tc.side])
 			}
 			p.pollUntil(t, func() bool { return established[tc.side] || cause != nil })
 			// The relay stops at this observation. Cancel the other role explicitly.
@@ -947,6 +943,90 @@ func TestServiceOpeningSendFailure(t *testing.T) {
 	}
 }
 
+func TestServiceOpeningCryptoEnd(t *testing.T) {
+	for _, tc := range []string{"reordered", "trailing byte", "gap past end", "late extension"} {
+		t.Run(tc, func(t *testing.T) {
+			var cause error
+			p := boundServicePair(t, "udp4", 1, 0, func(_ zqic.ConnRef, err error) { cause = err })
+			creds := openingCredentials(t)
+			open, err := zqic.PrepareOpening(zqic.OpeningConfig{
+				Role: zqic.ServerRole, TLS: creds, LocalCIDLength: 2, CryptoBufferSize: 256,
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			ref, err := p.ends[1].Accept(open)
+			if err != nil {
+				t.Fatal(err)
+			}
+			t.Cleanup(func() { _ = ref.Abort(urex.ErrClosed) })
+			if err := p.runtime.Start(t.Context()); err != nil {
+				t.Fatal(err)
+			}
+			peer := openingPeer(t)
+			original, client := retryCID("original"), retryCID("cl")
+			q, hello := openingClientHello(t, creds, client)
+			_, key, err := zqic.InitialPacketKeys(original.Bytes())
+			if err != nil {
+				t.Fatal(err)
+			}
+			var pn uint64
+			send := func(frames []byte) {
+				t.Helper()
+				wire := serverTestInitial(t, original, client, nil, frames, pn, zqic.MaxDatagramSize)
+				pn++
+				if _, err := peer.WriteToUDPAddrPort(wire, p.ends[1].LocalAddr()); err != nil {
+					t.Fatal(err)
+				}
+			}
+			var frames []byte
+			if tc == "reordered" {
+				// Leave the odd bytes solely in the first datagram. The
+				// second can complete the ClientHello only with those bytes.
+				var pieces []byte
+				for i := 1; i < 20; i += 2 {
+					pieces = append(pieces, cryptoAt(uint64(i), string(hello[i:i+1]))...)
+					frames = append(frames, cryptoAt(uint64(i-1), string(hello[i-1:i]))...)
+				}
+				send(pieces)
+				if _, _, reply := readOpeningInitial(t, p, peer, key); len(reply) != 0 || cause != nil {
+					t.Fatal("incomplete ClientHello", len(reply), cause)
+				}
+				frames = append(frames, cryptoAt(20, string(hello[20:]))...)
+			} else {
+				frames = cryptoAt(0, string(hello))
+			}
+			end := uint64(len(hello))
+			switch tc {
+			case "trailing byte":
+				frames = append(frames, cryptoAt(end, "x")...)
+			case "gap past end":
+				frames = append(frames, cryptoAt(end+1, "x")...)
+			}
+			send(frames)
+			if tc == "reordered" || tc == "late extension" {
+				_, _, reply := readOpeningInitial(t, p, peer, key)
+				checkServerHello(t, q, reply)
+				if tc == "reordered" {
+					return
+				}
+				// Initial keys are still live. A matching retransmission is
+				// allowed, but the completed input cannot grow through a gap.
+				send(frames)
+				readOpeningInitial(t, p, peer, key)
+				if cause != nil {
+					t.Fatal("duplicate ClientHello", cause)
+				}
+				send(cryptoAt(end+1, "x"))
+			}
+			p.pollUntil(t, func() bool { return cause != nil })
+			if cause != (zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+				t.Fatalf("excess CRYPTO: %v", cause)
+			}
+		})
+	}
+}
+
 func TestServiceOpeningDatagramCredit(t *testing.T) {
 	type packetOrder uint8
 	const (
@@ -1036,17 +1116,22 @@ func TestServiceOpeningDatagramCredit(t *testing.T) {
 			if size != zqic.MaxDatagramSize || len(hello) == 0 {
 				t.Fatalf("funded reply carried %d bytes, ServerHello length %d", size, len(hello))
 			}
-			if err := q.HandleData(tls.QUICEncryptionLevelInitial, hello); err != nil {
-				t.Fatal(err)
-			}
-			for e := q.NextEvent(); e.Kind != tls.QUICNoEvent; e = q.NextEvent() {
-				if e.Kind == tls.QUICSetReadSecret && e.Level == tls.QUICEncryptionLevelHandshake {
-					return
-				}
-			}
-			t.Fatal("client did not derive its Handshake read key")
+			checkServerHello(t, q, hello)
 		})
 	}
+}
+
+func checkServerHello(t *testing.T, q *tls.QUICConn, hello []byte) {
+	t.Helper()
+	if err := q.HandleData(tls.QUICEncryptionLevelInitial, hello); err != nil {
+		t.Fatal(err)
+	}
+	for e := q.NextEvent(); e.Kind != tls.QUICNoEvent; e = q.NextEvent() {
+		if e.Kind == tls.QUICSetReadSecret && e.Level == tls.QUICEncryptionLevelHandshake {
+			return
+		}
+	}
+	t.Fatal("client did not derive its Handshake read key")
 }
 
 func readOpeningInitial(t *testing.T, p *servicePair, peer *net.UDPConn, key *zqic.PacketKeys) (size int, sourceID, crypto []byte) {
@@ -1193,17 +1278,16 @@ func openingPeerClose(t *testing.T, initial zqic.PacketHeader) []byte {
 }
 
 func TestServiceOpeningSendCompletion(t *testing.T) {
-	const timeout = 300 * time.Millisecond
 	for _, tc := range []struct {
 		name      string
 		settled   bool
 		peerClose bool
-		delay     time.Duration
+		expired   bool
 		want      error
 	}{
 		{name: "pending", want: zqic.ErrNoCompatibleVersion},
 		{name: "settled", settled: true, want: zqic.ErrNoCompatibleVersion},
-		{name: "expired", delay: timeout, want: zqic.ErrIdleTimeout},
+		{name: "expired", expired: true, want: zqic.ErrIdleTimeout},
 		{name: "peer close pending", peerClose: true, want: zqic.TransportCloseError{Code: zqic.NoError, Remote: true}},
 		{name: "peer close settled", settled: true, peerClose: true, want: zqic.TransportCloseError{Code: zqic.NoError, Remote: true}},
 	} {
@@ -1231,7 +1315,7 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 			})
 			svc = p.ends[0]
 			peer := openingPeer(t)
-			open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ClientRole, TLS: cfg, LocalCIDLength: 2, Timeout: timeout})
+			open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: zqic.ClientRole, TLS: cfg, LocalCIDLength: 2})
 			if err != nil {
 				t.Fatal(err)
 			}
@@ -1274,7 +1358,9 @@ func TestServiceOpeningSendCompletion(t *testing.T) {
 			if _, err := peer.WriteToUDPAddrPort(reply, from); err != nil {
 				t.Fatal(err)
 			}
-			time.Sleep(tc.delay)
+			if tc.expired {
+				zqic.ReachOpeningDeadlineForTest(t, client)
+			}
 			p.pollUntil(t, func() bool { return reports != 0 })
 			if tc.peerClose {
 				if err := p.runtime.Shutdown(); err != nil {

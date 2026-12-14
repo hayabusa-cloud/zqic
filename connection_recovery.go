@@ -69,12 +69,12 @@ func (c *Conn) detectLoss(now time.Time) {
 	lostPNs, deadline, armed := c.Loss.detectLoss(c.Tracker.Pending(), c.largestAckedPN, now, c.oldPathLoss)
 	c.nextLoss, c.lossArmed = deadline, armed
 	if len(lostPNs) > 0 {
-		c.Tracker.settleLost(lostPNs, c.pathFirstPN, now, c.Congestion, c.oldPathLoss, p)
+		c.Tracker.settleLost(lostPNs, c.pathFirstPN, now, c.Congestion, c.oldPathLoss, p, &c.Scheduler)
 		c.lostInformation(0, lostPNs)
 	}
 	if p != nil && p.sent != nil && p.sent.Len() > 0 {
 		lost, deadline, armed := c.Loss.detectLoss(p.sent.Pending(), c.largestAckedPN, now, c.oldPathLoss)
-		p.sent.settleLost(lost, c.pathFirstPN, now, p.cc, c.oldPathLoss, p)
+		p.sent.settleLost(lost, c.pathFirstPN, now, p.cc, c.oldPathLoss, p, nil)
 		if armed && (!c.lossArmed || deadline.Before(c.nextLoss)) {
 			c.nextLoss, c.lossArmed = deadline, true
 		}

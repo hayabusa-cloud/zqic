@@ -137,6 +137,7 @@ func (f *ApplicationFlight) Receive(pn int64, payload []byte, now time.Time) err
 
 func (f *ApplicationFlight) receive(pn int64, payload []byte, origin packetOrigin, now time.Time) error {
 	c := f.conn
+	c.route.resume()
 	if pn < 0 || pn > MaxVarint || len(payload) > len(f.early.buf) {
 		return ErrPacketHeader
 	}
@@ -266,9 +267,7 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 				break
 			}
 			if retire && c.route.ep != nil {
-				if cid, active := c.LocalCIDs.Find(p.Sequence); active {
-					delete(c.route.ep.routes, cid)
-				}
+				c.route.retireRoute(p.Sequence)
 			}
 			switch {
 			case raw.Type == FrameConnectionClose || raw.Type == FrameApplicationClose:

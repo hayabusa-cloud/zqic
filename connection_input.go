@@ -225,12 +225,14 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 		if st.ReliableSizeKnown && f.Offset > st.ReliableSize {
 			break // reliable size increases are ignored
 		}
+		c.releaseReadSuffix(st, f.Offset)
 		st.FinalSize = f.FinalSize
 		st.ReliableSize = f.Offset // Offset carries ReliableSize
 		st.ReliableSizeKnown = true
 		st.ResetErrorKnown = true
 		st.ResetErrorCode = f.ErrorCode
 		if st.RecvState < StreamRecvSizeKnown {
+			c.Scheduler.removeStreamGrant(st)
 			st.RecvState = StreamRecvSizeKnown
 		}
 		c.deliverStreamData(sid, st)
@@ -244,19 +246,33 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 		if st == nil || st.stopReceived {
 			return
 		}
+		// OnStream can spend connection credit on a reply immediately.
+		notify := st.unannounced && c.admitStream(st)
 		st.stopReceived = true
 		c.resetSend(st, f.ErrorCode)
+		if notify && !c.notifyStream(st) {
+			return
+		}
 		if c.handler != nil && !st.h3Rejected {
 			c.handler.OnStopSending(&c.State, StreamID(f.StreamID), f.ErrorCode)
 		}
 
 	case f.Type == FrameMaxData:
-		c.SendFlowCtrl.Update(max(c.SendFlowCtrl.MaxData(), f.MaxData))
+		if f.MaxData > c.SendFlowCtrl.MaxData() {
+			c.SendFlowCtrl.Update(f.MaxData)
+			r := c.Scheduler.recovery
+			r.retireReport(&r.dataReport)
+		}
 
 	case f.Type == FrameMaxStreamData:
 		if st := c.sendControlStream(StreamID(f.StreamID)); st != nil {
-			st.SendMaxData = max(st.SendMaxData, f.MaxStreamData)
-			st.SendMaxDataKnown = true
+			prior := st.SendMaxData
+			c.raiseSendLimit(st, f.MaxStreamData)
+			// Closing in OnStream declines an unused grant. Keep any grant
+			// the callback spent or superseded before closing.
+			if !c.introduceStream(st) && st.SendCredit <= prior && st.SendMaxData == f.MaxStreamData {
+				st.SendMaxData = max(prior, c.initialSendLimit(st.ID))
+			}
 		}
 
 	case f.Type == FrameConnectionClose || f.Type == FrameApplicationClose:
@@ -389,21 +405,12 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 			}
 		}
 
-	case f.Type == FrameMaxStreamsBidi:
-		// RFC 9000 §19.11: peer raises bidirectional stream limit.
+	case f.Type == FrameMaxStreamsBidi || f.Type == FrameMaxStreamsUni:
 		if f.StreamID > MaxStreamsLimit {
 			c.closeWithTransportError(FrameEncodingError)
 			return
 		}
-		c.Streams.SetMaxBidi(f.StreamID)
-
-	case f.Type == FrameMaxStreamsUni:
-		// RFC 9000 §19.11: peer raises unidirectional stream limit.
-		if f.StreamID > MaxStreamsLimit {
-			c.closeWithTransportError(FrameEncodingError)
-			return
-		}
-		c.Streams.SetMaxUni(f.StreamID)
+		c.Streams.raiseLimit(StreamType(f.Type-FrameMaxStreamsBidi), f.StreamID)
 
 	case f.Type == FrameStreamsBlockedBidi || f.Type == FrameStreamsBlockedUni:
 		// A blocked report can request more streams at the issued limit.
@@ -411,14 +418,10 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 			c.closeWithTransportError(FrameEncodingError)
 			return
 		}
-		if f.StreamID == MaxStreamsLimit {
-			return
-		}
-		limit := min(f.StreamID+16, MaxStreamsLimit)
-		if f.Type == FrameStreamsBlockedBidi && f.StreamID == c.localMaxStreamsBidi {
-			c.Scheduler.EnqueueMaxStreamsBidi(limit)
-		} else if f.Type == FrameStreamsBlockedUni && f.StreamID == c.localMaxStreamsUni {
-			c.Scheduler.EnqueueMaxStreamsUni(limit)
+		kind := StreamType(f.Type - FrameStreamsBlockedBidi)
+		g := &c.Scheduler.maxStreams[kind]
+		if !g.managed && f.StreamID == c.localMaxStreams[kind] && f.StreamID < MaxStreamsLimit {
+			g.enqueue(min(f.StreamID+16, MaxStreamsLimit))
 		}
 
 	case f.Type == FrameDataBlocked:

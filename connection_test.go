@@ -14,6 +14,7 @@ import (
 
 type testHandler struct {
 	connClosed      bool
+	onStream        func(zqic.StreamID)
 	streamData      []byte
 	streamFin       bool
 	datagramData    []byte
@@ -25,8 +26,12 @@ type testHandler struct {
 	closeCode       uint64
 }
 
-func (h *testHandler) OnConnection(_ *zqic.ConnState)              {}
-func (h *testHandler) OnStream(_ *zqic.ConnState, _ zqic.StreamID) {}
+func (h *testHandler) OnConnection(_ *zqic.ConnState) {}
+func (h *testHandler) OnStream(_ *zqic.ConnState, id zqic.StreamID) {
+	if h.onStream != nil {
+		h.onStream(id)
+	}
+}
 func (h *testHandler) OnStreamData(_ *zqic.ConnState, _ zqic.StreamID, data []byte, fin bool) {
 	h.streamData = append(h.streamData, data...)
 	h.streamFin = fin

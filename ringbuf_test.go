@@ -7,6 +7,7 @@ package zqic_test
 import (
 	"bytes"
 	"errors"
+	"strconv"
 	"testing"
 
 	"code.hybscloud.com/iox"
@@ -234,13 +235,26 @@ func TestRingBufferOverlapConflict(t *testing.T) {
 	if got := string(rb.Peek()); got != "hello" {
 		t.Fatalf("conflicting overlap changed data to %q", got)
 	}
+	if err := rb.Insert(7, []byte("z")); err != nil {
+		t.Fatal(err)
+	}
+	if err := rb.Insert(4, []byte("Xab")); err != zqic.ErrOverlap {
+		t.Fatal("conflict before gap", err)
+	}
+	if got := string(rb.Peek()); got != "hello" {
+		t.Fatalf("rejected insert filled the gap: %q", got)
+	}
+	if err := rb.Insert(4, []byte("ocd")); err != nil || string(rb.Peek()) != "hellocdz" {
+		t.Fatal("repair after conflict", err)
+	}
 }
 
 func TestRingBufferOutOfWindow(t *testing.T) {
 	rb := zqic.NewRingBuffer(16)
-	err := rb.Insert(20, []byte("too far"))
-	if err == nil {
-		t.Fatal("expected out of window error")
+	for _, offset := range []uint64{20, ^uint64(0)} {
+		if err := rb.Insert(offset, []byte("too far")); err != zqic.ErrOutOfWindow {
+			t.Fatalf("offset %d: %v", offset, err)
+		}
 	}
 }
 
@@ -429,20 +443,33 @@ func TestRingBufferPanicZero(t *testing.T) {
 }
 
 func TestGapSetRemoveSplitAtMaxGaps(t *testing.T) {
-	var g zqic.GapSet
-	// Fill to capacity
-	for i := 0; i < 8; i++ {
-		off := uint64(i * 20)
-		g.Add(off, off+10)
+	// One received byte followed by three missing bytes, eight times.
+	var full zqic.GapSet
+	for i := uint64(0); i < 32; i += 4 {
+		if err := full.Add(i+1, i+4); err != nil {
+			t.Fatal(err)
+		}
 	}
-	if err := g.Remove(2, 5); !errors.Is(err, zqic.ErrGapOverflow) {
-		t.Fatalf("expected ErrGapOverflow, got %v", err)
-	}
-	if g.Len() != 8 {
-		t.Fatalf("len=%d, want 8", g.Len())
-	}
-	if gap := g.Get(0); gap.Start != 0 || gap.End != 10 {
-		t.Fatalf("gap0=[%d,%d), want [0,10)", gap.Start, gap.End)
+	for lo := uint64(0); lo < 32; lo++ {
+		for hi := lo + 1; hi <= 33; hi++ {
+			g := full
+			err := g.Remove(lo, hi)
+			if lo%4 == 2 && hi == lo+1 {
+				if err != zqic.ErrGapOverflow || g != full {
+					t.Fatalf("split at %d: err=%v, changed=%t", lo, err, g != full)
+				}
+				continue
+			}
+			if err != nil {
+				t.Fatalf("remove [%d,%d): %v", lo, hi, err)
+			}
+			for i := range uint64(33) {
+				want := i%4 != 0 && (i < lo || i >= hi)
+				if g.Contains(i) != want {
+					t.Fatalf("remove [%d,%d): missing at %d, want %t", lo, hi, i, want)
+				}
+			}
+		}
 	}
 }
 
@@ -468,6 +495,107 @@ func TestRingBufferGapSplitOverflowDoesNotExposeMissingSuffix(t *testing.T) {
 	}
 	if got := string(rb.Peek()); got != "ab" {
 		t.Fatalf("peek=%q, want %q", got, "ab")
+	}
+}
+
+// Keep a flat history at absolute offsets, including every prior ring turn.
+func TestStreamReassemblyAcrossTurns(t *testing.T) {
+	for _, n := range []int{32, 64, 128, 256, 4096} {
+		t.Run(strconv.Itoa(n), func(t *testing.T) {
+			r := zqic.NewStream(0, n).RecvRing
+			data := make([]byte, n+16*(n+5))
+			for i := range data {
+				data[i] = byte(i + i/n)
+			}
+			seen := make([]bool, len(data))
+			read, high := 0, 0
+			check := func() {
+				t.Helper()
+				end := read
+				for end < high && seen[end] {
+					end++
+				}
+				a, b := r.PeekVec()
+				want := data[read:end]
+				if r.ReadOffset() != uint64(read) || r.WriteOffset() != uint64(high) ||
+					r.Available() != len(want) || !bytes.Equal(r.Peek(), want) ||
+					len(a)+len(b) != len(want) || !bytes.Equal(a, want[:len(a)]) || !bytes.Equal(b, want[len(a):]) {
+					t.Fatalf("read %d..%d of %d, want %d..%d of %d", r.ReadOffset(), r.ReadOffset()+uint64(r.Available()), r.WriteOffset(), read, end, high)
+				}
+			}
+			put := func(lo, hi int) {
+				t.Helper()
+				if err := r.Insert(uint64(lo), data[lo:hi]); err != nil {
+					t.Fatalf("insert [%d,%d) at %d: %v", lo, hi, read, err)
+				}
+				for i := lo; i < hi; i++ {
+					seen[i] = true
+				}
+				high = max(high, hi)
+				check()
+			}
+			take := func(count int) {
+				t.Helper()
+				r.Advance(uint64(count))
+				read += count
+				check()
+			}
+			put(0, n-11)
+			take(n - 11)
+			for turn := range 16 {
+				base := read
+				for i := 3; i <= 17; i += 2 {
+					put(base+i, base+i+1)
+				}
+				// The ninth gap alternates between a split and a jump.
+				if turn%2 == 0 {
+					put(base+1, base+2)
+				}
+				put(base+n-1, base+n)
+				if turn%4 < 2 {
+					// Leave the leading gaps open while replaying a resident
+					// suffix, then repair several holes with that same suffix.
+					put(base+18, base+n)
+					put(base+18, base+n)
+					put(base+9, base+n)
+				}
+				put(base, base+5)
+				take(5)
+				// A matching prefix followed by one new byte.
+				put(base+n-1, base+n+1)
+				put(base+n+4, base+n+5)
+				// A conflict in the last slot must leave all earlier holes open.
+				bad := bytes.Clone(data[read:high])
+				bad[len(bad)-1] ^= 1
+				if err := r.Insert(uint64(read), bad); err != zqic.ErrOverlap {
+					t.Fatal("late conflict", err)
+				}
+				check()
+				put(read+1, high-1)
+				put(read, high)
+				put(read, high)
+				take(n)
+			}
+		})
+	}
+}
+
+func TestStreamReassemblyAllocs(t *testing.T) {
+	r := zqic.NewStream(0, 256).RecvRing
+	var data [253]byte
+	if allocs := testing.AllocsPerRun(100, func() {
+		base := r.ReadOffset()
+		for i := 1; i < len(data); i += 2 {
+			if err := r.Insert(base+uint64(i), data[i:i+1]); err != nil {
+				t.Fatal(err)
+			}
+		}
+		if err := r.Insert(base, data[:]); err != nil || r.Available() != len(data) {
+			t.Fatal("repair", err)
+		}
+		r.Advance(uint64(len(data)))
+	}); allocs != 0 {
+		t.Fatalf("reassembly allocated %v times per turn", allocs)
 	}
 }
 

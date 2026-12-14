@@ -117,60 +117,43 @@ func (g *GapSet) Remove(start, end uint64) error {
 		return nil
 	}
 
-	next := *g
-	if err := next.remove(start, end); err != nil {
-		return err
+	i := 0
+	for i < g.len && g.gaps[i].End <= start {
+		i++
 	}
-	*g = next
-	return nil
-}
-
-func (g *GapSet) remove(start, end uint64) error {
-	if start >= end {
+	if i == g.len || g.gaps[i].Start >= end {
 		return nil
 	}
 
-	i := 0
-	for i < g.len {
-		gap := g.gaps[i]
-
-		if gap.End <= start || gap.Start >= end {
-			i++
-			continue
-		}
-
-		if start <= gap.Start && end >= gap.End {
-			// Entire gap covered — remove it.
-			copy(g.gaps[i:], g.gaps[i+1:g.len])
-			g.len--
-			continue
-		}
-
-		if start <= gap.Start {
-			// Trim from left.
-			g.gaps[i].Start = end
-			i++
-			continue
-		}
-
-		if end >= gap.End {
-			// Trim from right.
+	// Only a range strictly inside the first intersecting gap can grow
+	// the table. Check it before any mutation so overflow leaves it intact.
+	if gap := g.gaps[i]; gap.Start < start {
+		if end < gap.End {
+			if g.len == maxGaps {
+				return ErrGapOverflow
+			}
+			copy(g.gaps[i+2:], g.gaps[i+1:g.len])
+			g.gaps[i+1] = Gap{end, gap.End}
 			g.gaps[i].End = start
-			i++
-			continue
+			g.len++
+			return nil
 		}
-
-		// Split: received data is in the middle of a gap.
-		if g.len >= maxGaps {
-			return ErrGapOverflow
-		}
-		copy(g.gaps[i+2:], g.gaps[i+1:g.len])
-		g.gaps[i+1] = Gap{end, gap.End}
 		g.gaps[i].End = start
-		g.len++
-		i += 2
+		i++
 	}
 
+	// Drop all covered gaps in one move, keeping any right fragment.
+	j := i
+	for j < g.len && g.gaps[j].End <= end {
+		j++
+	}
+	if j < g.len && g.gaps[j].Start < end {
+		g.gaps[j].Start = end
+	}
+	if j != i {
+		copy(g.gaps[i:], g.gaps[j:g.len])
+		g.len -= j - i
+	}
 	return nil
 }
 

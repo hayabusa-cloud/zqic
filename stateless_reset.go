@@ -18,37 +18,74 @@ const minStatelessResetSize = 21
 // same bound as endpointPaths. Sequence plus one leaves zero for an empty cell.
 // Retired IDs cease to match immediately, including across CID set compaction.
 type resetHistory struct {
-	paths  [3]resetPath
-	recent uint64
+	paths [3]resetPath
+}
+
+// Keep candidates in registration order. A retiring route already owns
+// its entry, so it can leave without searching or shifting its peers.
+type resetPaths struct {
+	first, last *resetPath
 }
 
 type resetPath struct {
-	flight  *ApplicationFlight
-	peer    netip.AddrPort
-	last    uint64
-	used    [8]uint64
-	pending uint64
-	heard   bool
-	arrival time.Time
+	prev, next *resetPath
+	flight     *ApplicationFlight
+	peer       netip.AddrPort
+	used       [8]uint64
+	pending    uint64
+	heard      bool
+	rank       uint8 // zero for unused, len(paths) for most recently used
+	arrival    time.Time
 }
 
 func (p *resetPath) link(e *Endpoint) {
 	if e.resetPeers == nil {
-		e.resetPeers = make(map[netip.AddrPort][]*resetPath)
+		e.resetPeers = make(map[netip.AddrPort]resetPaths)
 	}
-	e.resetPeers[p.peer] = append(e.resetPeers[p.peer], p)
+	paths := e.resetPeers[p.peer]
+	p.prev = paths.last
+	if p.prev == nil {
+		paths.first = p
+	} else {
+		p.prev.next = p
+	}
+	paths.last = p
+	e.resetPeers[p.peer] = paths
 }
 
 func (p *resetPath) unlink(e *Endpoint) {
 	paths := e.resetPeers[p.peer]
-	if i := slices.Index(paths, p); i >= 0 {
-		paths = slices.Delete(paths, i, i+1)
-		if len(paths) == 0 {
-			delete(e.resetPeers, p.peer)
-		} else {
-			e.resetPeers[p.peer] = paths
-		}
+	if p.prev == nil {
+		paths.first = p.next
+	} else {
+		p.prev.next = p.next
 	}
+	if p.next == nil {
+		paths.last = p.prev
+	} else {
+		p.next.prev = p.prev
+	}
+	p.prev, p.next = nil, nil
+	if paths.first == nil {
+		delete(e.resetPeers, p.peer)
+	} else {
+		e.resetPeers[p.peer] = paths
+	}
+}
+
+// Only relative order affects eviction. Keep the cells in place because
+// both the peer list and a published send can hold their addresses.
+func (r *resetHistory) touch(p *resetPath) *resetPath {
+	const newest = uint8(len(r.paths))
+	if p.rank != newest {
+		for i := range r.paths {
+			if r.paths[i].rank > p.rank {
+				r.paths[i].rank--
+			}
+		}
+		p.rank = newest
+	}
+	return p
 }
 
 func (f *ApplicationFlight) resetPath(peer netip.AddrPort) *resetPath {
@@ -56,15 +93,13 @@ func (f *ApplicationFlight) resetPath(peer netip.AddrPort) *resetPath {
 		f.resets = new(resetHistory)
 	}
 	r := f.resets
-	r.recent++
 	oldest := &r.paths[0]
 	for i := range r.paths {
 		p := &r.paths[i]
 		if p.flight != nil && p.peer == peer {
-			p.last = r.recent
-			return p
+			return r.touch(p)
 		}
-		if p.last < oldest.last {
+		if p.rank < oldest.rank {
 			oldest = p
 		}
 	}
@@ -72,11 +107,11 @@ func (f *ApplicationFlight) resetPath(peer netip.AddrPort) *resetPath {
 	if oldest.flight != nil && e != nil {
 		oldest.unlink(e)
 	}
-	*oldest = resetPath{flight: f, peer: peer, last: r.recent}
+	*oldest = resetPath{flight: f, peer: peer}
 	if e != nil {
 		oldest.link(e)
 	}
-	return oldest
+	return r.touch(oldest)
 }
 
 func (f *ApplicationFlight) resetID(cid ConnID) *connIDEntry {
@@ -201,7 +236,7 @@ func (e *Endpoint) detectReset(wire []byte, peer netip.AddrPort, now time.Time) 
 	if len(wire) >= minStatelessResetSize && len(e.resetPeers) != 0 {
 		peer = netip.AddrPortFrom(peer.Addr().Unmap(), peer.Port())
 		token := wire[len(wire)-16:]
-		for _, p := range e.resetPeers[peer] {
+		for p := e.resetPeers[peer].first; p != nil; p = p.next {
 			ref := p.flight.conn.route
 			if p.match(token, now) {
 				return ref, ErrStatelessReset

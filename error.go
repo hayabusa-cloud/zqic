@@ -73,5 +73,8 @@ var (
 	ErrH3SettingsReserved  = errors.New("zqic: reserved HTTP/2 setting in HTTP/3 SETTINGS")
 )
 
+// ErrReliableResetUnsupported means the peer did not advertise support for RESET_STREAM_AT.
+var ErrReliableResetUnsupported = errors.New("zqic: peer did not enable reliable stream reset")
+
 var errCIDSequenceConflict = errors.New("zqic: connection ID sequence conflict")
 var errCIDEntropy = errors.New("zqic: connection ID issuer needs an entropy source")

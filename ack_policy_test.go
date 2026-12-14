@@ -6,6 +6,7 @@ package zqic_test
 
 import (
 	"math/rand/v2"
+	"slices"
 	"testing"
 	"time"
 
@@ -192,6 +193,93 @@ func TestConnACKDelayFromZeroTime(t *testing.T) {
 	pf, err := f.ParsedFrameChecked()
 	if err != nil || !pf.HasAckFrame || pf.AckFrameValue.AckDelay != 25_000>>3 {
 		t.Fatalf("ACK delay=%d err=%v", pf.AckFrameValue.AckDelay, err)
+	}
+}
+
+func TestAckManagerReceiveFloor(t *testing.T) {
+	// The same 32 runs can result with or without a discarded prefix.
+	for _, evicted := range []bool{true, false} {
+		for _, bridge := range []bool{false, true} {
+			am := zqic.NewAckManager()
+			state := zqic.NewPNState()
+			now := time.Unix(1, 0)
+			check := func(pn int64, fresh bool) {
+				t.Helper()
+				got := state.RecordRecv(pn)
+				am.OnPacketReceived(pn, true, now)
+				af := am.AckFrame(0)
+				if got != fresh || (am.Pending() == 1) != fresh || zqic.AckContains(&af, pn) != fresh {
+					t.Fatalf("evicted=%t bridge=%t pn=%d want fresh=%t, admitted=%t pending=%d ranges=%v",
+						evicted, bridge, pn, fresh, got, am.Pending(), af.RangesView())
+				}
+				am.ACKSent(now)
+			}
+			if evicted {
+				check(0, true)
+				check(1, true)
+			}
+			for pn := int64(4); pn <= 66; pn += 2 {
+				check(pn, true)
+			}
+			check(2, false) // isolated below a full table
+			if bridge {
+				check(5, true) // release a slot
+			} else {
+				check(3, true) // extend the bottom run
+			}
+			check(2, true)
+			check(1, !evicted)
+			check(0, !evicted)
+			check(-1, false)
+			check(zqic.MaxVarint+1, false)
+			check(zqic.MaxVarint, true)
+		}
+	}
+}
+
+func TestAckManagerBoundedHistory(t *testing.T) {
+	for seed := range uint64(16) {
+		am := zqic.NewAckManager()
+		state := zqic.NewPNState()
+		rng := rand.New(rand.NewPCG(seed, 1))
+		var seen [192]bool
+		var runs []zqic.ResolvedRange
+		floor := 0
+		for step, p := range append(rng.Perm(len(seen)), rng.Perm(len(seen))...) {
+			// Rebuild the ACK from individual packets, highest first.
+			fresh := p >= floor && !seen[p]
+			if fresh {
+				seen[p] = true
+				runs = runs[:0]
+				for i := len(seen) - 1; i >= 0; i-- {
+					if !seen[i] {
+						continue
+					}
+					hi := i
+					for i > 0 && seen[i-1] {
+						i--
+					}
+					if len(runs) == 32 {
+						fresh = p > hi
+						if fresh {
+							floor = hi + 1
+						}
+						clear(seen[:hi+1])
+						break
+					}
+					runs = append(runs, zqic.ResolvedRange{Smallest: int64(i), Largest: int64(hi)})
+				}
+			}
+			now := time.Unix(1, int64(step))
+			got := state.RecordRecv(int64(p))
+			am.OnPacketReceived(int64(p), true, now)
+			af := am.AckFrame(0)
+			if got != fresh || (am.Pending() == 1) != fresh || state.LargestRecv != runs[0].Largest || !slices.Equal(af.RangesView(), runs) {
+				t.Fatalf("seed=%d step=%d pn=%d want fresh=%t ranges=%v, admitted=%t pending=%d ranges=%v",
+					seed, step, p, fresh, runs, got, am.Pending(), af.RangesView())
+			}
+			am.ACKSent(now)
+		}
 	}
 }
 

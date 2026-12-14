@@ -82,6 +82,48 @@ func appStream(id, off uint64, s string, fin bool) []byte {
 	return p.Bytes()
 }
 
+func TestApplicationACKAcrossEviction(t *testing.T) {
+	f := routedFlight(t, zqic.ClientRole, "cl", "sv", 0, nil)
+	peer := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+	at := time.Unix(1, 0)
+	receive := func(pn int64, frame byte, ms int) {
+		t.Helper()
+		if err := f.Receive(pn, []byte{frame}, at.Add(time.Duration(ms)*time.Millisecond)); err != nil {
+			t.Fatal(pn, err)
+		}
+	}
+	for pn := int64(0); pn < 64; pn += 2 {
+		receive(pn, byte(zqic.FramePing), 0)
+	}
+	var buf [1200]byte
+	first := at.Add(time.Millisecond)
+	draft, wire := appPrepare(t, f, buf[:], first)
+	attempt := appPublish(t, draft, first)
+	// Evict 0 with a non-eliciting packet while its ACK is in flight.
+	// Neither a duplicate nor a lower packet changes the new delay origin.
+	receive(64, byte(zqic.FramePadding), 2)
+	receive(64, byte(zqic.FramePadding), 3)
+	receive(1, byte(zqic.FramePing), 4)
+	receive(0, byte(zqic.FramePing), 5)
+	if p := decodePortPacket(t, wire, peer, first); p.largestACK != 62 || p.smallestACK != 0 || p.ackDelay != 1000>>3 {
+		t.Fatal("sealed ACK", p)
+	}
+	appSent(t, attempt, len(wire))
+
+	now := at.Add(6 * time.Millisecond)
+	if due, ok := f.NextDeadline(now); !ok || !due.Equal(now) {
+		t.Fatal("successor ACK deadline", due, ok)
+	}
+	draft, wire = appPrepare(t, f, buf[:], now)
+	if p := decodePortPacket(t, wire, peer, now); p.largestACK != 64 || p.smallestACK != 1 || p.ackDelay != 4000>>3 {
+		t.Fatal("successor ACK", p)
+	}
+	appSent(t, appPublish(t, draft, now), len(wire))
+	if due, ok := f.NextDeadline(now); ok {
+		t.Fatal("unexpected deadline after ACK", due)
+	}
+}
+
 func TestApplicationBothRoles(t *testing.T) {
 	at := time.Unix(100, 0)
 	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
@@ -355,6 +397,81 @@ func TestApplicationHandshakeHandoff(t *testing.T) {
 	}
 }
 
+func TestApplicationTerminalStreamGrants(t *testing.T) {
+	cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil)
+	cfg.OnReadable = func(zqic.StreamReader) {}
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+	now := time.Unix(149, 0)
+	var wire [1200]byte
+	send := func(bidi, uni uint64) int64 {
+		t.Helper()
+		p, data := appPrepare(t, f, wire[:], now)
+		pn, frames := stopFrames(t, keys, data, now)
+		var gotBidi, gotUni uint64
+		for _, fr := range frames {
+			switch fr.Type {
+			case zqic.FrameMaxStreamsBidi:
+				gotBidi = fr.StreamID
+			case zqic.FrameMaxStreamsUni:
+				gotUni = fr.StreamID
+			}
+		}
+		if gotBidi != bidi || gotUni != uni {
+			t.Fatalf("MAX_STREAMS (%d,%d), want (%d,%d)", gotBidi, gotUni, bidi, uni)
+		}
+		appSent(t, appPublish(t, p, now), len(data))
+		return pn
+	}
+
+	// The first two requests differ only in when their last byte is read.
+	in := zqic.NewPacketBuilder(wire[:], len(wire))
+	in.WriteStream(1, 0, []byte("a"), true)
+	in.WriteStream(5, 0, []byte("b"), true)
+	in.WriteStream(9, 0, nil, true)
+	in.WriteStream(3, 0, nil, true)
+	in.WriteStream(7, 0, []byte("c"), true)
+	if err := f.Receive(0, in.Bytes(), now); err != nil {
+		t.Fatal(err)
+	}
+	a, _ := f.StreamReader(1)
+	b, _ := f.StreamReader(5)
+	if a.Consume(1) != nil || f.StopRead(7, 0) != nil {
+		t.Fatal("settling reads")
+	}
+	w, err := f.StreamWriter(1)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := w.Write([]byte("reply")); err != nil || w.CloseWrite() != nil {
+		t.Fatal("writing response", err)
+	}
+	// Two copies of FIN in the same ACK batch still return exactly one slot.
+	if !f.SendStream(5, 0, nil, true) || !f.SendStream(9, 0, nil, true) || !f.SendStream(9, 0, nil, true) {
+		t.Fatal("response FIN")
+	}
+	pn := send(0, 6)
+	now = now.Add(10 * time.Millisecond)
+	if err := f.Receive(1, appSingleACK(wire[:], pn), now); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := f.StreamReader(1); err != nil {
+		t.Fatal("retired before output", err)
+	}
+	send(6, 0)
+	if _, err := f.StreamReader(1); err != zqic.ErrInvalidTransition {
+		t.Fatal("terminal stream still active", err)
+	}
+	if err := b.Consume(1); err != nil {
+		t.Fatal(err)
+	}
+	now = now.Add(time.Millisecond) // allow the previous grant's pacing interval
+	send(7, 0)
+}
+
 func TestApplicationBlockedReportAcrossGrant(t *testing.T) {
 	for _, sent := range []bool{false, true} {
 		local := appParams()
@@ -467,6 +584,81 @@ func fillApplicationReceipts(t *testing.T, f *zqic.ApplicationFlight, buf []byte
 		total += len(w)
 	}
 	return total
+}
+
+func TestApplicationProbePayload(t *testing.T) {
+	for _, mode := range []string{"fresh", "ACK", "stream order"} {
+		t.Run(mode, func(t *testing.T) {
+			f := appFlight(t, zqic.ServerRole, appParams(), appParams(), nil)
+			keys := appConfig(t, zqic.ClientRole, appParams(), appParams(), nil).Keys
+			now := time.Unix(400, 0)
+			var wire, scratch [1200]byte
+			original := func(data string) uint64 {
+				t.Helper()
+				st, err := f.OpenUniStream()
+				if err != nil || !f.SendStream(st.ID, 0, []byte(data), true) {
+					t.Fatal("original stream", err)
+				}
+				numberedWriterPacket(t, f, keys, len(wire), now)
+				return uint64(st.ID)
+			}
+			timeout := func() {
+				t.Helper()
+				due, ok := f.NextDeadline(now)
+				if !ok || !due.After(now) {
+					t.Fatal("missing probe deadline", due)
+				}
+				now = due
+			}
+			send := func(limit int) zqic.Frame {
+				t.Helper()
+				p, packet := appPrepare(t, f, wire[:limit], now)
+				body, _, err := keys.OpenTo(scratch[:], packet, 1, now, time.Second)
+				if err != nil {
+					t.Fatal(err)
+				}
+				frames := decodedFrames(t, body)
+				if len(frames) != 1 {
+					t.Fatalf("expected one frame, payload %x", body)
+				}
+				appSent(t, appPublish(t, p, now), len(packet))
+				return frames[0]
+			}
+			const overhead = 21 // short header and authentication tag
+			switch mode {
+			case "fresh":
+				original("first")
+				timeout()
+				if err := f.QueueDatagram([]byte("new")); err != nil {
+					t.Fatal(err)
+				}
+				if fr := send(overhead + 1 + len("new")); fr.Type != zqic.FrameDatagram || string(fr.Data) != "new" {
+					t.Fatal("probe displaced new data", fr.Type, string(fr.Data))
+				}
+			case "ACK":
+				numberedWriterPacket(t, f, keys, len(wire), now) // HANDSHAKE_DONE
+				timeout()
+				for pn := range int64(2) {
+					if err := f.Receive(pn, []byte{byte(zqic.FramePing)}, now); err != nil {
+						t.Fatal(err)
+					}
+				}
+				// The ACK alone would fill the probe.
+				if send(overhead+5).Type != zqic.FramePing || send(overhead+5).Type != zqic.FrameACK {
+					t.Fatal("expected an eliciting probe followed by the deferred ACK")
+				}
+			case "stream order":
+				first, second := original("first"), original("")
+				for _, want := range []writerFrame{{first, 0, "first", true}, {second, 0, "", true}} {
+					timeout()
+					_, got := numberedWriterPacket(t, f, keys, len(wire), now)
+					if len(got) != 1 || got[0] != want {
+						t.Fatalf("probe carried %v, want %v", got, want)
+					}
+				}
+			}
+		})
+	}
 }
 
 func TestApplicationProbeWithFullHistory(t *testing.T) {
@@ -713,6 +905,55 @@ func TestApplicationLossReopensOnlyReliableInformation(t *testing.T) {
 	appSent(t, a, len(w))
 	if f.BytesInFlight() != before+len(w) || st.SendState != zqic.StreamSendDataRecvd {
 		t.Fatal("replacement charge or FIN", before, f.BytesInFlight(), st.SendState)
+	}
+}
+
+func TestApplicationRepeatedStreamBeforeSubmission(t *testing.T) {
+	for _, phase := range []string{"queued", "prepared", "unrelated"} {
+		t.Run(phase, func(t *testing.T) {
+			f := appFlight(t, zqic.ClientRole, appParams(), appParams(), nil)
+			st, err := f.OpenStream()
+			if err != nil || !f.SendStream(st.ID, 0, []byte("last"), true) {
+				t.Fatal("first FIN", err)
+			}
+			now := time.Unix(701, 0)
+			keys := appConfig(t, zqic.ServerRole, appParams(), appParams(), nil).Keys
+			original, _ := numberedWriterPacket(t, f, keys, 1200, now)
+			if phase != "unrelated" && !f.SendStream(st.ID, 0, []byte("last"), true) {
+				t.Fatal("repeat FIN while awaiting its ACK")
+			}
+			other, err := f.OpenUniStream()
+			if err != nil || !f.SendStream(other.ID, 0, []byte("keep"), true) {
+				t.Fatal("sibling", err)
+			}
+			var wire [1200]byte
+			var p zqic.PreparedDatagram
+			var data []byte
+			if phase != "queued" {
+				p, data = appPrepare(t, f, wire[:], now)
+			}
+			var ack [16]byte
+			if err := f.Receive(0, appSingleACK(ack[:], original), now); err != nil ||
+				st.SendState != zqic.StreamSendDataRecvd || st.IsTerminal() {
+				t.Fatal("send half completion", err, st.SendState)
+			}
+			if phase == "prepared" && (p.Eligible() || p.Abandon() != nil) {
+				t.Fatal("repeated FIN remained eligible")
+			}
+			if phase == "unrelated" {
+				if !p.Eligible() {
+					t.Fatal("unrelated ACK revoked sibling")
+				}
+			} else {
+				p, data = appPrepare(t, f, wire[:], now)
+			}
+			_, frames := stopFrames(t, keys, data, now)
+			if len(frames) != 1 || !frames[0].Type.IsStream() || frames[0].StreamID != uint64(other.ID) ||
+				string(frames[0].Data) != "keep" || !frames[0].Fin {
+				t.Fatal("expected only the sibling", frames)
+			}
+			appSent(t, appPublish(t, p, now), len(data))
+		})
 	}
 }
 

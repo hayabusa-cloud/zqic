@@ -7,6 +7,7 @@ package zqic_test
 import (
 	"errors"
 	"net/netip"
+	"slices"
 	"testing"
 	"time"
 
@@ -274,6 +275,208 @@ func TestEndpointTurnAcrossVacantSlots(t *testing.T) {
 	send(refs[0])
 }
 
+func TestEndpointFeedbackWithdrawal(t *testing.T) {
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 2, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	now := time.Unix(100, 0)
+	var buf [1200]byte
+	quiet := func(at time.Time) {
+		t.Helper()
+		for range 2 {
+			if _, err := ep.Prepare(buf[:], at); err != iox.ErrWouldBlock {
+				t.Fatal("unexpected packet", err)
+			}
+		}
+	}
+	var refs []zqic.ConnRef
+	for _, id := range []string{"aa", "bb"} {
+		f := routedFlight(t, zqic.ClientRole, id, "xx", 0, nil)
+		r, err := ep.Adopt(endpointPath(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, r)
+		if err := f.Receive(0, []byte{byte(zqic.FrameHandshakeDone)}, now); err != nil {
+			t.Fatal(err)
+		}
+	}
+	quiet(now)
+	ack, armed := ep.Service(now, true)
+	if !armed || !ack.After(now) {
+		t.Fatal("missing delayed ACK", ack, armed)
+	}
+	if err := refs[0].Abort(zqic.ErrIdleTimeout); err != nil {
+		t.Fatal(err)
+	}
+	if _, err := ep.Adopt(endpointPath(), routedFlight(t, zqic.ClientRole, "aa", "xx", 0, nil)); err != nil {
+		t.Fatal(err)
+	}
+	// New local output carries the surviving ACK ahead of its timer.
+	f, _ := refs[1].Flight()
+	if err := f.QueueDatagram([]byte("ready")); err != nil {
+		t.Fatal(err)
+	}
+	out, err := ep.Prepare(buf[:], now)
+	if err != nil || out.Conn != refs[1] {
+		t.Fatal("local wake", out.Conn, err)
+	}
+	appSent(t, appPublish(t, out.PreparedDatagram, now), out.Size)
+	quiet(now)
+	probe, armed := ep.Service(now, false)
+	if !armed || !probe.After(ack) {
+		t.Fatal("missing recovery deadline", probe, armed)
+	}
+	if at, ok := ep.Service(ack, true); !ok || !at.Equal(probe) {
+		t.Fatal("obsolete ACK timer", at, ok)
+	}
+	// A receipt delivered before service at the probe deadline cancels
+	// recovery. Neither the replacement nor its sibling owes a packet.
+	if err := f.Receive(1, appSingleACK(buf[:], 0), probe); err != nil {
+		t.Fatal(err)
+	}
+	quiet(probe)
+	if at, ok := ep.Service(probe, true); ok || f.BytesInFlight() != 0 {
+		t.Fatal("obsolete probe", at, ok, f.BytesInFlight())
+	}
+}
+
+func TestEndpointIdleWithdrawal(t *testing.T) {
+	ep, err := zqic.NewEndpoint(zqic.EndpointConfig{Capacity: 7, LocalCIDLength: 2})
+	if err != nil {
+		t.Fatal(err)
+	}
+	start := time.Unix(100, 0)
+	var refs []zqic.ConnRef
+	var closed []int
+	for i, seconds := range []uint64{0, 9, 7, 5, 7, 6, 7} {
+		h := &closeObserver{notify: func(zqic.ConnState, uint64, []byte) {
+			closed = append(closed, i)
+		}}
+		f := routedFlight(t, zqic.ClientRole, string([]byte{'a', byte('0' + i)}), "xx", 1000*seconds, h)
+		r, err := ep.Adopt(endpointPath(), f)
+		if err != nil {
+			t.Fatal(err)
+		}
+		refs = append(refs, r)
+	}
+	var buf [1200]byte
+	check := func(now time.Time, seconds int) {
+		t.Helper()
+		if _, err := ep.Prepare(buf[:], now); err != iox.ErrWouldBlock {
+			t.Fatal("dry turn", err)
+		}
+		for _, writable := range []bool{false, true} {
+			at, ok := ep.Service(now, writable)
+			if ok != (seconds != 0) || ok && !at.Equal(start.Add(time.Duration(seconds)*time.Second)) {
+				t.Fatalf("writable %t: alarm %v, %t, want +%ds", writable, at, ok, seconds)
+			}
+		}
+	}
+	check(start, 5)
+	if err := refs[3].Abort(zqic.ErrIdleTimeout); err != nil {
+		t.Fatal(err)
+	}
+	check(start, 6)
+	f, _ := refs[5].Flight()
+	if err := f.Receive(0, []byte{0}, start.Add(4*time.Second)); err != nil {
+		t.Fatal(err)
+	}
+	check(start.Add(4*time.Second), 7)
+	closed = nil
+	// Several deadlines have passed. The physical cursor orders callbacks.
+	check(start.Add(9*time.Second), 10)
+	if !slices.Equal(closed, []int{1, 2, 4, 6}) {
+		t.Fatal("close order", closed)
+	}
+	check(start.Add(10*time.Second), 0)
+	if f, live := refs[0].Flight(); !live || f.QueueDatagram(nil) != nil {
+		t.Fatal("undated flight lost its route")
+	}
+	out, err := ep.Prepare(buf[:], start.Add(11*time.Second))
+	if err != nil || out.Conn != refs[0] {
+		t.Fatal("undated flight did not resume", out.Conn, err)
+	}
+	if err := out.Abandon(); err != nil {
+		t.Fatal(err)
+	}
+}
+
+func TestEndpointIdlePublication(t *testing.T) {
+	for _, sent := range []bool{false, true} {
+		peer := appParams()
+		peer.MaxIdleTimeout = 5000
+		x := routedPeer(t, zqic.ClientRole, peer)
+		var buf, scratch [1200]byte
+		check := func(want time.Time) {
+			t.Helper()
+			if _, err := x.ep.Prepare(scratch[:], x.now); err != iox.ErrWouldBlock {
+				t.Fatal("dry turn", err)
+			}
+			if at, ok := x.ep.Service(x.now, true); !ok || !at.Equal(want) {
+				t.Fatalf("sent %t: got %v, %t, want %v", sent, at, ok, want)
+			}
+		}
+		first := x.now.Add(5 * time.Second)
+		check(first)
+		if err := x.flight.QueueDatagram(nil); err != nil {
+			t.Fatal(err)
+		}
+		x.now = x.now.Add(time.Second)
+		out, err := x.ep.Prepare(buf[:], x.now)
+		if err != nil || out.Conn != x.ref {
+			t.Fatal("send after idle", out.Conn, err)
+		}
+		check(first)
+		attempt := appPublish(t, out.PreparedDatagram, x.now)
+		check(first.Add(time.Second))
+		if sent {
+			appSent(t, attempt, out.Size)
+			check(first.Add(time.Second))
+		} else {
+			retry, err := attempt.Release(zqic.DatagramUnsent, 0)
+			if err != nil || !retry.Eligible() {
+				t.Fatal("unsent", err)
+			}
+			check(first)
+			if err := retry.Abandon(); err != nil {
+				t.Fatal(err)
+			}
+		}
+	}
+}
+
+func TestEndpointIdleCreditReport(t *testing.T) {
+	peer := appParams()
+	peer.MaxIdleTimeout, peer.InitialMaxStreamDataUni = 10000, 0
+	x := routedPeer(t, zqic.ClientRole, peer)
+	_, w := openWriter(t, x.flight)
+	if _, err := w.Write([]byte("x")); err != nil {
+		t.Fatal(err)
+	}
+	pn := sendCreditPacket(t, x.flight, x.peer, x.now, []byte{0x15, 2, 0})
+	x.open("aa", x.ref, nil, appSingleACK(nil, pn)...)
+	var buf [1200]byte
+	for range 3 {
+		if _, err := x.ep.Prepare(buf[:], x.now); err != iox.ErrWouldBlock {
+			t.Fatal("early renewal", err)
+		}
+	}
+	due := x.now.Add(5 * time.Second)
+	if at, ok := x.ep.Service(x.now, false); !ok || !at.Equal(x.now.Add(10*time.Second)) {
+		t.Fatal("blocked host", at, ok)
+	}
+	if at, ok := x.ep.Service(x.now, true); !ok || !at.Equal(due) {
+		t.Fatal("lost renewal", at, ok)
+	}
+	out, err := x.ep.Prepare(buf[:], due)
+	if err != nil || out.Conn != x.ref {
+		t.Fatal("renewal", out.Conn, err)
+	}
+	appSent(t, appPublish(t, out.PreparedDatagram, due), out.Size)
+}
+
 func TestEndpointMembershipDuringCloseCallback(t *testing.T) {
 	for _, operation := range []string{"Prepare", "Service"} {
 		t.Run(operation, func(t *testing.T) {
@@ -312,6 +515,9 @@ func TestEndpointMembershipDuringCloseCallback(t *testing.T) {
 			}}
 			old = adopt(routedFlight(t, zqic.ClientRole, "aa", "xx", 5000, observer))
 			sibling = adopt(routedFlight(t, zqic.ClientRole, "bb", "xx", 0, nil))
+			if _, err := ep.Prepare(make([]byte, 1200), now); err != iox.ErrWouldBlock {
+				t.Fatal(err)
+			}
 			at, ok := ep.Service(now, true)
 			if !ok || !at.Equal(now.Add(5*time.Second)) {
 				t.Fatal("first idle deadline", at, ok)
@@ -385,6 +591,9 @@ func TestEndpointDeadlineAfterServiceCallback(t *testing.T) {
 				}
 			}}
 			if _, err := ep.Adopt(endpointPath(), routedFlight(t, zqic.ClientRole, "bb", "xx", 5000, observer)); err != nil {
+				t.Fatal(err)
+			}
+			if _, err := ep.Prepare(make([]byte, 1200), start); err != iox.ErrWouldBlock {
 				t.Fatal(err)
 			}
 			if at, armed := ep.Service(start, true); !armed || !at.Equal(now) {

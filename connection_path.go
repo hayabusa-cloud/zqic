@@ -208,7 +208,7 @@ func (c *Conn) retirePathFlight(p *Path, now time.Time) {
 		for _, sp := range t.Pending() {
 			lost = append(lost, sp.PacketNumber)
 		}
-		t.settleLost(lost, first, now, cc, old, nil)
+		t.settleLost(lost, first, now, cc, old, nil, &c.Scheduler)
 		if len(lost) != 0 {
 			c.lostInformation(p.PathID, lost)
 		}

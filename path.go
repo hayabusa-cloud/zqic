@@ -254,7 +254,7 @@ func (p *Path) RecordSent(size int, ackEliciting bool, now time.Time) (int64, bo
 		c.nextPN, c.PNState.LargestSent = p.pn.LargestSent, p.pn.LargestSent
 	}
 	if ackEliciting {
-		p.sent.trackSent(SentPacket{PacketNumber: pn, TimeSent: now, AckEliciting: true, Size: size, Space: PNSpaceApplication}, p.cc)
+		p.sent.trackSent(SentPacket{PacketNumber: pn, TimeSent: now, AckEliciting: true, Size: size, Space: PNSpaceApplication}, p.cc, nil)
 	} else {
 		if p.sent != nil {
 			p.sent.recordACKOnly(pn, now)
@@ -302,8 +302,13 @@ func (p *Path) detectLoss(now time.Time) {
 	lost, deadline, armed := p.loss.detectLoss(p.sent.Pending(), p.pn.LargestAcked, now, nil)
 	p.lossAt, p.lossArmed = deadline, armed
 	if len(lost) != 0 {
-		p.sent.settleLost(lost, 0, now, p.cc, nil, p)
-		if c := p.attachedConn(); c != nil {
+		c := p.attachedConn()
+		var retry *Scheduler
+		if c != nil {
+			retry = &c.Scheduler
+		}
+		p.sent.settleLost(lost, 0, now, p.cc, nil, p, retry)
+		if c != nil {
 			c.lostInformation(p.PathID, lost)
 		}
 	}

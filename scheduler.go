@@ -42,42 +42,41 @@ const (
 )
 
 // Scheduler manages pending frames and emits them in priority order.
-// It uses inline arrays to avoid heap allocations on the hot path.
+// It uses inline arrays and queues linked through existing stream state.
 type Scheduler struct {
-	conn                       *Conn           // connection-owned grants and DATAGRAM storage
-	recovery                   *packetRecovery // set by NewConn for numbered output
-	ack                        schedACK
-	crypto                     [4]queuedData
-	nCrypto                    int
-	streams                    [16]queuedData
-	nStream                    int
-	writeHead, writeTail       *streamWrite
-	datagrams                  [8][]byte
-	nDatagram                  int
-	ping                       bool
-	handshakeDone              bool
-	close                      *schedClose
-	maxData                    uint64
-	maxDataPending             bool
-	maxStreamData              [8]schedMaxStreamData
-	nMaxStreamData             int
-	pathChallenge              [8]byte
-	pathChPending              bool
-	pathResponses              [maxPathResponses]queuedPathResponse
-	nPathResponses             int
-	maxStreamsBidi             streamCountGrant
-	maxStreamsUni              streamCountGrant
-	abandonHead, abandonTail   *Path
-	stopHead, stopTail         *outgoingReset
-	readStopHead, readStopTail *Stream
-	resetStreamAt              [4]schedResetStreamAt
-	nResetStreamAt             int
-	maxPathID                  uint64
-	maxPathIDPending           bool
-	retireCID                  [16]schedRetireCID // twice the maximum active CID limit
-	nRetireCID                 int
-	newCID                     [8]uint64 // one announcement per active local CID
-	nNewCID                    int
+	conn                     *Conn           // connection-owned grants and DATAGRAM storage
+	recovery                 *packetRecovery // set by NewConn for numbered output
+	ack                      schedACK
+	crypto                   [4]queuedData
+	nCrypto                  int
+	streams                  [16]queuedData
+	nStream                  int
+	writers                  [writerViewCount]writerQueue
+	datagrams                [8][]byte
+	nDatagram                int
+	ping                     bool
+	handshakeDone            bool
+	close                    *schedClose
+	maxData                  uint64
+	maxDataPending           bool
+	maxStreamData            [maxStreamGrants]schedMaxStreamData // detached scheduler
+	nMaxStreamData           int
+	pathChallenge            [8]byte
+	pathChPending            bool
+	pathResponses            [maxPathResponses]queuedPathResponse
+	nPathResponses           int
+	maxStreams               [2]streamCountGrant
+	abandonHead, abandonTail *Path
+	resetHead, resetTail     *Stream
+	readGrants, readStops    readQueue
+	resetStreamAt            [4]schedResetStreamAt
+	nResetStreamAt           int
+	maxPathID                uint64
+	maxPathIDPending         bool
+	retireCID                [16]schedRetireCID // twice the maximum active CID limit
+	nRetireCID               int
+	newCID                   [8]uint64 // one announcement per active local CID
+	nNewCID                  int
 }
 
 type queuedPathResponse struct {
@@ -93,7 +92,7 @@ type schedRetireCID struct {
 
 type schedResetStreamAt struct {
 	ResetStreamAtFrame
-	owned *outgoingReset
+	owned bool // connection-owned resets survive Scheduler.Reset
 }
 
 type schedACK struct {
@@ -145,6 +144,8 @@ type schedClose struct {
 	trigger     uint64
 	reason      []byte
 }
+
+const maxStreamGrants = 8
 
 type schedMaxStreamData struct {
 	streamID uint64
@@ -208,7 +209,7 @@ func (s *Scheduler) DiscardCrypto() {
 	if r := s.recovery; r != nil {
 		for i := range r.fragments {
 			if f := &r.fragments[i]; f.kind == FrameCrypto {
-				r.release(f)
+				r.release(i)
 			}
 		}
 		r.compact()
@@ -313,11 +314,21 @@ func (s *Scheduler) enqueueClose(frame schedClose) bool {
 }
 
 func (s *Scheduler) discardOutput() {
-	for s.readStopHead != nil {
-		s.removeReadStop(s.readStopHead)
+	if c := s.conn; c != nil {
+		c.Tracker.discardLimits()
+		if c.PathMgr != nil {
+			for _, p := range c.PathMgr.paths {
+				if p.conn == c && p.sent != nil {
+					p.sent.discardLimits()
+				}
+			}
+		}
 	}
-	for s.writeHead != nil {
-		s.removeWriter(s.writeHead)
+	s.readGrants.clear()
+	s.readStops.clear()
+	unlinkEndings(s.resetHead)
+	for s.writers[allWriters].head != nil {
+		s.removeWriter(s.writers[allWriters].head)
 	}
 	for p := s.abandonHead; p != nil; p = s.abandonHead {
 		s.abandonHead, p.abandonNext = p.abandonNext, nil
@@ -331,6 +342,11 @@ func (s *Scheduler) discardOutput() {
 	s.keepDatagrams(0)
 	*s = Scheduler{conn: s.conn, recovery: r, datagrams: s.datagrams}
 	if r != nil {
+		for _, q := range []*writerQueue{&r.blocked, &r.selected, &r.reported} {
+			for q.head != nil {
+				q.head.move(nil)
+			}
+		}
 		clear(r.fragments)
 		*r = packetRecovery{fragments: r.fragments[:0]}
 	}
@@ -352,7 +368,7 @@ func (s *Scheduler) forgetLocalCID(seq uint64) {
 	r := s.recovery
 	for i := range r.fragments {
 		if f := &r.fragments[i]; f.kind == FrameNewConnectionID && f.cidSequence == seq {
-			r.release(f)
+			r.release(i)
 		}
 	}
 	r.compact()
@@ -389,11 +405,21 @@ func (s *Scheduler) EnqueueMaxData(maxData uint64) {
 	s.maxDataPending = true
 }
 
-// EnqueueMaxStreamData queues a MAX_STREAM_DATA update. A connection accepts
-// a grant on an open receive direction up to the end of its backing ring.
+// EnqueueMaxStreamData queues a MAX_STREAM_DATA update. A connection keeps
+// the largest pending limit per open receive direction, bounded by the
+// backing ring. Each packet carries at most eight updates. A standalone
+// scheduler has room for eight distinct streams.
 func (s *Scheduler) EnqueueMaxStreamData(streamID uint64, maxData uint64) bool {
 	if !s.acceptsFrames() || streamID > MaxVarint || maxData > MaxVarint {
 		return false
+	}
+	if s.conn != nil {
+		st := s.conn.prepareStreamGrant(StreamID(streamID), maxData)
+		if st == nil {
+			return false
+		}
+		s.queueStreamGrant(st, maxData)
+		return true
 	}
 	i := 0
 	for ; i < s.nMaxStreamData; i++ {
@@ -401,7 +427,7 @@ func (s *Scheduler) EnqueueMaxStreamData(streamID uint64, maxData uint64) bool {
 			break
 		}
 	}
-	if i == len(s.maxStreamData) || s.conn != nil && !s.conn.prepareStreamGrant(StreamID(streamID), maxData) {
+	if i == len(s.maxStreamData) {
 		return false
 	}
 	if i == s.nMaxStreamData {
@@ -444,8 +470,8 @@ func (s *Scheduler) removePathResponse(i int) {
 }
 
 type streamCountGrant struct {
-	limit   uint64
-	pending bool
+	limit, retired, window uint64
+	pending, managed, lost bool
 }
 
 func (g *streamCountGrant) enqueue(limit uint64) {
@@ -458,8 +484,13 @@ func (g *streamCountGrant) enqueue(limit uint64) {
 	g.limit, g.pending = limit, true
 }
 
-// Each retired peer stream returns one slot on top of any outstanding grant.
+// Each retirement counts even if the owner sets the first window later.
 func (g *streamCountGrant) returnSlot(issued uint64) {
+	g.retired++
+	if g.managed {
+		g.resize(issued)
+		return
+	}
 	if g.pending {
 		issued = max(issued, g.limit)
 	}
@@ -468,17 +499,24 @@ func (g *streamCountGrant) returnSlot(issued uint64) {
 	}
 }
 
+// Already issued IDs remain usable. A smaller window can withdraw an
+// unsent increase, but a lost grant still needs a carrier.
+func (g *streamCountGrant) resize(issued uint64) {
+	g.limit = max(issued, min(MaxStreamsLimit, g.retired+g.window))
+	g.pending = g.lost || g.limit > issued
+}
+
 // EnqueueMaxStreamsBidi queues a MAX_STREAMS frame for bidirectional streams.
 func (s *Scheduler) EnqueueMaxStreamsBidi(limit uint64) {
 	if s.acceptsFrames() {
-		s.maxStreamsBidi.enqueue(limit)
+		s.maxStreams[StreamBidi].enqueue(limit)
 	}
 }
 
 // EnqueueMaxStreamsUni queues a MAX_STREAMS frame for unidirectional streams.
 func (s *Scheduler) EnqueueMaxStreamsUni(limit uint64) {
 	if s.acceptsFrames() {
-		s.maxStreamsUni.enqueue(limit)
+		s.maxStreams[StreamUni].enqueue(limit)
 	}
 }
 
@@ -494,16 +532,16 @@ func (s *Scheduler) EnqueueResetStreamAt(streamID, errorCode, finalSize, reliabl
 		FinalSize:    finalSize,
 		ReliableSize: reliableSize,
 	}
-	return s.enqueueReset(f, nil)
+	return s.enqueueReset(f, false)
 }
 
-func (s *Scheduler) enqueueReset(f ResetStreamAtFrame, owned *outgoingReset) bool {
+func (s *Scheduler) enqueueReset(f ResetStreamAtFrame, owned bool) bool {
 	if !s.acceptsFrames() || ResetStreamAtFrameSize(f) < 0 {
 		return false
 	}
-	if owned != nil {
+	if owned {
 		for i := range s.nResetStreamAt {
-			if prev := &s.resetStreamAt[i]; prev.owned != nil && prev.StreamID == f.StreamID {
+			if prev := &s.resetStreamAt[i]; prev.owned && prev.StreamID == f.StreamID {
 				*prev = schedResetStreamAt{f, owned}
 				return true
 			}
@@ -532,17 +570,24 @@ func (s *Scheduler) Pending() bool {
 	if c := s.conn; c != nil && c.closing() {
 		return c.State == ConnClosing && s.close != nil
 	}
-	return s.ack.pending || s.pendingData()
+	return s.ack.pending || s.pendingData(true)
 }
 
-func (s *Scheduler) pendingData() bool {
-	return s.handshakeDone || s.nCrypto > 0 || s.nStream > 0 || s.writeHead != nil || (s.recovery != nil && s.recovery.retries != 0) ||
+// Pending includes work waiting for a fresh recovery record. A send
+// wake can exclude that work while the table is full. Retries already
+// own their records, and grants and reports use the packet tracker.
+func (s *Scheduler) pendingData(fresh bool) bool {
+	if fresh && (s.handshakeDone || s.nCrypto > 0 || s.nStream > 0 || s.hasWriter() ||
+		s.abandonHead != nil || s.resetHead != nil || s.readStops.head != nil || s.nResetStreamAt > 0 ||
+		s.nRetireCID > 0 || s.nNewCID > 0) {
+		return true
+	}
+	r := s.recovery
+	return r != nil && (r.retries != 0 || r.reportsDue() || s.byteReportsDue()) ||
 		s.nDatagram > 0 || s.ping || s.close != nil ||
-		s.maxDataPending || s.nMaxStreamData > 0 ||
+		s.maxDataPending || s.readGrants.head != nil || s.nMaxStreamData > 0 ||
 		s.pathChPending || s.nPathResponses != 0 ||
-		s.maxStreamsBidi.pending || s.maxStreamsUni.pending ||
-		s.abandonHead != nil || s.stopHead != nil || s.readStopHead != nil || s.nResetStreamAt > 0 || s.maxPathIDPending ||
-		s.nRetireCID > 0 || s.nNewCID > 0
+		s.maxStreams[StreamBidi].pending || s.maxStreams[StreamUni].pending || s.maxPathIDPending
 }
 
 // Reset clears optional queued frames. A connection retains emitted recovery
@@ -571,8 +616,8 @@ func (s *Scheduler) Reset() {
 	if s.recovery == nil {
 		s.maxDataPending = false
 		s.nMaxStreamData = 0
-		s.maxStreamsBidi.pending = false
-		s.maxStreamsUni.pending = false
+		s.maxStreams[StreamBidi].pending = false
+		s.maxStreams[StreamUni].pending = false
 		s.maxPathIDPending = false
 		s.maxPathID = 0
 		clear(s.pathResponses[:s.nPathResponses])
@@ -580,7 +625,7 @@ func (s *Scheduler) Reset() {
 	}
 	keep = 0
 	for _, reset := range s.resetStreamAt[:s.nResetStreamAt] {
-		if reset.owned != nil {
+		if reset.owned {
 			s.resetStreamAt[keep] = reset
 			keep++
 		}

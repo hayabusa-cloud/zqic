@@ -11,6 +11,7 @@ type PacketBuilder struct {
 	off     int
 	maxSize int
 	carrier packetCarrier
+	limits  sentLimits
 	draft   *applicationDraft
 }
 
@@ -58,7 +59,11 @@ func (pb *PacketBuilder) Bytes() []byte {
 // WriteACK appends an ACK frame to the packet.
 func (pb *PacketBuilder) WriteACK(af AckFrame) bool {
 	buf := pb.buf[pb.off:]
-	n := EncodeAckFrame(buf[:min(len(buf), pb.Remaining())], af)
+	room := pb.Remaining()
+	if pb.draft != nil && pb.draft.probe && pb.off == 0 {
+		room-- // an ACK alone cannot serve as a probe, leave room for PING
+	}
+	n := EncodeAckFrame(buf[:min(len(buf), room)], af)
 	pb.off += n
 	return n != 0
 }
@@ -93,21 +98,46 @@ func (pb *PacketBuilder) WriteCrypto(offset uint64, data []byte) bool {
 	return n != 0
 }
 
+// A sendRange borrows at most one window of buf. Linear writes start at
+// zero. Writer data may continue at the beginning of the ring.
+type sendRange struct {
+	buf         []byte
+	start, size int
+}
+
+// advance removes a proper prefix from a retained range.
+func (d *sendRange) advance(n int) {
+	d.size -= n
+	if tail := len(d.buf) - d.start; n >= tail {
+		d.start = n - tail
+	} else {
+		d.start += n
+	}
+}
+
 // WriteStream appends a STREAM frame to the packet.
 func (pb *PacketBuilder) WriteStream(streamID uint64, offset uint64, data []byte, fin bool) bool {
-	size := streamFrameSize(streamID, offset, len(data))
+	return pb.writeStream(streamID, offset, sendRange{buf: data, size: len(data)}, fin)
+}
+
+func (pb *PacketBuilder) writeStream(streamID, offset uint64, data sendRange, fin bool) bool {
+	size := streamFrameSize(streamID, offset, data.size)
 	if size < 0 || size > pb.Remaining() {
 		return false
 	}
 	buf := pb.buf[pb.off : pb.off+size]
-	copy(buf[size-len(data):], data)
+	// Copy before writing the header. Public WriteStream permits overlap.
+	dst := buf[size-data.size:]
+	if n := copy(dst, data.buf[data.start:]); n < data.size {
+		copy(dst[n:], data.buf[:data.size-n])
+	}
 	buf[0] = byte(FrameStream) | StreamFlagOff | StreamFlagLen
 	if fin {
 		buf[0] |= StreamFlagFin
 	}
 	off := 1 + appendVarintAt(buf[1:], streamID)
 	off += appendVarintAt(buf[off:], offset)
-	appendVarintAt(buf[off:], uint64(len(data)))
+	appendVarintAt(buf[off:], uint64(data.size))
 	pb.off += size
 	return true
 }
@@ -161,16 +191,22 @@ func closeFrameHeaderSize(code uint64, triggerLen, reasonLen int) int {
 }
 
 // The stream ID, application error and final size have already been validated.
-func (pb *PacketBuilder) writeResetStream(r *outgoingReset) bool {
-	size := 1 + VarintLen(r.StreamID) + VarintLen(r.ErrorCode) + VarintLen(r.FinalSize)
+func (pb *PacketBuilder) writeResetStream(st *Stream) bool {
+	id := uint64(st.ID)
+	if st.sendReset == reliableReset {
+		return pb.WriteResetStreamAt(ResetStreamAtFrame{
+			StreamID: id, ErrorCode: st.resetCode, FinalSize: st.SendCredit, ReliableSize: st.reliableEnd,
+		})
+	}
+	size := 1 + VarintLen(id) + VarintLen(st.resetCode) + VarintLen(st.SendCredit)
 	if size > pb.Remaining() {
 		return false
 	}
 	pb.buf[pb.off] = byte(FrameResetStream)
 	pb.off++
-	pb.off += appendVarintAt(pb.buf[pb.off:], r.StreamID)
-	pb.off += appendVarintAt(pb.buf[pb.off:], r.ErrorCode)
-	pb.off += appendVarintAt(pb.buf[pb.off:], r.FinalSize)
+	pb.off += appendVarintAt(pb.buf[pb.off:], id)
+	pb.off += appendVarintAt(pb.buf[pb.off:], st.resetCode)
+	pb.off += appendVarintAt(pb.buf[pb.off:], st.SendCredit)
 	return true
 }
 
@@ -212,18 +248,7 @@ func (pb *PacketBuilder) WriteRetireConnectionID(sequence uint64) bool {
 
 // WriteMaxData appends a MAX_DATA frame.
 func (pb *PacketBuilder) WriteMaxData(maxData uint64) bool {
-	vl := VarintLen(maxData)
-	if vl < 0 {
-		return false
-	}
-	size := 1 + vl
-	if pb.off+size > pb.maxSize {
-		return false
-	}
-	pb.buf[pb.off] = byte(FrameMaxData)
-	pb.off++
-	pb.off += appendVarintAt(pb.buf[pb.off:], maxData)
-	return true
+	return pb.writeLimit(FrameMaxData, maxData)
 }
 
 // WriteMaxStreamData appends a MAX_STREAM_DATA frame.
@@ -250,22 +275,15 @@ func (pb *PacketBuilder) writeStreamControl(kind FrameType, streamID, value uint
 
 // WriteMaxStreamsBidi appends a MAX_STREAMS frame for bidirectional streams.
 func (pb *PacketBuilder) WriteMaxStreamsBidi(max uint64) bool {
-	vl := VarintLen(max)
-	if vl < 0 {
-		return false
-	}
-	size := 1 + vl
-	if pb.off+size > pb.maxSize {
-		return false
-	}
-	pb.buf[pb.off] = byte(FrameMaxStreamsBidi)
-	pb.off++
-	pb.off += appendVarintAt(pb.buf[pb.off:], max)
-	return true
+	return pb.writeLimit(FrameMaxStreamsBidi, max)
 }
 
 // WriteMaxStreamsUni appends a MAX_STREAMS frame for unidirectional streams.
 func (pb *PacketBuilder) WriteMaxStreamsUni(max uint64) bool {
+	return pb.writeLimit(FrameMaxStreamsUni, max)
+}
+
+func (pb *PacketBuilder) writeLimit(kind FrameType, max uint64) bool {
 	vl := VarintLen(max)
 	if vl < 0 {
 		return false
@@ -274,7 +292,7 @@ func (pb *PacketBuilder) WriteMaxStreamsUni(max uint64) bool {
 	if pb.off+size > pb.maxSize {
 		return false
 	}
-	pb.buf[pb.off] = byte(FrameMaxStreamsUni)
+	pb.buf[pb.off] = byte(kind)
 	pb.off++
 	pb.off += appendVarintAt(pb.buf[pb.off:], max)
 	return true

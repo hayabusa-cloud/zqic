@@ -24,14 +24,14 @@ func TestTrackerSeveralProbesAcrossWrap(t *testing.T) {
 		t.Fatal("stored a negative packet number")
 	}
 	for pn := int64(0); pn < 256; pn++ {
-		tr.trackSent(packet(pn), cc)
+		tr.trackSent(packet(pn), cc, nil)
 	}
 	ack(0, 6)
 	for pn := int64(256); pn < 263; pn++ {
 		if !tr.canTrack() {
 			t.Fatal("missing ordinary slot", pn)
 		}
-		tr.trackSent(packet(pn), cc)
+		tr.trackSent(packet(pn), cc, nil)
 	}
 	for pn := int64(263); pn < 266; pn++ {
 		tr.trackProbe(packet(pn), cc)
@@ -57,7 +57,7 @@ func TestTrackerSeveralProbesAcrossWrap(t *testing.T) {
 	if !tr.canTrack() || cc.BytesInFlight() != charge {
 		t.Fatal("moving live probes changed admission or charge")
 	}
-	tr.trackSent(packet(266), cc)
+	tr.trackSent(packet(266), cc, nil)
 	live := tr.Pending()
 	if len(live) != 256 || tr.canTrack() || tr.OldestSentTime() != packet(7).TimeSent {
 		t.Fatal("wrapped history", len(live), tr.OldestSentTime())
@@ -83,6 +83,39 @@ func TestTrackerSeveralProbesAcrossWrap(t *testing.T) {
 	}
 }
 
+func TestTrackerGrantShutdown(t *testing.T) {
+	now := time.Unix(20, 0)
+	c := NewConn(nil, 4096, 4, 4)
+	c.State = ConnEstablished
+	c.PathMgr = NewPathManager(c.Congestion)
+	p := c.PathMgr.Add(1, NewNewReno())
+	p.InitiateValidation([8]byte{}, now)
+	if !p.OnPathResponse([8]byte{}, now) {
+		t.Fatal("validation")
+	}
+	c.OnPacketReceived(0, []ParsedFrame{{Type: FrameStream, StreamID: 12}}, now)
+	for id := range uint64(4) {
+		if !c.Scheduler.EnqueueMaxStreamData(id*4, 4096) {
+			t.Fatal("grant refused", id)
+		}
+		if id%2 == 1 {
+			c.TickPath(id/2, now)
+		}
+	}
+	if c.Tracker.limits[0] == nil || p.sent.limits[0] == nil {
+		t.Fatal("missing packet limits")
+	}
+	c.Scheduler.EnqueueConnectionClose(0, nil)
+	if c.Tracker.limits[0] != nil || p.sent.limits[0] != nil {
+		t.Fatal("packet retained limits after close")
+	}
+	for id, st := range c.Streams.streams {
+		if st.grant != (streamLimit{}) {
+			t.Fatal("reader retained packet after close", id)
+		}
+	}
+}
+
 func BenchmarkReceiptHistory(b *testing.B) {
 	for _, size := range []int{16, 256, 257, 259} {
 		b.Run(strconv.Itoa(size), func(b *testing.B) {
@@ -91,7 +124,7 @@ func BenchmarkReceiptHistory(b *testing.B) {
 			for i := range size {
 				sp := SentPacket{PacketNumber: int64(i), Size: 32, AckEliciting: true}
 				if i < maxTrackedPackets {
-					tr.trackSent(sp, cc)
+					tr.trackSent(sp, cc, nil)
 				} else {
 					tr.trackProbe(sp, cc)
 				}

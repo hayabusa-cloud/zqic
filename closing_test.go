@@ -62,6 +62,7 @@ func TestCloseDuringStreamIntroduction(t *testing.T) {
 		{"reset", []byte{byte(zqic.FrameResetStream), 1, 7, 0}},
 		{"reliable reset", reset[:n]},
 		{"stop sending", []byte{byte(zqic.FrameStopSending), 1, 7}},
+		{"grant", []byte{byte(zqic.FrameMaxStreamData), 1, 1}},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			h := new(closingStreamHandler)
@@ -100,6 +101,26 @@ func TestStreamCreditCrossesOwnerClose(t *testing.T) {
 	}
 	if st.SendMaxData != credit {
 		t.Fatalf("stream credit after local close was %d, want %d", st.SendMaxData, credit)
+	}
+}
+
+func TestStreamCreditSpentBeforeOwnerClose(t *testing.T) {
+	h := new(testHandler)
+	c := zqic.NewConn(h, 3, 1, 0)
+	c.State = zqic.ConnEstablished
+	h.onStream = func(id zqic.StreamID) {
+		if !c.SendStream(uint64(id), 0, []byte("abc"), true) {
+			t.Fatal("grant unavailable during introduction")
+		}
+		c.Scheduler.EnqueueConnectionClose(23, nil)
+	}
+	c.OnPacketReceived(0, []zqic.ParsedFrame{
+		{Type: zqic.FrameMaxStreamData, StreamID: 0, MaxStreamData: 4},
+		{Type: zqic.FrameApplicationClose, ErrorCode: 7},
+	}, time.Unix(42, 0))
+	st := c.Streams.Get(0)
+	if c.State != zqic.ConnDraining || h.closeCode != 23 || st == nil || st.SendMaxData != 4 || st.SendCredit != 3 {
+		t.Fatal("spent grant across close", c.State, h.closeCode, st)
 	}
 }
 
