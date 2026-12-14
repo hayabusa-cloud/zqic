@@ -7,6 +7,7 @@ package zqic_test
 import (
 	"io"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -152,25 +153,162 @@ func TestStreamReceiveFirstFINReader(t *testing.T) {
 	}
 }
 
-func TestStreamReceiveFirstFINCredit(t *testing.T) {
-	for _, off := range []uint64{3, 64} {
-		local := appParams()
-		if off == 3 {
-			local.InitialMaxData = off
-		}
-		h := new(streamReadHandler)
-		f := appFlight(t, zqic.ClientRole, local, appParams(), h)
-		err := f.Receive(0, appStream(1, off, "x", true), time.Unix(1, 0))
-		if err != (zqic.TransportCloseError{Code: zqic.FlowControlError}) || len(h.introduced) != 0 {
-			t.Fatal("over-credit FIN", off, err, h.introduced)
-		}
+func appReset(id, final uint64) []byte {
+	frame := zqic.AppendVarint([]byte{byte(zqic.FrameResetStream)}, id)
+	return zqic.AppendVarint(append(frame, 7), final)
+}
+
+func appResetAt(id, final, keep uint64) []byte {
+	var buf [40]byte
+	b := zqic.NewPacketBuilder(buf[:], len(buf))
+	if !b.WriteResetStreamAt(zqic.ResetStreamAtFrame{StreamID: id, ErrorCode: 7, FinalSize: final, ReliableSize: keep}) {
+		panic("reliable reset fixture")
+	}
+	return b.Bytes()
+}
+
+func TestStreamReceiveFirstReset(t *testing.T) {
+	for _, tc := range []struct {
+		name  string
+		frame []byte
+		stop  bool
+	}{
+		{"read", appReset(0, 4), false},
+		{"stop", appReset(0, 4), true},
+		{"read-at-zero", appResetAt(0, 4, 0), false},
+		{"stop-at-zero", appResetAt(0, 4, 0), true},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := appParams()
+			local.InitialMaxData = 4
+			local.ReliableResetEnabled = true
+			h := new(testHandler)
+			cfg := appConfig(t, zqic.ServerRole, local, appParams(), h)
+			var opens, wakes int
+			cfg.OnReadable = func(r zqic.StreamReader) {
+				wakes++
+				if _, _, err := r.Peek(); err != (zqic.StreamResetError{Code: 7}) || opens != 1 {
+					t.Fatal("reset notification", opens, err)
+				}
+			}
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			h.onStream = func(id zqic.StreamID) {
+				opens++
+				r, err := f.StreamReader(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := r.Readable(1); err != iox.ErrWouldBlock {
+					t.Fatal("reader during introduction", err)
+				}
+				if tc.stop {
+					if err := r.StopRead(3); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			now := time.Unix(1, 0)
+			for pn := range int64(2) {
+				if err := f.Receive(pn, tc.frame, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if opens != 1 || !tc.stop && wakes != 1 || tc.stop && wakes != 0 {
+				t.Fatal("callback counts", opens, wakes)
+			}
+			if !f.SendStream(0, 0, []byte("reply"), true) {
+				t.Fatal("reply refused")
+			}
+			var buf [1200]byte
+			_, wire := appPrepare(t, f, buf[:], now)
+			keys := appConfig(t, zqic.ClientRole, appParams(), local, nil).Keys
+			checkResetGrant(t, keys, wire, now, 8)
+		})
 	}
 }
 
-func TestStreamReceiveFirstFINAllocations(t *testing.T) {
+func TestStreamReceiveFirstReliableReset(t *testing.T) {
+	const body = "abcdefghijklmnopqrstu"
+	for _, mode := range []string{"deliver", "conflict"} {
+		t.Run(mode, func(t *testing.T) {
+			local := appParams()
+			local.ReliableResetEnabled = true
+			h := new(testHandler)
+			f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+			now := time.Unix(1, 0)
+			if err := f.Receive(0, appResetAt(1, uint64(len(body)), 2), now); err != nil {
+				t.Fatal(err)
+			}
+			// While byte zero is missing, even bytes beyond the promised
+			// prefix participate in reassembly and overlap checks.
+			pn := int64(1)
+			for i := 2; i < len(body); i += 2 {
+				if err := f.Receive(pn, appStream(1, uint64(i), body[i:i+1], false), now); err != nil {
+					t.Fatal(err)
+				}
+				pn++
+			}
+			if len(h.streamData) != 0 || h.resetCode != 0 {
+				t.Fatal("delivery before gap fill")
+			}
+			if mode == "conflict" {
+				err := f.Receive(pn, appStream(1, 20, "X", false), now)
+				if err != (zqic.TransportCloseError{Code: zqic.ProtocolViolation}) {
+					t.Fatal("conflicting suffix", err)
+				}
+				return
+			}
+			if err := f.Receive(pn, appStream(1, 0, body, true), now); err != nil {
+				t.Fatal(err)
+			}
+			if string(h.streamData) != body[:2] || h.streamFin || h.resetStreamID != 1 || h.resetCode != 7 {
+				t.Fatal("reliable prefix", string(h.streamData), h.streamFin, h.resetStreamID, h.resetCode)
+			}
+		})
+	}
+}
+
+func TestStreamReceiveFirstFrameAdmission(t *testing.T) {
+	for _, tc := range []struct {
+		name               string
+		id, final, maxData uint64
+		want               zqic.TransportError
+	}{
+		{"connection credit", 1, 4, 3, zqic.FlowControlError},
+		{"stream credit", 1, 65, 128, zqic.FlowControlError},
+		{"unopened local stream", 0, 4, 4, zqic.StreamStateError},
+		{"peer stream limit", 5, 4, 4, zqic.StreamLimitError},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			local := appParams()
+			local.InitialMaxData = tc.maxData
+			local.InitialMaxStreamsBidi = 1
+			local.ReliableResetEnabled = true
+			for _, frame := range [][]byte{
+				appStream(tc.id, tc.final-1, "x", true),
+				appReset(tc.id, tc.final),
+				appResetAt(tc.id, tc.final, 1),
+			} {
+				h := new(streamReadHandler)
+				f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+				err := f.Receive(0, frame, time.Unix(1, 0))
+				if err != (zqic.TransportCloseError{Code: tc.want}) || len(h.introduced) != 0 {
+					t.Fatal("rejected frame", frame, err, h.introduced)
+				}
+			}
+		})
+	}
+}
+
+func TestStreamReceiveFirstFrameAllocations(t *testing.T) {
 	// Use fresh peer IDs in the same small map for warmup and measurement.
-	allocs := func(offset uint64, retained bool) float64 {
-		cfg := appConfig(t, zqic.ClientRole, appParams(), appParams(), new(testHandler2))
+	allocs := func(frames [2][]byte, retained bool) float64 {
+		local := appParams()
+		local.ReliableResetEnabled = true
+		cfg := appConfig(t, zqic.ClientRole, local, appParams(), new(testHandler2))
 		if retained {
 			cfg.OnReadable = func(zqic.StreamReader) {}
 		}
@@ -178,7 +316,6 @@ func TestStreamReceiveFirstFINAllocations(t *testing.T) {
 		if err != nil {
 			t.Fatal(err)
 		}
-		frames := [...][]byte{appStream(1, offset, "x", true), appStream(5, offset, "x", true)}
 		var pn int64
 		return testing.AllocsPerRun(1, func() {
 			if err := f.Receive(pn, frames[pn], time.Unix(1, 0)); err != nil {
@@ -187,9 +324,30 @@ func TestStreamReceiveFirstFINAllocations(t *testing.T) {
 			pn++
 		})
 	}
-	eager, reader, gap := allocs(0, false), allocs(0, true), allocs(20, true)
+	fin := func(off uint64) [2][]byte {
+		return [2][]byte{appStream(1, off, "x", true), appStream(5, off, "x", true)}
+	}
+	eager, reader, gap := allocs(fin(0), false), allocs(fin(0), true), allocs(fin(20), true)
 	if reader != eager+1 || gap != reader+1 {
 		t.Fatalf("allocations: eager %g, reader %g, gap %g, want one each for payload and bitmap", eager, reader, gap)
+	}
+	reset := [2][]byte{appReset(1, 4), appReset(5, 4)}
+	resetAt := func(final, keep uint64) [2][]byte {
+		return [2][]byte{appResetAt(1, final, keep), appResetAt(5, final, keep)}
+	}
+	for _, retained := range []bool{false, true} {
+		if got := allocs(reset, retained); got != eager {
+			t.Errorf("reset with retained=%t allocated %g, want %g as for eager FIN", retained, got, eager)
+		}
+		if got := allocs(resetAt(4, 0), retained); got != eager {
+			t.Errorf("empty promise with retained=%t allocated %g, want %g", retained, got, eager)
+		}
+		if got := allocs(resetAt(4, 2), retained); got != reader {
+			t.Errorf("small final size with retained=%t allocated %g, want %g", retained, got, reader)
+		}
+		if got := allocs(resetAt(21, 2), retained); got != gap {
+			t.Errorf("sparse final size with retained=%t allocated %g, want %g", retained, got, gap)
+		}
 	}
 }
 
@@ -541,11 +699,12 @@ func BenchmarkZeroWindowOpen(b *testing.B) {
 func BenchmarkPeerStreamReceive(b *testing.B) {
 	const count = 64
 	for _, capacity := range []int{128, 65536} {
-		for _, mode := range []string{"initial", "first-grant", "fin", "retained-fin", "gap-fin"} {
+		for _, mode := range []string{"initial", "first-grant", "fin", "retained-fin", "gap-fin", "reset", "reset-at-zero", "reset-at-prefix", "reset-at-gap"} {
 			b.Run(strconv.Itoa(capacity)+"/"+mode, func(b *testing.B) {
 				local := appParams()
 				local.InitialMaxStreamsUni = count
 				local.InitialMaxData = count * 64
+				local.ReliableResetEnabled = strings.HasPrefix(mode, "reset-at-")
 				payload := "x"
 				var offset uint64
 				fin := mode == "fin" || mode == "retained-fin" || mode == "gap-fin"
@@ -558,7 +717,19 @@ func BenchmarkPeerStreamReceive(b *testing.B) {
 				}
 				var frames [count][]byte
 				for i := range frames {
-					frames[i] = appStream(uint64(3+4*i), offset, payload, fin)
+					id := uint64(3 + 4*i)
+					switch mode {
+					case "reset":
+						frames[i] = appReset(id, 0)
+					case "reset-at-zero":
+						frames[i] = appResetAt(id, 4, 0)
+					case "reset-at-prefix":
+						frames[i] = appResetAt(id, 4, 2)
+					case "reset-at-gap":
+						frames[i] = appResetAt(id, 21, 2)
+					default:
+						frames[i] = appStream(id, offset, payload, fin)
+					}
 				}
 				var f *zqic.ApplicationFlight
 				now := time.Unix(1, 0)
@@ -571,7 +742,7 @@ func BenchmarkPeerStreamReceive(b *testing.B) {
 						cfg.StreamBufferSize = capacity
 						if mode == "retained-fin" {
 							cfg.OnReadable = func(zqic.StreamReader) {}
-						} else if mode == "fin" {
+						} else if mode == "fin" || mode == "reset" || local.ReliableResetEnabled {
 							cfg.Handler = new(testHandler2)
 						}
 						var err error

@@ -12,7 +12,8 @@ func (c *Conn) recvStream(sid StreamID) *Stream {
 	return st
 }
 
-// A nil stream with ok=true lets the first peer frame determine storage.
+// Only a fresh peer stream on a flight returns (nil, true). Its first
+// frame can determine storage. A standalone Conn exposes the full ring.
 func (c *Conn) lookupIncomingStream(sid StreamID) (*Stream, bool) {
 	if sid.Type() == StreamUni && sid.Initiator() == c.initiator {
 		c.closeWithTransportError(StreamStateError)
@@ -37,6 +38,9 @@ func (c *Conn) lookupIncomingStream(sid StreamID) (*Stream, bool) {
 		return nil, false
 	}
 	c.peerOpened[sid.Type()] = max(c.peerOpened[sid.Type()], seq+1)
+	if !c.ownsStreamState {
+		return c.materializeStream(sid), true
+	}
 	return nil, true
 }
 
@@ -70,6 +74,67 @@ func (c *Conn) consumeRecvCredit(st *Stream, end uint64) bool {
 		c.updateConnCredit(false)
 	}
 	return true
+}
+
+// Charge a first FIN or reset before using its final size for storage.
+// OnStream needs a cursor even when no bytes remain to deliver.
+func (c *Conn) newFinalStream(sid StreamID, end uint64) *Stream {
+	st := c.newStreamState(sid)
+	if !c.checkRecvCredit(st, end) || !c.consumeRecvCredit(st, end) {
+		return nil
+	}
+	st.RecvRing = &RingBuffer{mask: uint64(c.recvBufferSize - 1)}
+	c.Streams.Insert(st)
+	return st
+}
+
+func (c *Conn) onStreamReset(f *ParsedFrame) {
+	reliable := f.Type == FrameResetStreamAt
+	// RESET_STREAM_AT carries the reliable size in Offset.
+	if reliable && f.Offset > f.FinalSize {
+		c.closeWithTransportError(FrameEncodingError)
+		return
+	}
+	sid := StreamID(f.StreamID)
+	st, ok := c.lookupIncomingStream(sid)
+	if !ok {
+		return
+	}
+	if st == nil {
+		st = c.newFinalStream(sid, f.FinalSize)
+		if st == nil {
+			return
+		}
+		// While a prefix is missing, later STREAM frames can overlap
+		// anywhere below the final size, even beyond the promised bytes.
+		if reliable && f.Offset != 0 {
+			st.RecvRing.reserveFinal(f.FinalSize, true)
+		}
+	} else if !c.acceptResetFields(st, f.FinalSize, f.ErrorCode) {
+		return
+	}
+	if !c.introduceStream(st) || c.receiveSettled(st) {
+		return
+	}
+	if !reliable {
+		st.FinalSize = f.FinalSize
+		c.resetRecvStream(st, f.ErrorCode)
+		return
+	}
+	if st.ReliableSizeKnown && f.Offset > st.ReliableSize {
+		return // A reordered reset cannot extend the promised prefix.
+	}
+	c.releaseReadSuffix(st, f.Offset)
+	st.FinalSize = f.FinalSize
+	st.ReliableSize = f.Offset
+	st.ReliableSizeKnown = true
+	st.ResetErrorKnown = true
+	st.ResetErrorCode = f.ErrorCode
+	if st.RecvState < StreamRecvSizeKnown {
+		c.Scheduler.removeStreamGrant(st)
+		st.RecvState = StreamRecvSizeKnown
+	}
+	c.deliverStreamData(st)
 }
 
 func (c *Conn) acceptResetFields(st *Stream, finalSize, errorCode uint64) bool {
@@ -173,7 +238,7 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 		return
 	}
 	if st == nil {
-		if f.Fin && c.ownsStreamState {
+		if f.Fin {
 			c.receiveFirstFIN(sid, offset, data)
 			return
 		}
@@ -247,14 +312,12 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 // reserved a window. Charge the whole range, including any missing prefix.
 func (c *Conn) receiveFirstFIN(sid StreamID, offset uint64, data []byte) {
 	end := offset + uint64(len(data))
-	st := c.newStreamState(sid)
-	if !c.checkRecvCredit(st, end) || !c.consumeRecvCredit(st, end) {
+	st := c.newFinalStream(sid, end)
+	if st == nil {
 		return
 	}
 	st.RecvState, st.FinalSize = StreamRecvSizeKnown, end
-	r := &RingBuffer{mask: uint64(c.recvBufferSize - 1)}
-	st.RecvRing = r
-	c.Streams.Insert(st)
+	r := st.RecvRing
 	if offset == 0 && c.onReadable == nil {
 		// StopRead needs coverage even during OnStream. Keep the borrow
 		// on the call stack so no exit can leave the packet in the stream.
@@ -265,11 +328,7 @@ func (c *Conn) receiveFirstFIN(sid StreamID, offset uint64, data []byte) {
 		return
 	}
 
-	// Final size fits the initial grant. No later insert can wrap.
-	r.buf = make([]byte, end)
-	if offset != 0 {
-		r.holes = receiveHoles(end)
-	}
+	r.reserveFinal(end, offset != 0)
 	if err := r.Insert(offset, data); err != nil {
 		c.closeForStreamInsertError(err)
 		return

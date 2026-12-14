@@ -188,54 +188,8 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 		f.Type == FrameStream+6 || f.Type == FrameStream+7:
 		c.onStreamData(f)
 
-	case f.Type == FrameResetStream:
-		// Peer aborted the stream — mark as reset, notify H3 layer.
-		sid := StreamID(f.StreamID)
-		st := c.recvStream(sid)
-		if st == nil {
-			return
-		}
-		if !c.acceptResetFields(st, f.FinalSize, f.ErrorCode) || !c.introduceStream(st) {
-			return
-		}
-		if c.receiveSettled(st) {
-			break // already closed/reset — ignore duplicate
-		}
-		st.FinalSize = f.FinalSize
-		c.resetRecvStream(st, f.ErrorCode)
-
-	case f.Type == FrameResetStreamAt:
-		// draft-ietf-quic-reliable-stream-reset: data up to ReliableSize must
-		// be delivered before the reset takes effect. Offset carries ReliableSize.
-		sid := StreamID(f.StreamID)
-		if f.Offset > f.FinalSize {
-			c.closeWithTransportError(FrameEncodingError)
-			return
-		}
-		st := c.recvStream(sid)
-		if st == nil {
-			return
-		}
-		if !c.acceptResetFields(st, f.FinalSize, f.ErrorCode) || !c.introduceStream(st) {
-			return
-		}
-		if c.receiveSettled(st) {
-			break // already closed/reset — ignore duplicate
-		}
-		if st.ReliableSizeKnown && f.Offset > st.ReliableSize {
-			break // reliable size increases are ignored
-		}
-		c.releaseReadSuffix(st, f.Offset)
-		st.FinalSize = f.FinalSize
-		st.ReliableSize = f.Offset // Offset carries ReliableSize
-		st.ReliableSizeKnown = true
-		st.ResetErrorKnown = true
-		st.ResetErrorCode = f.ErrorCode
-		if st.RecvState < StreamRecvSizeKnown {
-			c.Scheduler.removeStreamGrant(st)
-			st.RecvState = StreamRecvSizeKnown
-		}
-		c.deliverStreamData(st)
+	case f.Type == FrameResetStream || f.Type == FrameResetStreamAt:
+		c.onStreamReset(f)
 
 	case f.Type == FrameStopSending:
 		if f.StreamID > MaxVarint || f.ErrorCode > MaxVarint {

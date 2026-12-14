@@ -14,7 +14,7 @@ import (
 
 // RingBuffer is a per-stream non-blocking ring buffer with offset-based
 // out-of-order insertion and gap tracking. Its power-of-two window
-// determines the mask. A flight can back just the prefix through FIN.
+// determines the mask. A flight can limit storage to a known final size.
 type RingBuffer struct {
 	buf     []byte
 	scratch []byte // only for rings that expose single-slice reads
@@ -61,6 +61,15 @@ func newReceiveRing(capacity int) *RingBuffer {
 func (r *RingBuffer) reserveReceive(capacity int, singleSlice bool) {
 	r.reserve(capacity, singleSlice)
 	r.holes = receiveHoles(uint64(capacity))
+}
+
+// A final size within the initial grant precludes wrap. Keep the original
+// mask so consumed bytes still map to their slots during overlap checks.
+func (r *RingBuffer) reserveFinal(end uint64, gaps bool) {
+	r.buf = make([]byte, end)
+	if gaps {
+		r.holes = receiveHoles(end)
+	}
 }
 
 // Each gap needs one missing byte and a distinct received byte after it.
@@ -276,7 +285,7 @@ func (r *RingBuffer) contiguousEnd() uint64 {
 }
 
 func (r *RingBuffer) acceptedPrefixConflicts(offset uint64, data []byte) bool {
-	// Project by the ring period even when FIN limits the backing slice.
+	// Project by the ring period even when the final size limits storage.
 	width := r.mask + 1
 	lo := max(offset, r.readOff-min(r.readOff, width))
 	hi := min(offset+uint64(len(data)), r.readOff)

@@ -26,7 +26,9 @@ GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive
 
 `BenchmarkZeroWindowOpen` opens 64 bidirectional streams per flight with zero reply credit. Compare `waiting` with `granted`, which includes the first one-byte grant. Both cases include stream records and map growth and exclude flight setup and packet output.
 
-`BenchmarkPeerStreamReceive` measures the first frame on each of 64 peer streams per flight. It includes stream setup and excludes flight and frame construction. Compare `initial` (one byte received) with `first-grant` (an empty frame and a grant of 64 bytes). For a one-byte frame with FIN, compare eager delivery (`fin`), a retained reader (`retained-fin`) and a missing 20-byte prefix (`gap-fin`). Check how bytes and allocations per stream change with receive capacity.
+`BenchmarkPeerStreamReceive` measures the first frame on each of 64 peer streams per flight. It includes stream setup and excludes flight and frame construction. Compare `initial` (one byte received) with `first-grant` (an empty frame and a grant of 64 bytes). For a one-byte frame with FIN, compare eager delivery (`fin`), a retained reader (`retained-fin`) and a missing 20-byte prefix (`gap-fin`).
+
+Compare `reset` (RESET_STREAM with final size zero) and `reset-at-zero` (RESET_STREAM_AT with final size four and no promised bytes) with `fin`. None needs payload or gap storage. Both `reset-at-prefix` and `reset-at-gap` promise two bytes. Their final sizes of four and 21 exercise inline gaps and bitmap reservation respectively. These cases measure the reset frame alone, before any promised data arrives.
 
 `BenchmarkImplicitStopRead` stops 64 implicitly opened streams per flight. Each starts with 64 bytes of credit. Compare allocations per stop at buffer capacities of 128 and 65,536 bytes. The timer includes the new stream record and map growth. Flight setup and the first peer frame run outside the timer.
 
