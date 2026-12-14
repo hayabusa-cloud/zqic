@@ -87,8 +87,12 @@ func (r StreamReader) readError() error {
 // remaining bytes. Readable neither consumes bytes nor grants peer credit.
 //
 // Copies share one wait. Each valid check replaces it. Consuming through a
-// copy preserves the absolute end of a pending wait. Even before the first
-// grant, n must be positive and fit the configured capacity and offset range.
+// copy preserves the absolute end of a pending wait. If OnStream drains the
+// prefix through that end, OnReadable still runs and Peek may return
+// iox.ErrWouldBlock.
+//
+// Even before the first grant, n must be positive and fit the configured
+// capacity and offset range.
 // Otherwise Readable returns ErrOutOfWindow and preserves the previous wait.
 // A connection close ends the wait. Handle it in OnConnectionClose, where
 // [ApplicationFlight.CloseCause] identifies the cause.
@@ -185,9 +189,18 @@ func (c *Conn) notifyReadable(s *Stream, n int) {
 		return
 	}
 	terminal := s.resetDelivered || s.RecvState == StreamRecvDataRead || s.RecvState == StreamRecvDataRecvd
-	if !terminal && (n == 0 || s.RecvRing.ReadOffset()+uint64(n) < s.readNotifyAt) {
+	if !terminal && s.RecvRing.ReadOffset()+uint64(n) < s.readNotifyAt {
 		return
 	}
-	s.readNotifyAt = readPaused
+	if n == 0 && !terminal {
+		if s.readNotifyAt == 0 {
+			return
+		}
+		// OnStream drained the requested prefix. Spend the wait and
+		// leave ordinary readiness armed for the next byte.
+		s.readNotifyAt = 0
+	} else {
+		s.readNotifyAt = readPaused
+	}
 	c.onReadable(StreamReader{c, s})
 }

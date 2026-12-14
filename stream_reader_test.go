@@ -333,6 +333,70 @@ func TestStreamReaderReadableAtIntroduction(t *testing.T) {
 	}
 }
 
+func TestStreamReaderReadableDrainedAtIntroduction(t *testing.T) {
+	for _, next := range []string{"ordinary", "replacement"} {
+		t.Run(next, func(t *testing.T) {
+			h := new(testHandler)
+			cfg := appConfig(t, zqic.ServerRole, appParams(), appParams(), h)
+			wakes := 0
+			cfg.OnReadable = func(r zqic.StreamReader) {
+				wakes++
+				if wakes == 1 {
+					if _, _, err := r.Peek(); err != iox.ErrWouldBlock {
+						t.Fatal("drained reader", err)
+					}
+					if next == "replacement" && r.Readable(2) != iox.ErrWouldBlock {
+						t.Fatal("could not replace the wait")
+					}
+				}
+			}
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(1, 0)
+			// Stream 6 opens stream 2 before the peer names it.
+			if err := f.Receive(0, appStream(6, 0, "", false), now); err != nil {
+				t.Fatal(err)
+			}
+			r, err := f.StreamReader(2)
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := r.Readable(4); err != iox.ErrWouldBlock {
+				t.Fatal("wait on implicit stream", err)
+			}
+			h.onStream = func(id zqic.StreamID) {
+				other, err := f.StreamReader(id)
+				if err != nil {
+					t.Fatal(err)
+				}
+				if err := other.Consume(4); err != nil {
+					t.Fatal("drain during introduction", id, err)
+				}
+			}
+			put := func(pn int64, off uint64, data string, want int) {
+				t.Helper()
+				if err := f.Receive(pn, appStream(2, off, data, false), now); err != nil {
+					t.Fatal(err)
+				}
+				if wakes != want {
+					t.Fatalf("after %q at %d got %d wakes, want %d", data, off, wakes, want)
+				}
+			}
+			put(1, 0, "abcd", 1)
+			put(2, 0, "abcd", 1)
+			put(3, 4, "", 1)
+			if next == "replacement" {
+				put(4, 4, "e", 1)
+				put(5, 5, "f", 2)
+			} else {
+				put(4, 4, "e", 2)
+			}
+		})
+	}
+}
+
 func TestStreamReaderReadableShortEnd(t *testing.T) {
 	for _, end := range []string{"FIN", "reset", "reliable reset"} {
 		t.Run(end, func(t *testing.T) {

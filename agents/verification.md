@@ -20,7 +20,7 @@ For stream opening, check each direction across grants, a held send, loss and wi
 
 ```sh
 GOWORK=off go test -count=1 -run '^Test(Service)?(StreamAvailable|PeerStreamWindow)' .
-GOWORK=off go test -count=1 -run '^Test(StreamReceive|ReceiveWindowPublication|Implicit|PeerStreamFirstControl|PeerStreamReplyAtIntroduction|ServiceReplyOnFirstGrant|CloseDuringStreamIntroduction|StreamCredit.*OwnerClose|FeedbackRejectedRequest)' .
+GOWORK=off go test -count=1 -run '^Test(StreamReceive|StreamReaderReadable|ReceiveWindowPublication|Implicit|PeerStreamFirstControl|PeerStreamReplyAtIntroduction|ServiceReplyOnFirstGrant|CloseDuringStreamIntroduction|StreamCredit.*OwnerClose|FeedbackRejectedRequest)' .
 GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive|ImplicitStopRead)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
