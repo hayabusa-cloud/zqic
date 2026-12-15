@@ -7,6 +7,7 @@ package zqic_test
 import (
 	"bytes"
 	"errors"
+	"math/bits"
 	"strconv"
 	"testing"
 
@@ -442,31 +443,44 @@ func TestRingBufferPanicZero(t *testing.T) {
 	zqic.NewRingBuffer(0)
 }
 
-func TestGapSetRemoveSplitAtMaxGaps(t *testing.T) {
-	// One received byte followed by three missing bytes, eight times.
+func TestGapSetAtCapacity(t *testing.T) {
+	// Three resident bytes and three missing bytes per pair. Either
+	// adding an isolated gap or splitting one can require a ninth pair.
 	var full zqic.GapSet
-	for i := uint64(0); i < 32; i += 4 {
-		if err := full.Add(i+1, i+4); err != nil {
+	var mask uint64
+	for i := uint64(0); i < 48; i += 6 {
+		if err := full.Add(i+3, i+6); err != nil {
 			t.Fatal(err)
 		}
+		mask |= 7 << (i + 3)
 	}
-	for lo := uint64(0); lo < 32; lo++ {
-		for hi := lo + 1; hi <= 33; hi++ {
-			g := full
-			err := g.Remove(lo, hi)
-			if lo%4 == 2 && hi == lo+1 {
-				if err != zqic.ErrGapOverflow || g != full {
-					t.Fatalf("split at %d: err=%v, changed=%t", lo, err, g != full)
+	for lo := range uint64(50) {
+		for hi := lo; hi <= 50; hi++ {
+			span := uint64(1)<<hi - uint64(1)<<lo
+			for _, add := range []bool{false, true} {
+				g := full
+				var err error
+				var want uint64
+				if add {
+					err, want = g.Add(lo, hi), mask|span
+				} else {
+					err, want = g.Remove(lo, hi), mask&^span
 				}
-				continue
-			}
-			if err != nil {
-				t.Fatalf("remove [%d,%d): %v", lo, hi, err)
-			}
-			for i := range uint64(33) {
-				want := i%4 != 0 && (i < lo || i >= hi)
-				if g.Contains(i) != want {
-					t.Fatalf("remove [%d,%d): missing at %d, want %t", lo, hi, i, want)
+				count := bits.OnesCount64(want &^ (want << 1))
+				if count > 8 {
+					if err != zqic.ErrGapOverflow || g != full {
+						t.Fatalf("add=%t [%d,%d) overflow: err=%v, changed=%t", add, lo, hi, err, g != full)
+					}
+					continue
+				}
+				if err != nil || g.Len() != count {
+					t.Fatalf("add=%t [%d,%d): %d gaps, %v, want %d", add, lo, hi, g.Len(), err, count)
+				}
+				for i := range uint64(51) {
+					next := i + uint64(bits.TrailingZeros64(want>>i))
+					if g.Contains(i) != (next == i) || g.ContiguousFrom(i, 51) != min(next, 51) {
+						t.Fatalf("add=%t [%d,%d): offset %d, want mask %b", add, lo, hi, i, want)
+					}
 				}
 			}
 		}
@@ -500,7 +514,7 @@ func TestRingBufferGapSplitOverflowDoesNotExposeMissingSuffix(t *testing.T) {
 
 // Keep a flat history at absolute offsets, including every prior ring turn.
 func TestStreamReassemblyAcrossTurns(t *testing.T) {
-	for _, n := range []int{32, 64, 128, 256, 4096} {
+	for _, n := range []int{32, 64, 128, 256, 1024, 2048, 4096} {
 		t.Run(strconv.Itoa(n), func(t *testing.T) {
 			r := zqic.NewStream(0, n).RecvRing
 			data := make([]byte, n+16*(n+5))
@@ -581,21 +595,23 @@ func TestStreamReassemblyAcrossTurns(t *testing.T) {
 }
 
 func TestStreamReassemblyAllocs(t *testing.T) {
-	r := zqic.NewStream(0, 256).RecvRing
-	var data [253]byte
-	if allocs := testing.AllocsPerRun(100, func() {
-		base := r.ReadOffset()
-		for i := 1; i < len(data); i += 2 {
-			if err := r.Insert(base+uint64(i), data[i:i+1]); err != nil {
-				t.Fatal(err)
+	for _, n := range []int{1024, 2048} {
+		r := zqic.NewStream(0, n).RecvRing
+		data := make([]byte, n-3)
+		if allocs := testing.AllocsPerRun(100, func() {
+			base := r.ReadOffset()
+			for i := 1; i < len(data); i += 2 {
+				if err := r.Insert(base+uint64(i), data[i:i+1]); err != nil {
+					t.Fatal(err)
+				}
 			}
+			if err := r.Insert(base, data); err != nil || r.Available() != len(data) {
+				t.Fatal("repair", err)
+			}
+			r.Advance(uint64(len(data)))
+		}); allocs != 0 {
+			t.Fatalf("window %d: reassembly allocated %v times per turn", n, allocs)
 		}
-		if err := r.Insert(base, data[:]); err != nil || r.Available() != len(data) {
-			t.Fatal("repair", err)
-		}
-		r.Advance(uint64(len(data)))
-	}); allocs != 0 {
-		t.Fatalf("reassembly allocated %v times per turn", allocs)
 	}
 }
 

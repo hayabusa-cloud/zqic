@@ -75,6 +75,16 @@ func NewStreamID(init StreamInitiator, st StreamType, seq uint64) StreamID {
 	return StreamID(seq<<2 | uint64(st)<<1 | uint64(init))
 }
 
+// The local receive mode is independent of the peer's FIN or reset.
+type recvMode uint8
+
+const (
+	recvNormal  recvMode = iota
+	recvPending          // private cursor, storage undecided even with a charged offset
+	recvStopped          // discard payload but track coverage
+	sendOnly
+)
+
 // Stream represents a single QUIC stream with receive and send state.
 // On a connection's send-only streams RecvRing is empty and RecvMaxData is zero.
 type Stream struct {
@@ -82,6 +92,11 @@ type Stream struct {
 	RecvState        StreamRecvState
 	SendState        StreamSendState
 	SendMaxDataKnown bool
+	sendReset        resetKind // zero until reset, including while finishing with FIN
+	finalKnown       bool      // SendCredit is now the final size
+	endAcked         bool      // FIN or the current reset
+	stopReceived     bool
+	retiring         bool
 	RecvRing         *RingBuffer
 	RecvMaxData      uint64 // locally issued receive limit
 	RecvCredit       uint64 // largest receive offset counted against connection flow control
@@ -94,21 +109,23 @@ type Stream struct {
 	ReliableSizeKnown      bool
 	ReliableResetDelivered bool
 	ResetErrorKnown        bool
-	ResetErrorCode         uint64
-	sendOnly               bool
+	recvMode               recvMode
+	resetDelivered         bool
 	h3Closed               bool
 	h3Rejected             bool
 	unannounced            bool
-	resetDelivered         bool
-	readStopped            bool
-	retiring               bool
+	ResetErrorCode         uint64
+	resetErr               error   // shared after the first observation of ResetErrorCode
 	nextEnding             *Stream // queued reset, then retirement only after acknowledgment
 	readNotifyAt           uint64  // zero for first readability, an absolute end, or readPaused
 	readValue              uint64  // pending receive limit, or STOP_SENDING code once stopped
 	readPrev, readNext     *Stream
 	recvWindow             uint64
 	grant                  streamLimit
-	sendProgress
+	writer                 *streamWrite
+	ackedBytes             sequenceSet
+	resetCode              uint64
+	reliableEnd            uint64
 }
 
 type resetKind uint8
@@ -118,24 +135,19 @@ const (
 	reliableReset resetKind = resetKind(FrameResetStreamAt)
 )
 
-type sendProgress struct {
-	writer       *streamWrite
-	ackedBytes   sequenceSet
-	resetCode    uint64
-	reliableEnd  uint64
-	sendReset    resetKind // zero until reset, including while finishing with FIN
-	finalKnown   bool      // SendCredit is now the final size
-	endAcked     bool      // FIN or the current reset
-	stopReceived bool
-}
-
 // NewStream creates a new stream with the given ID and receive buffer
 // capacity (must be a power of two).
 func NewStream(id StreamID, recvBufCap int) *Stream {
-	return &Stream{
-		ID: id, sendOnly: id.Type() == StreamUni && id.Initiator() == StreamInitServer,
-		RecvRing: newReceiveRing(recvBufCap), RecvMaxData: uint64(recvBufCap), recvWindow: uint64(recvBufCap),
+	s := &Stream{
+		ID:          id,
+		RecvRing:    newReceiveRing(recvBufCap),
+		RecvMaxData: uint64(recvBufCap),
+		recvWindow:  uint64(recvBufCap),
 	}
+	if id.Type() == StreamUni && id.Initiator() == StreamInitServer {
+		s.recvMode = sendOnly
+	}
+	return s
 }
 
 type localStreamCount struct {
@@ -217,7 +229,9 @@ func (m *StreamMap) open(init StreamInitiator, kind StreamType, recvBufCap int) 
 			continue
 		}
 		s := m.newStream(id, recvBufCap)
-		s.sendOnly = kind == StreamUni
+		if kind == StreamUni {
+			s.recvMode = sendOnly
+		}
 		m.streams[id] = s
 		count.next = seq + 1
 		return s, nil
@@ -256,7 +270,7 @@ func (s *Stream) IsTerminal() bool {
 		(s.RecvState == StreamRecvDataRecvd && s.ReliableSizeKnown && s.ReliableResetDelivered)
 	sendDone := s.SendState == StreamSendDataRecvd || s.SendState == StreamSendResetRecvd
 	if s.ID.Type() == StreamUni {
-		if s.sendOnly {
+		if s.recvMode == sendOnly {
 			return sendDone
 		}
 		return recvDone

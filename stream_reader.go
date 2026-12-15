@@ -25,7 +25,8 @@ const readPaused uint64 = MaxVarint + 1
 
 // StreamReader returns the reader for an existing receive direction when the
 // flight was configured with OnReadable. Looking up an implicitly opened
-// stream creates its record. Looking up an ID never opens it.
+// peer stream creates its record without reserving a receive buffer.
+// Looking up an ID never opens it.
 func (f *ApplicationFlight) StreamReader(id StreamID) (StreamReader, error) {
 	c := f.conn
 	s, ok := c.lookupReceive(id)
@@ -51,10 +52,13 @@ func (r StreamReader) ID() StreamID {
 // stream. A gap returns iox.ErrWouldBlock. After consumption, FIN yields
 // io.EOF and a reliable reset yields StreamResetError at its promised offset.
 func (r StreamReader) Peek() (first, second []byte, err error) {
-	if err := r.readError(); err != nil {
+	if err := r.checkRead(); err != nil {
 		return nil, nil, err
 	}
 	s := r.stream
+	if err := s.readEnd(); err != nil {
+		return nil, nil, err
+	}
 	n := s.readableBytes()
 	if n == 0 {
 		return nil, nil, s.shortRead(s.RecvRing.ReadOffset())
@@ -63,21 +67,35 @@ func (r StreamReader) Peek() (first, second []byte, err error) {
 	return first, second, nil
 }
 
-func (r StreamReader) readError() error {
+// Connection closure and local cancellation take precedence over the peer's result.
+func (r StreamReader) checkRead() error {
 	if r.conn == nil || r.conn.applicationClosed() {
 		return ErrInvalidTransition
 	}
-	s := r.stream
-	if s.readStopped {
+	if r.stream.recvMode == recvStopped {
 		return io.ErrClosedPipe
 	}
+	return nil
+}
+
+// Peek and Readable report a settled end. Consume checks its count instead.
+func (s *Stream) readEnd() error {
 	if s.resetDelivered {
-		return StreamResetError{Code: s.ResetErrorCode}
+		return s.resetError()
 	}
 	if s.RecvState == StreamRecvDataRead {
 		return io.EOF
 	}
 	return nil
+}
+
+// The peer can shorten the promised prefix, but the reset code is fixed.
+// Convert it to error only when a caller first observes the reset.
+func (s *Stream) resetError() error {
+	if s.resetErr == nil {
+		s.resetErr = StreamResetError{Code: s.ResetErrorCode}
+	}
+	return s.resetErr
 }
 
 // Readable checks for n contiguous bytes at the current cursor. On
@@ -97,10 +115,13 @@ func (r StreamReader) readError() error {
 // A connection close ends the wait. Handle it in OnConnectionClose, where
 // [ApplicationFlight.CloseCause] identifies the cause.
 func (r StreamReader) Readable(n int) error {
-	if err := r.readError(); err != nil {
+	if err := r.checkRead(); err != nil {
 		return err
 	}
 	s := r.stream
+	if err := s.readEnd(); err != nil {
+		return err
+	}
 	off := s.RecvRing.ReadOffset()
 	if n <= 0 || n > r.conn.recvBufferSize || uint64(n) > MaxVarint-off {
 		return ErrOutOfWindow
@@ -125,7 +146,7 @@ func (s *Stream) shortRead(end uint64) error {
 		return iox.ErrWouldBlock
 	}
 	if s.ReliableSizeKnown {
-		return StreamResetError{Code: s.ResetErrorCode}
+		return s.resetError()
 	}
 	return io.EOF
 }
@@ -134,11 +155,8 @@ func (s *Stream) shortRead(end uint64) error {
 // count beyond that prefix returns ErrOutOfWindow and leaves the cursor and
 // flow credit intact. Consume(0) is a no-op while the reader is open.
 func (r StreamReader) Consume(n int) error {
-	if r.conn == nil || r.conn.applicationClosed() {
-		return ErrInvalidTransition
-	}
-	if r.stream.readStopped {
-		return io.ErrClosedPipe
+	if err := r.checkRead(); err != nil {
+		return err
 	}
 	if n == 0 {
 		return nil
@@ -185,7 +203,7 @@ func (s *Stream) completeReadPrefix(end uint64) bool {
 }
 
 func (c *Conn) notifyReadable(s *Stream, n int) {
-	if s.readStopped || s.readNotifyAt == readPaused || c.applicationClosed() {
+	if s.recvMode == recvStopped || s.readNotifyAt == readPaused || c.applicationClosed() {
 		return
 	}
 	terminal := s.resetDelivered || s.RecvState == StreamRecvDataRead || s.RecvState == StreamRecvDataRecvd

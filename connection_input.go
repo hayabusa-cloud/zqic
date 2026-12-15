@@ -384,7 +384,7 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 		}
 
 	case f.Type == FrameStreamDataBlocked:
-		if st := c.recvStream(StreamID(f.StreamID)); st != nil && c.introduceStream(st) {
+		if st := c.recvStream(StreamID(f.StreamID), 0); st != nil && c.introduceStream(st) {
 			if f.MaxData >= st.RecvMaxData {
 				c.updateStreamCredit(st, true)
 			}

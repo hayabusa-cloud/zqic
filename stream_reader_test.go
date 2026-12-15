@@ -469,6 +469,58 @@ func TestStreamReaderReadableShortEnd(t *testing.T) {
 	}
 }
 
+func TestStreamReaderResetObservations(t *testing.T) {
+	for _, mode := range []string{"ordinary", "shorter promise", "local stop"} {
+		t.Run(mode, func(t *testing.T) {
+			p := appParams()
+			p.ReliableResetEnabled = true
+			f, s, r := stopFlight(t, zqic.ClientRole, p, func(zqic.StreamReader) {})
+			now := time.Unix(1, 0)
+			id := uint64(s.ID)
+			// Exercise a code outside the runtime's small integer table.
+			want := zqic.StreamResetError{Code: zqic.MaxVarint}
+			alias := r
+			receive := func(pn int64, frame []byte) {
+				t.Helper()
+				if err := f.Receive(pn, frame, now); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if mode == "ordinary" {
+				receive(0, appResetCode(id, 2, want.Code))
+			} else {
+				receive(0, appResetAtCode(id, 4, 2, want.Code))
+				receive(1, appStream(id, 0, "ab", false))
+				if n := testing.AllocsPerRun(100, func() {
+					if err := r.Readable(3); err != want {
+						t.Fatal("short read", err)
+					}
+				}); n != 0 {
+					t.Errorf("repeated short read allocated %g times", n)
+				}
+				if mode == "local stop" {
+					if err := alias.StopRead(7); err != nil || r.Readable(1) != io.ErrClosedPipe {
+						t.Fatal("stop with unread bytes", err)
+					}
+					return
+				}
+				receive(2, appResetAtCode(id, 4, 1, want.Code))
+				a, b, err := alias.Peek()
+				if err != nil || string(a)+string(b) != "a" || alias.Consume(1) != nil {
+					t.Fatal("shortened prefix", a, b, err)
+				}
+			}
+			if n := testing.AllocsPerRun(100, func() {
+				if _, _, err := r.Peek(); err != want || alias.Readable(1) != want || r.StopRead(7) != want {
+					t.Fatal("terminal reset", err)
+				}
+			}); n != 0 {
+				t.Errorf("repeated reset observations allocated %g times", n)
+			}
+		})
+	}
+}
+
 func TestStreamReaderTerminalWakeAndSibling(t *testing.T) {
 	now := time.Unix(3, 0)
 	p := appParams()

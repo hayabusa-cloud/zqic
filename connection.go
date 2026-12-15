@@ -102,7 +102,7 @@ func NewConn(handler ServerHandler, initialMaxData uint64, initialMaxStreamsBidi
 		localMaxAckDelay:    25 * time.Millisecond,
 		largestAckedPN:      -1,
 		localAckExponent:    3, peerAckExponent: 3,
-		recvWindow:      initialMaxData,
+		recvWindow:      min(initialMaxData, uint64(MaxVarint)),
 		recvBufferSize:  defaultStreamRecvBuffer,
 		localStreamData: [3]uint64{defaultStreamRecvBuffer, defaultStreamRecvBuffer, defaultStreamRecvBuffer},
 		localMaxStreams: [2]uint64{initialMaxStreamsBidi, initialMaxStreamsUni},

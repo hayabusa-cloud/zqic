@@ -111,7 +111,7 @@ func (q *readQueue) clear() {
 }
 
 func (s *Scheduler) hasStreamGrant(st *Stream) bool {
-	return !st.readStopped && (st.readPrev != nil || s.readGrants.head == st)
+	return st.recvMode != recvStopped && (st.readPrev != nil || s.readGrants.head == st)
 }
 
 func (s *Scheduler) queueStreamGrant(st *Stream, limit uint64) {
@@ -125,7 +125,7 @@ func (s *Scheduler) queueStreamGrant(st *Stream, limit uint64) {
 
 func (s *Scheduler) removeStreamGrant(st *Stream) {
 	st.grant.unlink()
-	if !st.readStopped {
+	if st.recvMode != recvStopped {
 		s.readGrants.remove(st)
 	}
 }

@@ -111,7 +111,9 @@ func (f *ApplicationFlight) RaiseReceiveWindow(window uint64) error {
 // the stream's read offset. An owner can call it from OnStream, including
 // for an earlier stream implicitly opened by the same peer. A larger window
 // queues MAX_STREAM_DATA even when the initial window was zero.
-// The first increase from zero reserves the configured receive capacity.
+// An increase from zero reserves the configured receive capacity.
+// With positive initial credit, the first increase on a peer stream
+// reserves that capacity if it precedes any payload, FIN or reset.
 // Smaller or equal requests have no effect. An unavailable direction returns
 // [ErrInvalidTransition]. A window above [ApplicationConfig.StreamBufferSize]
 // returns [ErrOutOfWindow].
@@ -131,8 +133,9 @@ func (f *ApplicationFlight) RaiseStreamReceiveWindow(id StreamID, window uint64)
 		st = c.materializeStream(id)
 	}
 	if window > st.recvWindow {
-		if st.recvWindow == 0 {
+		if st.recvMode == recvPending || st.recvWindow == 0 {
 			c.reserveStreamReceive(st, c.recvBufferSize)
+			st.recvMode = recvNormal
 		}
 		st.recvWindow = window
 		c.updateStreamCredit(st, true)
@@ -147,16 +150,19 @@ func creditDue(current, target, window uint64, force bool) bool {
 	return target > current && (force || target-current >= max(1, window/2))
 }
 
+func (c *Conn) nextConnLimit() uint64 {
+	return c.recvWindow + min(c.recvReleased, MaxVarint-c.recvWindow)
+}
+
 func (c *Conn) updateConnCredit(force bool) {
-	window := min(c.recvWindow, uint64(MaxVarint))
-	target := window + min(c.recvReleased, MaxVarint-window)
-	if creditDue(c.FlowCtrl.MaxData(), target, window, force || c.Scheduler.maxDataPending || c.FlowCtrl.Available() == 0) {
+	target := c.nextConnLimit()
+	if creditDue(c.FlowCtrl.MaxData(), target, c.recvWindow, force || c.Scheduler.maxDataPending || c.FlowCtrl.Available() == 0) {
 		c.Scheduler.EnqueueMaxData(target)
 	}
 }
 
 func (st *Stream) canGrantCredit() bool {
-	return st != nil && !st.sendOnly && st.RecvState == StreamRecvRecv && !st.readStopped
+	return st != nil && st.RecvState == StreamRecvRecv && (st.recvMode == recvNormal || st.recvMode == recvPending)
 }
 
 func (st *Stream) nextStreamLimit() uint64 {
@@ -194,7 +200,9 @@ func (c *Conn) prepareStreamGrant(sid StreamID, limit uint64) *Stream {
 
 func (c *Conn) retryLostCredit(path uint64, packets []int64) {
 	if c.maxDataCarrier.lostOn(path, packets) {
-		c.Scheduler.EnqueueMaxData(c.FlowCtrl.MaxData())
+		// A replacement is already due. Include small returns whether
+		// they preceded the loss report or followed it.
+		c.Scheduler.EnqueueMaxData(max(c.FlowCtrl.MaxData(), c.nextConnLimit()))
 	}
 	if c.pathLimitCarrier.lostOn(path, packets) {
 		c.Scheduler.EnqueueMaxPathID(c.localMaxPathID)

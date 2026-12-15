@@ -142,3 +142,104 @@ func TestReliableResetCreditOverlap(t *testing.T) {
 		})
 	}
 }
+
+func TestReliableResetGrantLoss(t *testing.T) {
+	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
+		peer, id := zqic.ClientRole, uint64(0)
+		if role == zqic.ClientRole {
+			peer, id = zqic.ServerRole, 1
+		}
+		for _, ackFirst := range []bool{false, true} {
+			local := appParams()
+			local.InitialMaxData = 8
+			local.ReliableResetEnabled = true
+			f := appFlight(t, role, local, appParams(), nil)
+			keys := appConfig(t, peer, appParams(), local, nil).Keys
+			now := time.Unix(3010, 0)
+			if err := f.Receive(0, appResetAt(id, 5, 1), now); err != nil {
+				t.Fatal(err)
+			}
+			var wire [1200]byte
+			// Lose MAX_DATA 12, then acknowledge three newer packets.
+			for i := range 4 {
+				if i != 0 {
+					if err := f.QueueDatagram(nil); err != nil {
+						t.Fatal(err)
+					}
+				}
+				p, buf := appPrepare(t, f, wire[:], now)
+				if i == 0 {
+					checkResetGrant(t, keys, buf, now, 12)
+				}
+				appSent(t, appPublish(t, p, now), len(buf))
+				now = now.Add(time.Millisecond)
+			}
+			ack := appSingleACK(nil, 3)
+			ack[len(ack)-1] = 2
+			// The second reset fits even without the lost grant. Its one
+			// released byte is below the threshold for an independent update.
+			reset := appResetAt(id+4, 2, 1)
+			first, last := reset, ack
+			if ackFirst {
+				first, last = ack, reset
+			}
+			if err := f.Receive(1, append(first, last...), now); err != nil {
+				t.Fatal(err)
+			}
+			p, buf := appPrepare(t, f, wire[:], now)
+			checkResetGrant(t, keys, buf, now, 13)
+			appSent(t, appPublish(t, p, now), len(buf))
+			if err := f.Receive(2, appResetAt(id+8, 6, 6), now); err != nil {
+				t.Fatal(role, ackFirst, err)
+			}
+		}
+	}
+}
+
+func TestReliableResetBatchedCredit(t *testing.T) {
+	for _, role := range []zqic.Role{zqic.ClientRole, zqic.ServerRole} {
+		peer := zqic.ServerRole
+		if role == zqic.ServerRole {
+			peer = zqic.ClientRole
+		}
+		for _, sent := range []bool{true, false} {
+			local := appParams()
+			local.InitialMaxData = 8
+			local.ReliableResetEnabled = true
+			f, st, _ := stopFlight(t, role, local, func(zqic.StreamReader) {
+				t.Fatal("an offset without data cannot satisfy a read")
+			})
+			other, err := f.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(3008, 0)
+			// Return one byte below the grant threshold. The next stream
+			// can charge six bytes, one short of its eventual final size.
+			if err := f.Receive(0, appResetAt(uint64(st.ID), 2, 1), now); err != nil {
+				t.Fatal(err)
+			}
+			id := uint64(other.ID)
+			if err := f.Receive(1, appStream(id, 6, "", false), now); err != nil {
+				t.Fatal(err)
+			}
+			// Exhaustion alone must flush the byte, even without DATA_BLOCKED.
+			var wire [1200]byte
+			p, data := appPrepare(t, f, wire[:], now)
+			keys := appConfig(t, peer, appParams(), local, nil).Keys
+			checkResetGrant(t, keys, data, now, 9)
+			a := appPublish(t, p, now)
+			if err := f.Receive(2, appResetAt(id, 7, 7), now); err != nil || other.RecvCredit != 6 || other.ReliableSizeKnown {
+				t.Fatal("reset used unsettled credit", role, err, other.RecvCredit)
+			}
+			if sent {
+				appSent(t, a, len(data))
+				if other.RecvCredit != 7 || !other.ReliableSizeKnown {
+					t.Fatal("reset did not resume", role, other.RecvCredit)
+				}
+			} else if _, err := a.Release(zqic.DatagramUnsent, 0); err != (zqic.TransportCloseError{Code: zqic.FlowControlError}) || other.RecvCredit != 6 {
+				t.Fatal("unissued credit", role, err, other.RecvCredit)
+			}
+		}
+	}
+}

@@ -384,15 +384,33 @@ func TestImplicitStopReadIntroduction(t *testing.T) {
 }
 
 func TestImplicitStopReadCoverage(t *testing.T) {
+	t.Run("direct", func(t *testing.T) { checkImplicitStopReadCoverage(t, false) })
+	t.Run("reader", func(t *testing.T) { checkImplicitStopReadCoverage(t, true) })
+}
+
+func checkImplicitStopReadCoverage(t *testing.T, throughReader bool) {
+	t.Helper()
 	local := appParams()
 	local.InitialMaxData, local.InitialMaxStreamDataUni, local.InitialMaxStreamsUni = 67, 67, 2
 	h := new(streamReadHandler)
-	f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+	cfg := appConfig(t, zqic.ClientRole, local, appParams(), h)
+	if throughReader {
+		cfg.OnReadable = func(zqic.StreamReader) { t.Fatal("stopped reader woke") }
+	}
+	f, err := zqic.NewApplicationFlight(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
 	now := time.Unix(58, 0)
 	if err := f.Receive(0, appStream(7, 0, "", false), now); err != nil {
 		t.Fatal(err)
 	}
-	if err := f.StopRead(3, 7); err != nil {
+	if throughReader {
+		r, err := f.StreamReader(3)
+		if err != nil || r.StopRead(7) != nil {
+			t.Fatal("stopping reader", err)
+		}
+	} else if err := f.StopRead(3, 7); err != nil {
 		t.Fatal(err)
 	}
 	var pn int64

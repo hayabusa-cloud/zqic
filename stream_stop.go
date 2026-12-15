@@ -18,11 +18,7 @@ func (f *ApplicationFlight) StopRead(id StreamID, code uint64) error {
 		if code > MaxVarint {
 			return ErrVarintTooLarge
 		}
-		// No bytes have arrived and the stopped window cannot grow. Keep
-		// coverage for the initial grant without allocating payload buffers.
-		st = f.conn.newStreamState(id)
-		st.RecvRing = &RingBuffer{mask: uint64(f.conn.recvBufferSize - 1), holes: receiveHoles(st.RecvMaxData)}
-		f.conn.Streams.Insert(st)
+		st = f.conn.newPendingStream(id)
 	}
 	return (StreamReader{f.conn, st}).StopRead(code)
 }
@@ -39,7 +35,7 @@ func (r StreamReader) StopRead(code uint64) error {
 	if code > MaxVarint {
 		return ErrVarintTooLarge
 	}
-	if st.readStopped {
+	if st.recvMode == recvStopped {
 		if st.readValue == code {
 			return nil
 		}
@@ -47,15 +43,19 @@ func (r StreamReader) StopRead(code uint64) error {
 	}
 	if st.resetDelivered || st.RecvState == StreamRecvResetRecvd ||
 		st.RecvState == StreamRecvDataRecvd && st.ReliableSizeKnown && st.RecvRing.readOff >= st.ReliableSize {
-		return StreamResetError{Code: st.ResetErrorCode}
+		return st.resetError()
 	}
 	if st.RecvState == StreamRecvDataRead {
 		return io.EOF
 	}
 	c.Scheduler.removeStreamGrant(st)
 	c.releaseReadSuffix(st, 0)
-	st.readStopped, st.readValue = true, code
 	ring := st.RecvRing
+	if st.recvMode == recvPending {
+		// No bytes have arrived and the initial grant can no longer grow.
+		ring.reserveFixedHoles(st.RecvMaxData, st.RecvMaxData)
+	}
+	st.recvMode, st.readValue = recvStopped, code
 	ring.buf, ring.scratch = nil, nil
 	c.updateConnCredit(false)
 	if c.completeStoppedRead(st) {

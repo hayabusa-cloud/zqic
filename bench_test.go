@@ -186,7 +186,7 @@ func BenchmarkCryptoReassembly(b *testing.B) {
 }
 
 func BenchmarkStreamReassembly(b *testing.B) {
-	for _, size := range []struct{ window, chunk int }{{4096, 128}, {65536, 1024}} {
+	for _, size := range []struct{ window, chunk int }{{1024, 32}, {4096, 128}, {65536, 1024}} {
 		n, step := size.window, size.chunk
 		data := make([]byte, n)
 		for i := range data {

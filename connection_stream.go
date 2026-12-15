@@ -18,7 +18,7 @@ func (c *Conn) finishStream(st *Stream) {
 		return
 	}
 	st.h3Closed = true
-	if st.sendOnly && st.sendReset != 0 {
+	if st.recvMode == sendOnly && st.sendReset != 0 {
 		if p := c.H3State.pushOnStream(uint64(st.ID)); p != nil {
 			c.H3State.settlePush(p.id, &c.H3State.canceledPushes)
 		}
@@ -46,7 +46,7 @@ func (c *Conn) sendControlStream(sid StreamID) *Stream {
 		}
 		return c.materializeStream(sid)
 	}
-	return c.recvStream(sid)
+	return c.recvStream(sid, 0)
 }
 
 // A nil stream with ok=true is already open by use of a higher ID.
@@ -75,7 +75,20 @@ func (c *Conn) lookupReceive(id StreamID) (*Stream, bool) {
 }
 
 func (c *Conn) materializeStream(sid StreamID) *Stream {
+	if !c.exposesStream(sid) {
+		return c.newPendingStream(sid)
+	}
 	st := c.newStream(sid, c.recvBufferSize)
+	c.Streams.Insert(st)
+	return st
+}
+
+// A handle needs a stable cursor. Even a control frame that triggers
+// OnStream leaves the receive storage undecided.
+func (c *Conn) newPendingStream(sid StreamID) *Stream {
+	st := c.newStreamState(sid)
+	st.RecvRing.mask = uint64(c.recvBufferSize - 1)
+	st.recvMode = recvPending
 	c.Streams.Insert(st)
 	return st
 }
@@ -234,13 +247,32 @@ func (c *Conn) initialReceiveWindow(id StreamID) uint64 {
 	return c.localStreamData[1]
 }
 
-// Initial limits and introduction depend on the stream ID, regardless of
-// whether the owner needs payload storage.
+// OpenStream and a standalone Conn's stream map expose the ring itself.
+// A flight delivers peer streams only through handler spans or StreamReader.
+func (c *Conn) exposesStream(id StreamID) bool {
+	return !c.ownsStreamState || id.Initiator() == c.initiator
+}
+
 func (c *Conn) newStreamState(id StreamID) *Stream {
+	var st *Stream
+	if c.exposesStream(id) {
+		// A caller can keep the ring without retaining the stream.
+		st = &Stream{RecvRing: new(RingBuffer)}
+	} else {
+		record := new(struct {
+			stream Stream
+			ring   RingBuffer
+		})
+		st = &record.stream
+		st.RecvRing = &record.ring
+	}
 	local := id.Initiator() == c.initiator
-	st := &Stream{ID: id, sendOnly: local && id.Type() == StreamUni, unannounced: !local}
+	st.ID = id
+	st.unannounced = !local
 	c.initSendLimit(st)
-	if !st.sendOnly {
+	if local && id.Type() == StreamUni {
+		st.recvMode = sendOnly
+	} else {
 		st.RecvMaxData = c.initialReceiveWindow(id)
 		st.recvWindow = st.RecvMaxData
 	}
@@ -249,10 +281,9 @@ func (c *Conn) newStreamState(id StreamID) *Stream {
 
 func (c *Conn) newStream(id StreamID, capacity int) *Stream {
 	st := c.newStreamState(id)
-	st.RecvRing = new(RingBuffer)
 	// A flight can wait for the first positive grant before reserving
 	// storage. A standalone Conn also accepts caller-sized rings.
-	if st.sendOnly || c.ownsStreamState && st.recvWindow == 0 {
+	if st.recvMode == sendOnly || c.ownsStreamState && st.recvWindow == 0 {
 		return st
 	}
 	if uint64(capacity) < st.RecvMaxData {
@@ -263,11 +294,8 @@ func (c *Conn) newStream(id StreamID, capacity int) *Stream {
 }
 
 func (c *Conn) reserveStreamReceive(st *Stream, capacity int) {
-	// A flight delivers peer streams only through handler spans or
-	// StreamReader. OpenStream and a standalone Conn's stream map expose
-	// the ring itself, so Peek must also handle a wrap in one slice.
-	singleSlice := !c.ownsStreamState || st.ID.Initiator() == c.initiator
-	st.RecvRing.reserveReceive(capacity, singleSlice)
+	// Exposed rings also support single-slice reads across a wrap.
+	st.RecvRing.reserveReceive(capacity, c.exposesStream(st.ID))
 }
 
 func (c *Conn) checkSendCredit(sid StreamID, st *Stream, end uint64) bool {

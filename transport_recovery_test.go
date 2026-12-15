@@ -421,8 +421,10 @@ func TestCreditQueueAndLoss(t *testing.T) {
 	p, retry := c.Tick(now)
 	repeated, limit := readGrants(p)
 	delete(grants, 0)
-	if retry <= first || limit != conn || !maps.Equal(grants, repeated) {
-		t.Fatalf("retry %d stream grants %v want %v, connection limit %d want %d", retry, repeated, grants, limit, conn)
+	// Renew the lost connection grant with the 2048 bytes released
+	// since its first transmission. Stream 0 has a newer carrier.
+	if want := conn + 2048; retry <= first || limit != want || !maps.Equal(grants, repeated) {
+		t.Fatalf("retry %d stream grants %v want %v, connection limit %d want %d", retry, repeated, grants, limit, want)
 	}
 }
 

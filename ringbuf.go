@@ -23,11 +23,12 @@ type RingBuffer struct {
 	highOff uint64 // one past the highest offset ever written
 	gaps    GapSet
 	// STREAM and CRYPTO receivers spill the gap table into a bitmap.
-	// Slots outside [readOff, highOff) are always clear, as are received
-	// slots. Neither in-order extension nor consumption needs a bitmap write.
-	holes     []uint64
-	sparse    bool
-	sparseEnd uint64 // first missing offset while sparse
+	// Received slots and slots outside [readOff, highOff) are clear.
+	// A fixed window can omit whole words known to stay clear.
+	holes       []uint64 // external bitmap when the gap table is too small
+	inlineWords uint8    // bitmap words that reuse gaps.bounds while sparse
+	sparse      bool
+	sparseEnd   uint64 // first missing offset while sparse
 }
 
 // NewRingBuffer creates a standalone ring with room for eight gaps.
@@ -60,25 +61,40 @@ func newReceiveRing(capacity int) *RingBuffer {
 // the peer can send any bytes.
 func (r *RingBuffer) reserveReceive(capacity int, singleSlice bool) {
 	r.reserve(capacity, singleSlice)
-	r.holes = receiveHoles(uint64(capacity))
+	r.reserveHoles(uint64(capacity))
 }
 
 // A final size within the initial grant precludes wrap. Keep the original
 // mask so consumed bytes still map to their slots during overlap checks.
-func (r *RingBuffer) reserveFinal(end uint64, gaps bool) {
+func (r *RingBuffer) reserveFinal(end, offset uint64) {
 	r.buf = make([]byte, end)
-	if gaps {
-		r.holes = receiveHoles(end)
+	r.reserveFixedHoles(end, offset)
+}
+
+// Only positions before the first known suffix can be missing. Even
+// without a suffix, a gap needs a received byte after it, so the last
+// position in a nonwrapping window can never be a gap.
+func (r *RingBuffer) reserveFixedHoles(end, offset uint64) {
+	if end != 0 {
+		r.reserveHoles(min(offset, end-1))
 	}
 }
 
-// Each gap needs one missing byte and a distinct received byte after it.
-// Reserve a bitmap only if the window can exceed the inline gap table.
-func receiveHoles(window uint64) []uint64 {
-	if window/2 <= maxGaps {
-		return nil
+// Intervals and bits never need to be resident at the same time.
+func (r *RingBuffer) reserveHoles(positions uint64) {
+	words := (positions + 63) / 64
+	if words <= uint64(len(r.gaps.bounds)) {
+		r.inlineWords = uint8(words)
+	} else {
+		r.holes = make([]uint64, words)
 	}
-	return make([]uint64, (window+63)/64)
+}
+
+func (r *RingBuffer) bitmap() []uint64 {
+	if r.inlineWords != 0 {
+		return r.gaps.bounds[:r.inlineWords]
+	}
+	return r.holes
 }
 
 // Insert writes data at the given stream offset into the ring buffer.
@@ -167,12 +183,17 @@ func (r *RingBuffer) equalAt(offset uint64, data []byte) bool {
 
 // Check one physical word at a time, even for alternating single-byte gaps.
 func (r *RingBuffer) checkSparseOverlap(start uint64, data []byte, previous bool) (first, last uint64, ok bool) {
+	words := r.bitmap()
 	end := start + uint64(len(data))
 	first, last = end, end
 	for start < end {
 		i, shift, n := r.wordSpan(start, end)
+		if i >= uint64(len(words)) {
+			// The rest is resident, including the whole original FIN suffix.
+			return first, last, previous || r.equalAt(start, data)
+		}
 		all := uint64(1)<<n - 1
-		holes := (r.holes[i] >> shift) & all
+		holes := (words[i] >> shift) & all
 		resident := holes
 		if !previous {
 			if holes != 0 {
@@ -219,17 +240,10 @@ func (r *RingBuffer) recordRange(offset, end uint64) error {
 			r.highOff = max(r.highOff, end)
 			return nil
 		}
-		if r.holes == nil {
+		if r.holes == nil && r.inlineWords == 0 {
 			return err
 		}
-		// Both insertion and splitting leave the full table intact on overflow.
-		for i := range r.gaps.Len() {
-			g := r.gaps.Get(i)
-			r.setHoles(g.Start, g.End, true)
-		}
-		r.sparseEnd = r.gaps.Get(0).Start
-		r.gaps.Reset()
-		r.sparse = true
+		r.spillGaps()
 	}
 	if offset > r.highOff {
 		r.setHoles(r.highOff, offset, true)
@@ -244,6 +258,24 @@ func (r *RingBuffer) recordRange(offset, end uint64) error {
 	return nil
 }
 
+// Overflow leaves the eight intervals intact. Save them on the stack
+// only when their own words will hold the bitmap.
+func (r *RingBuffer) spillGaps() {
+	gaps := &r.gaps
+	if r.inlineWords != 0 {
+		saved := r.gaps
+		gaps = &saved
+		clear(r.gaps.bounds[:r.inlineWords])
+	}
+	for i := range gaps.Len() {
+		g := gaps.Get(i)
+		r.setHoles(g.Start, g.End, true)
+	}
+	r.sparseEnd = gaps.Get(0).Start
+	r.gaps.Reset()
+	r.sparse = true
+}
+
 // wordSpan stops at both a word boundary and the wrap of a sub-word ring.
 func (r *RingBuffer) wordSpan(start, end uint64) (index, shift, n uint64) {
 	i := start & r.mask
@@ -251,22 +283,30 @@ func (r *RingBuffer) wordSpan(start, end uint64) (index, shift, n uint64) {
 }
 
 func (r *RingBuffer) setHoles(start, end uint64, missing bool) {
+	words := r.bitmap()
 	for start < end {
 		i, shift, n := r.wordSpan(start, end)
 		mask := (uint64(1)<<n - 1) << shift
 		if missing {
-			r.holes[i] |= mask
+			words[i] |= mask
 		} else {
-			r.holes[i] &^= mask
+			if i >= uint64(len(words)) {
+				return // A stopped reader can clear through the fixed suffix.
+			}
+			words[i] &^= mask
 		}
 		start += n
 	}
 }
 
 func (r *RingBuffer) firstHole(start uint64) uint64 {
+	words := r.bitmap()
 	for start < r.highOff {
 		i, shift, n := r.wordSpan(start, r.highOff)
-		if bit := uint64(bits.TrailingZeros64(r.holes[i] >> shift)); bit < n {
+		if i >= uint64(len(words)) {
+			break
+		}
+		if bit := uint64(bits.TrailingZeros64(words[i] >> shift)); bit < n {
 			return start + bit
 		}
 		start += n

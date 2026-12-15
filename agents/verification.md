@@ -20,17 +20,23 @@ For stream opening, check each direction across grants, a held send, loss and wi
 
 ```sh
 GOWORK=off go test -count=1 -run '^Test(Service)?(StreamAvailable|PeerStreamWindow)' .
-GOWORK=off go test -count=1 -run '^Test(StreamReceive|StreamReaderReadable|ReceiveWindowPublication|Implicit|PeerStreamFirstControl|PeerStreamReplyAtIntroduction|ServiceReplyOnFirstGrant|CloseDuringStreamIntroduction|StreamCredit.*OwnerClose|FeedbackRejectedRequest)' .
-GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive|ImplicitStopRead)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
+GOWORK=off go test -count=1 -run '^Test(StreamReceive|StreamReaderReadable|StreamReaderResetObservations|ReceiveWindowPublication|Implicit|PeerStreamFirstControl|PeerStreamReplyAtIntroduction|ServiceReplyOnFirstGrant|CloseDuringStreamIntroduction|StreamCredit.*OwnerClose|FeedbackRejectedRequest)' .
+GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive|ImplicitReader|ImplicitStopRead)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
 `BenchmarkZeroWindowOpen` opens 64 bidirectional streams per flight with zero reply credit. Compare `waiting` with `granted`, which includes the first one-byte grant. Both cases include stream records and map growth and exclude flight setup and packet output.
 
-`BenchmarkPeerStreamReceive` measures the first frame on each of 64 peer streams per flight. It includes stream setup and excludes flight and frame construction. Compare `initial` (one byte received) with `first-grant` (an empty frame and a grant of 64 bytes). For a one-byte frame with FIN, compare eager delivery (`fin`), a retained reader (`retained-fin`) and a missing 20-byte prefix (`gap-fin`).
+`BenchmarkPeerStreamReceive` measures the first frame on each of 64 peer streams per flight. It includes stream setup and excludes flight and frame construction. Compare `initial` (one byte received) with `first-grant` (an empty frame and a grant of 64 bytes). For a one-byte frame with FIN, compare eager delivery (`fin`), a retained reader (`retained-fin`) and a missing 20-byte prefix (`gap-fin`). The `short-gap-fin` case leaves 16 missing bytes before a 48-byte suffix. All possible gaps fit inline.
 
-Compare `reset` (RESET_STREAM with final size zero) and `reset-at-zero` (RESET_STREAM_AT with final size four and no promised bytes) with `fin`. None needs payload or gap storage. Both `reset-at-prefix` and `reset-at-gap` promise two bytes. Their final sizes of four and 21 exercise inline gaps and bitmap reservation respectively. These cases measure the reset frame alone, before any promised data arrives.
+The `empty` and `empty-offset` cases receive no payload and no FIN. The former uses offset zero. The latter charges 64 bytes of connection credit per stream. Compare both with `initial` at the two receive capacities.
 
-`BenchmarkImplicitStopRead` stops 64 implicitly opened streams per flight. Each starts with 64 bytes of credit. Compare allocations per stop at buffer capacities of 128 and 65,536 bytes. The timer includes the new stream record and map growth. Flight setup and the first peer frame run outside the timer.
+Compare `reset` (RESET_STREAM with final size zero) and `reset-at-zero` (RESET_STREAM_AT with final size four and no promised bytes) with `fin`. None needs payload or gap storage. Both `reset-at-prefix` and `reset-at-gap` promise two bytes. At final size four, all gaps fit as intervals. At size 21, a bitmap may be needed and fits in the same table. These cases measure the reset frame alone, before any promised data arrives.
+
+`TestStreamReceiveFirstFrameAllocations` checks when a separate bitmap becomes necessary. A FIN carrying one byte crosses that threshold at offset 1,025. An empty FIN or a reset with a positive reliable size crosses it at final size 1,026.
+
+`TestStreamReaderResetObservations` checks repeated reads with the largest application error code. The first observation can allocate the error value. Reader copies share it even if a reliable reset later shortens the promised prefix.
+
+`BenchmarkImplicitReader` looks up a reader and waits for one byte on each of 64 implicitly opened streams. Each starts with 64 bytes of credit. Compare the wait alone with an increase to 128 bytes, one byte with or without FIN, and a reset. `BenchmarkImplicitStopRead` stops each stream directly. At capacities of 128 and 65,536 bytes, both benchmarks include record creation and map growth. Flight setup, opening the higher ID and building frames run outside the timer.
 
 For local ACKs, check range eviction, the delay on each side of a pending send and duplicate delivery across a service handoff. The benchmark measures PING dispatch and ACK policy with consecutive and alternate packet numbers. It excludes packet encoding and socket I/O.
 
@@ -131,11 +137,11 @@ Run `GOWORK=off go test -count=1 -v -run '^Example' .` to check the documented o
 To check [stream reassembly](transport/streams.md), compare the ring to an absolute byte history across wraps. The Linux service test waits for a full suffix, delivers alternate bytes first, then repairs the gaps with one overlapping STREAM frame and FIN.
 
 ```sh
-GOWORK=off go test -count=1 -run '^Test(GapSetRemove.*|StreamReassembly.*|StreamReaderRetransmissionAcrossWrap|StopReadSparseCoverage|ServiceReassemblyAcrossWrap|RingBufferGapSplitOverflowDoesNotExposeMissingSuffix)$' .
+GOWORK=off go test -count=1 -run '^Test(GapSet.*|StreamReassembly.*|StreamReaderRetransmissionAcrossWrap|StopReadSparseCoverage|ServiceReassemblyAcrossWrap|RingBufferGapSplitOverflowDoesNotExposeMissingSuffix)$' .
 GOWORK=off go test -run '^$' -bench '^Benchmark(StreamReassembly|StreamDuplicate|StreamRepair|PausedSparsePrefix|RingBufferNextMessageBatch)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```
 
-`StreamReassembly` measures insertion, a two-span peek and consumption of one 4 KiB or 64 KiB window. It uses 128-byte and 1 KiB chunks respectively. Compare ordered delivery, one gap and alternating gaps.
+`StreamReassembly` measures insertion, a two-span peek and consumption of one window. The 1, 4 and 64 KiB windows use 32, 128 and 1,024-byte chunks respectively. Compare ordered delivery, one gap and alternating gaps. Alternating gaps exercise bitmap conversion in the interval table at 1 KiB and in separate storage at the larger sizes.
 
 `StreamDuplicate` replays a wrapped 1,152-byte range behind zero, eight or sixteen gaps. It counts bytes checked while the reader stays paused. `StreamRepair` varies the size of alternating runs before a full 8 KiB retransmission. It counts each delivered byte once. `PausedSparsePrefix` measures a repeated peek without consumption. Compare allocations and time within each workload on the same host.
 
@@ -170,7 +176,7 @@ GOWORK=off go test -race -run '^TestService(ParkedAppendOffers|AppendWakeDuringG
 GOWORK=off go test -race -run '^Test(PacingWriterCredit|StreamWriterCreditPass|StreamWriterCreditRefresh|ApplicationTerminalStreamGrants)$' .
 GOWORK=off go test -race -run '^Test(ByteCredit.*|BlockedWriterFeedback|ReceiveWindowPublication|ServiceWriterAtZeroCredit|ServiceBlockedAppendWaitsForGrantWake|ServiceAbortWithParkedAppend)$' .
 GOWORK=off go test -race -run '^Test(StreamGrant.*|CreditQueueAndLoss|StopReadGrantAlreadyPublished|ServiceRetainedReaderReturnsCredit)$' .
-GOWORK=off go test -race -run '^Test(Service)?ReliableReset(ReturnsCredit|CreditOverlap)$' .
+GOWORK=off go test -race -run '^Test(Service)?ReliableReset(ReturnsCredit|CreditOverlap|BatchedCredit|GrantLoss)$' .
 GOWORK=off go test -race -run '^Test(StreamWriterResetAt.*|StreamRecoveryShorterReset|ServiceAppendOnClosedWriter)$' .
 GOWORK=off go test -run '^$' -bench '^BenchmarkService(ParkedAppends|ConnectionBlockedAppends)$' -benchmem -benchtime=200ms -count=10 -cpu=1 .
 ```

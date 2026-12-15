@@ -13,8 +13,6 @@ var (
 	ErrOverlap     = errors.New("zqic: duplicate or overlapping data")
 )
 
-// maxGaps is the maximum number of gaps tracked inline. If more gaps
-// accumulate, ErrGapOverflow is returned to trigger an ACK.
 const maxGaps = 8
 
 // Gap represents a range of missing bytes [Start, End).
@@ -22,154 +20,111 @@ type Gap struct {
 	Start, End uint64
 }
 
-// GapSet is a stack-allocated sorted interval tracker for out-of-order
-// stream data. It tracks up to maxGaps non-overlapping gaps.
+// GapSet tracks up to eight disjoint gaps in offset order.
+// Its zero value is empty.
 type GapSet struct {
-	gaps [maxGaps]Gap
-	len  int
+	// Each boundary toggles membership. Even indices start gaps.
+	bounds [2 * maxGaps]uint64
+	n      int
 }
 
 // Reset clears all tracked gaps.
-func (g *GapSet) Reset() {
-	g.len = 0
-}
+func (g *GapSet) Reset() { g.n = 0 }
 
 // Len returns the number of tracked gaps.
-func (g *GapSet) Len() int {
-	return g.len
-}
+func (g *GapSet) Len() int { return g.n / 2 }
 
-// Get returns the i-th gap (unchecked bounds for performance).
+// Get returns the i-th gap for 0 <= i < g.Len().
 func (g *GapSet) Get(i int) Gap {
-	return g.gaps[i]
+	return Gap{g.bounds[2*i], g.bounds[2*i+1]}
 }
 
-// Contains reports whether off is inside a tracked missing-byte interval.
-func (g *GapSet) Contains(off uint64) bool {
-	for i := 0; i < g.len; i++ {
-		gap := g.gaps[i]
-		if off < gap.Start {
-			return false
-		}
-		if off < gap.End {
-			return true
-		}
-	}
-	return false
-}
-
-// Add inserts a gap [start, end) into the set, maintaining sorted
-// non-overlapping order. Merges adjacent or overlapping gaps.
-func (g *GapSet) Add(start, end uint64) error {
-	if start >= end {
-		return nil
-	}
-
-	// Find insertion point.
-	insertAt := 0
-	for insertAt < g.len && g.gaps[insertAt].End < start {
-		insertAt++
-	}
-
-	// Merge with overlapping/adjacent gaps.
-	mergeStart := start
-	mergeEnd := end
-	mergeFrom := insertAt
-
-	for mergeFrom < g.len && g.gaps[mergeFrom].Start <= end {
-		if g.gaps[mergeFrom].Start < mergeStart {
-			mergeStart = g.gaps[mergeFrom].Start
-		}
-		if g.gaps[mergeFrom].End > mergeEnd {
-			mergeEnd = g.gaps[mergeFrom].End
-		}
-		mergeFrom++
-	}
-
-	// Number of gaps being replaced.
-	removed := mergeFrom - insertAt
-
-	if removed == 0 {
-		// Pure insertion.
-		if g.len >= maxGaps {
-			return ErrGapOverflow
-		}
-		copy(g.gaps[insertAt+1:], g.gaps[insertAt:g.len])
-		g.gaps[insertAt] = Gap{mergeStart, mergeEnd}
-		g.len++
-		return nil
-	}
-
-	// Replace [insertAt..mergeFrom) with the merged gap.
-	g.gaps[insertAt] = Gap{mergeStart, mergeEnd}
-	if removed > 1 {
-		copy(g.gaps[insertAt+1:], g.gaps[mergeFrom:g.len])
-		g.len -= removed - 1
-	}
-	return nil
-}
-
-// Remove marks bytes [start, end) as received, splitting or shrinking
-// existing gaps. It returns ErrGapOverflow when a full gap set cannot
-// represent a required split.
-func (g *GapSet) Remove(start, end uint64) error {
-	if start >= end {
-		return nil
-	}
-
+// rank counts the boundaries at or before off.
+func (g *GapSet) rank(off uint64) int {
 	i := 0
-	for i < g.len && g.gaps[i].End <= start {
+	for i < g.n && g.bounds[i] <= off {
 		i++
 	}
-	if i == g.len || g.gaps[i].Start >= end {
+	return i
+}
+
+// Contains reports whether off is inside a gap.
+func (g *GapSet) Contains(off uint64) bool { return g.rank(off)&1 != 0 }
+
+// ContiguousFrom returns the end of the readable run from off, capped at
+// maxOff. It returns off when that position is inside a gap.
+func (g *GapSet) ContiguousFrom(off, maxOff uint64) uint64 {
+	i := g.rank(off)
+	if i&1 != 0 {
+		return off
+	}
+	if i == g.n {
+		return maxOff
+	}
+	return min(g.bounds[i], maxOff)
+}
+
+// Add marks [start, end) as missing, merging adjacent gaps. It returns
+// ErrGapOverflow without changing the set if the new gap cannot fit.
+func (g *GapSet) Add(start, end uint64) error {
+	return g.assign(start, end, 1)
+}
+
+// Remove marks [start, end) as received. It returns ErrGapOverflow
+// without changing the set if a split cannot fit.
+func (g *GapSet) Remove(start, end uint64) error {
+	return g.assign(start, end, 0)
+}
+
+// Set the boundary count's parity on [start, end). Odd means missing.
+func (g *GapSet) assign(start, end uint64, parity int) error {
+	if start >= end {
 		return nil
 	}
-
-	// Only a range strictly inside the first intersecting gap can grow
-	// the table. Check it before any mutation so overflow leaves it intact.
-	if gap := g.gaps[i]; gap.Start < start {
-		if end < gap.End {
-			if g.len == maxGaps {
-				return ErrGapOverflow
-			}
-			copy(g.gaps[i+2:], g.gaps[i+1:g.len])
-			g.gaps[i+1] = Gap{end, gap.End}
-			g.gaps[i].End = start
-			g.len++
+	// A forward jump in the ring always starts past the last gap.
+	if g.n == 0 || g.bounds[g.n-1] < start {
+		if parity == 0 {
 			return nil
 		}
-		g.gaps[i].End = start
+		if g.n == len(g.bounds) {
+			return ErrGapOverflow
+		}
+		g.bounds[g.n], g.bounds[g.n+1] = start, end
+		g.n += 2
+		return nil
+	}
+	// Discard the boundaries in [start, end], including both endpoints.
+	// Restore each endpoint only if the state outside differs from the
+	// new state inside. This also merges touching intervals.
+	i := 0
+	for i < g.n && g.bounds[i] < start {
 		i++
 	}
-
-	// Drop all covered gaps in one move, keeping any right fragment.
 	j := i
-	for j < g.len && g.gaps[j].End <= end {
+	for j < g.n && g.bounds[j] <= end {
 		j++
 	}
-	if j < g.len && g.gaps[j].Start < end {
-		g.gaps[j].Start = end
+	left, right := i&1 != parity, j&1 != parity
+	k := i
+	if left {
+		k++
 	}
-	if j != i {
-		copy(g.gaps[i:], g.gaps[j:g.len])
-		g.len -= j - i
+	if right {
+		k++
 	}
+	n := g.n - j + k
+	if n > len(g.bounds) {
+		return ErrGapOverflow
+	}
+	if j != k && j < g.n {
+		copy(g.bounds[k:], g.bounds[j:g.n])
+	}
+	if left {
+		g.bounds[i] = start
+	}
+	if right {
+		g.bounds[k-1] = end
+	}
+	g.n = n
 	return nil
-}
-
-// ContiguousFrom returns the first contiguous run starting at off.
-// Returns off if there is a gap at that offset.
-func (g *GapSet) ContiguousFrom(off, maxOff uint64) uint64 {
-	for i := 0; i < g.len; i++ {
-		if g.gaps[i].Start <= off && g.gaps[i].End > off {
-			return off
-		}
-		if g.gaps[i].Start > off {
-			if g.gaps[i].Start < maxOff {
-				return g.gaps[i].Start
-			}
-			return maxOff
-		}
-	}
-	return maxOff
 }
