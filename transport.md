@@ -131,6 +131,8 @@ Only a blocked `Write` or `Writable` requests `OnWritable`. If you use both APIs
 
 For length-prefixed messages, count every byte of the current message, including header bytes accepted by earlier writes. If you abandon the message before writing any of it, you can reuse the stream. If you abandon it after writing a prefix, call `writer.CloseWrite()` and send the next message on a fresh stream. Otherwise its bytes can complete the abandoned header or payload. The receiving application discards an incomplete message at FIN.
 
+For example, a four-byte header announces a two-byte value. If the grant ends after the header, the writer reports four accepted bytes and the receiver sees an incomplete message at FIN. With [sess](https://pkg.go.dev/code.hybscloud.com/sess), keep the receive suspension from `sess.Step` while decoding the value. Resume it once with both bytes, or discard it if the stream ends early. A replacement stream starts with its own header and receive action. [Framed append test](service_linux_test.go)
+
 Queuing stream bytes, FIN, a DATAGRAM or other transport output on an adopted connection wakes its service. A retained reader can call `Consume` after both peers go idle. As the runtime is polled, the service advertises any new byte credit. Finishing a peer-initiated stream can also return a stream slot, even when neither byte limit changes.
 
 ### Closing a connection or the service
@@ -145,7 +147,7 @@ Closing or resetting a writer settles a parked append with its accepted count an
 
 You can call `svc.Close()` from a receive callback. The current callback can finish. Shutdown discards undelivered stream bytes, later frames in the same packet and input waiting for a send result. Further calls to `flight.Receive` or `flight.OpenPacket` return the service error. The owner calls `OnConnectionClose` once for each connection that was still open. A connection that had already terminated keeps its original cause.
 
-When the service or runtime stops during a pending `Dial` or `Accept`, the owner retires its reference and reports the shutdown cause through `OnError`. Each failed opening reports once. Calling `ref.Abort(cause)` yourself cancels that opening without a separate error callback.
+When the service or runtime stops during a pending `Dial` or `Accept`, the owner retires its reference and reports the shutdown cause through `OnError`. Each failed opening reports once. Normal shutdown never calls `OnError` with a zero reference, even if a callback calls `rt.Stop()` with output waiting to be sent. Calling `ref.Abort(cause)` yourself cancels that opening without a separate error callback.
 
 A local TLS alert can reach `OnError` while the opening still holds its slot to send `CONNECTION_CLOSE`. A permanent failure to prepare or submit that close releases the slot silently. When a permanent send error is the opening's first failure, its callback can admit a replacement immediately.
 

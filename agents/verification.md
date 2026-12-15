@@ -173,6 +173,7 @@ To check how unrelated traffic affects parked writers, send a one-byte DATAGRAM 
 
 ```sh
 GOWORK=off go test -race -run '^TestService(ParkedAppendOffers|AppendWakeDuringGrant|AppendSharedACKAbort|AppendAfterSlotReuse)$' .
+GOWORK=off go test -race -run '^TestService(SubmissionCapacity|RuntimeStopAfterAppend|OpeningShutdown|CloseWithPendingAppend)$' .
 GOWORK=off go test -race -run '^Test(PacingWriterCredit|StreamWriterCreditPass|StreamWriterCreditRefresh|ApplicationTerminalStreamGrants)$' .
 GOWORK=off go test -race -run '^Test(ByteCredit.*|BlockedWriterFeedback|ReceiveWindowPublication|ServiceWriterAtZeroCredit|ServiceBlockedAppendWaitsForGrantWake|ServiceAbortWithParkedAppend)$' .
 GOWORK=off go test -race -run '^Test(StreamGrant.*|CreditQueueAndLoss|StopReadGrantAlreadyPublished|ServiceRetainedReaderReturnsCredit)$' .

@@ -29,7 +29,8 @@ type ServiceConfig struct {
 	// OnError receives a connection reference for a protocol or send error.
 	// A pending direct opening reports its failure or the service's shutdown
 	// cause once. Explicit cancellation by ConnRef.Abort is silent. A zero
-	// reference reports a terminal host error. The callback runs on the owner.
+	// reference reports a terminal host error. Normal shutdown never
+	// reports a zero reference. The callback runs on the owner.
 	OnError func(ConnRef, error)
 }
 
@@ -85,7 +86,7 @@ func NewService(cfg ServiceConfig) (*Service, error) {
 	}
 	s.host, err = urex.NewDatagrams(urex.DatagramOptions{
 		Attempts: true, Receives: cfg.Receives, Records: 1, MaxPacket: cfg.MaxPacket,
-		OnPacket: s.input, OnError: s.fail,
+		OnPacket: s.input, OnError: s.stop,
 		OnAttempt:  func(urex.PacketAttempt) { _ = s.driver.Wake() },
 		OnWritable: s.writable,
 	})
@@ -269,16 +270,15 @@ func (s *Service) Err() error {
 func (s *Service) Close() { s.stop(urex.ErrClosed) }
 
 func (s *Service) stop(err error) {
-	if s.Err() == nil {
-		s.endpoint.stopErr = err
-		s.host.Close()
-		_ = s.driver.Wake()
+	if s.Err() != nil {
+		return
 	}
-}
-
-func (s *Service) fail(err error) {
-	if s.Err() == nil {
-		s.stop(err)
+	s.endpoint.stopErr = err
+	s.host.Close()
+	_ = s.driver.Wake()
+	// A callback can stop the runtime before the driver receives Stop.
+	// Host admission already returns ErrClosed during that interval.
+	if err != urex.ErrClosed {
 		s.report(ConnRef{}, err)
 	}
 }
@@ -327,7 +327,8 @@ func (s *Service) writable(w urex.PacketWait, err error) {
 	}
 	s.wait = urex.PacketWait{}
 	if err != nil {
-		s.fail(err)
+		s.stop(err)
+		return
 	}
 	_ = s.driver.Wake()
 }
@@ -335,7 +336,7 @@ func (s *Service) writable(w urex.PacketWait, err error) {
 func (s *Service) park(kind urex.PacketWaitKind) {
 	w, err := s.host.WaitWritable(kind)
 	if err != nil {
-		s.fail(err)
+		s.stop(err)
 		return
 	}
 	s.wait = w
@@ -417,7 +418,7 @@ func (s *Service) send(now time.Time) {
 			return
 		}
 		if err != nil {
-			s.fail(err)
+			s.stop(err)
 			return
 		}
 		out, err := s.endpoint.Prepare(d.Bytes(), now)
@@ -473,7 +474,7 @@ func (s *Service) send(now time.Time) {
 	result, _ := target.Observe()
 	s.attempt, err = s.out.Published(result.PublishedAt)
 	if err != nil {
-		s.fail(err)
+		s.stop(err)
 	}
 }
 

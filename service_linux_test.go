@@ -1729,6 +1729,109 @@ func TestServiceCloseWithHeldInput(t *testing.T) {
 	}
 }
 
+func TestServiceRuntimeStopAfterAppend(t *testing.T) {
+	p := newServicePair(t, "udp4", nil)
+	p.awaitIdle(t)
+	w := p.writer(t)
+	calls := 0
+	if err := p.ends[0].Append(w, []byte("data"), nil, func(n int, err error) {
+		calls++
+		if n != 4 || err != nil {
+			t.Errorf("append returned %d, %v", n, err)
+		}
+		// The host will refuse the packet before the driver's stop callback.
+		// The fixture rejects any extra OnError report.
+		p.runtime.Stop()
+	}); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Poll(); err != nil {
+		t.Fatal(err)
+	}
+	if err := p.runtime.Shutdown(); err != nil {
+		t.Fatal(err)
+	}
+	if calls != 1 || p.flights[0].CloseCause() != urex.ErrClosed || len(p.events[1].streamData) != 0 {
+		t.Fatalf("replies %d, cause %v, peer received %q", calls, p.flights[0].CloseCause(), p.events[1].streamData)
+	}
+}
+
+func TestServiceSubmissionCapacity(t *testing.T) {
+	for _, action := range []string{"resume", "reset", "close"} {
+		t.Run(action, func(t *testing.T) {
+			p := newServicePair(t, "udp4", nil)
+			p.awaitIdle(t)
+			w := p.writer(t)
+
+			// Leave the receives armed but hold every request context
+			// that TrySubmit could use for the first protected packet.
+			ring := p.runtime.Ring()
+			var held []*uring.ExtSQE
+			for ext := ring.ExtSQE(); ext != nil; ext = ring.ExtSQE() {
+				held = append(held, ext)
+			}
+			release := func() {
+				for _, ext := range held {
+					ring.PutExtSQE(ext)
+				}
+				held = nil
+			}
+			defer release()
+			if len(held) == 0 {
+				t.Fatal("no submission capacity to withhold")
+			}
+			var checks, replies, accepted int
+			var result error
+			err := p.ends[0].Append(w, []byte("abcdef"), func(zqic.StreamWriter) bool {
+				checks++
+				return true
+			}, func(n int, err error) {
+				replies++
+				accepted, result = n, err
+			})
+			if err != nil {
+				t.Fatal(err)
+			}
+			p.pollUntil(t, func() bool { return checks > 0 && p.pollIdle(t) })
+			peer := &p.events[1]
+			if checks != 1 || replies != 0 || p.flights[0].BytesInFlight() != 0 || len(peer.streamData) != 0 {
+				t.Fatalf("blocked send advanced: checks %d, replies %d, peer received %q", checks, replies, peer.streamData)
+			}
+
+			var want error
+			switch action {
+			case "reset":
+				if err := w.ResetWrite(19); err != nil {
+					t.Fatal(err)
+				}
+				want = io.ErrClosedPipe
+			case "close":
+				p.ends[0].Close()
+				want = urex.ErrClosed
+			}
+			if want != nil {
+				// The suffix can retire even while the host is blocked.
+				p.pollUntil(t, func() bool { return replies > 0 })
+			}
+			release()
+			wantData, wantN := "", 4
+			switch action {
+			case "resume":
+				wantData, wantN = "abcdef", 6
+				p.pollUntil(t, func() bool { return len(peer.streamData) >= wantN })
+			case "reset":
+				p.pollUntil(t, func() bool { return peer.resetCode == 19 })
+			}
+			if err := p.runtime.Shutdown(); err != nil {
+				t.Fatal(err)
+			}
+			if replies != 1 || accepted != wantN || result != want || string(peer.streamData) != wantData {
+				t.Fatalf("replies %d, append (%d, %v), peer received %q", replies, accepted, result, peer.streamData)
+			}
+		})
+	}
+}
+
 func TestServiceCloseWithPendingAppend(t *testing.T) {
 	p := newServicePair(t, "udp4", nil)
 	w := p.writer(t)
