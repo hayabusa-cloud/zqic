@@ -29,7 +29,8 @@ func ExampleService_BindFD() {
 	opts := urex.DefaultRuntimeOptions()
 	opts.Options = []func(*uring.Options){func(ring *uring.Options) {
 		ring.Entries = uring.EntriesPico
-		ring.LockedBufferMem = 1 << 18
+		ring.ReadBufferNum = 2 * ring.Entries
+		ring.LockedBufferMem = uring.BufferSizeLarge
 	}}
 	rt, err := urex.NewRuntime(urex.Apply(urex.NoopHandler{}, svc.Middleware()), opts)
 	if err != nil {

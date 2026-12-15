@@ -40,9 +40,61 @@ func serviceRuntimeOptions() urex.RuntimeOptions {
 	opts.Options = []func(*uring.Options){func(o *uring.Options) {
 		o.Entries = uring.EntriesPico
 		o.ReadBufferNum = 2 * o.Entries
-		o.LockedBufferMem = 1 << 18
+		// The UDP host owns its packet buffers. Reserve one registered buffer.
+		o.LockedBufferMem = uring.BufferSizeLarge
 	}}
 	return opts
+}
+
+func TestServiceAdmissionBeforeBind(t *testing.T) {
+	ep := zqic.EndpointConfig{Capacity: 1, LocalCIDLength: 2}
+	for _, cfg := range []zqic.ServiceConfig{
+		{},
+		{EndpointConfig: ep, MaxPacket: zqic.MaxDatagramSize - 1},
+		{EndpointConfig: ep, MaxPacket: 65536},
+		{EndpointConfig: ep, PendingAppends: -1},
+	} {
+		if s, err := zqic.NewService(cfg); s != nil || err != zqic.ErrTransportParam {
+			t.Fatal("invalid service limits", cfg, err)
+		}
+	}
+	if s, err := zqic.NewService(zqic.ServiceConfig{EndpointConfig: ep, Receives: -1}); s != nil || err != urex.ErrInvalidParam {
+		t.Fatal("invalid receive count", err)
+	}
+
+	s, err := zqic.NewService(zqic.ServiceConfig{EndpointConfig: ep})
+	if err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BindFD(-1); err == nil || s.LocalAddr().IsValid() || s.Err() != nil {
+		t.Fatal("failed bind changed service state", err)
+	}
+	if _, err := s.Accept(nil); err != zqic.ErrDatagramPath {
+		t.Fatal("accept before bind", err)
+	}
+	if _, err := s.Dial(zqic.DatagramPath{}, nil); err != zqic.ErrDatagramPath {
+		t.Fatal("dial before bind", err)
+	}
+	// An unmounted service must leave a valid descriptor with its caller.
+	fd, err := sock.NewNetUDPSocket(false)
+	if err != nil {
+		t.Fatal(err)
+	}
+	defer func() {
+		if err := fd.Close(); err != nil {
+			t.Error("caller lost descriptor", err)
+		}
+	}()
+	if err := fd.Bind(sock.NewSockaddrInet4([4]byte{127, 0, 0, 1}, 0)); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.BindFD(fd.FD().Raw()); err != urex.ErrClosed || s.LocalAddr().IsValid() {
+		t.Fatal("bind before mounting", err)
+	}
+	s.Close()
+	if err := s.BindFD(fd.FD().Raw()); err != urex.ErrClosed {
+		t.Fatal("bind after close", err)
+	}
 }
 
 func newServicePair(t *testing.T, network string, read func(zqic.StreamReader)) *servicePair {
@@ -1483,6 +1535,29 @@ func TestServiceBlockedAppendWaitsForGrantWake(t *testing.T) {
 	p.pollUntil(t, func() bool { return replies != 0 })
 	if checks != 2 || replies != 1 {
 		t.Fatalf("explicit grant wake produced %d checks and %d replies", checks, replies)
+	}
+}
+
+func TestServiceAppendRefusal(t *testing.T) {
+	p := newServicePair(t, "udp4", nil)
+	w := p.writer(t)
+	done := func(int, error) { t.Error("refused append called done") }
+	if err := p.ends[1].Append(w, nil, nil, done); err != zqic.ErrInvalidTransition {
+		t.Fatal("foreign writer", err)
+	}
+	s := p.ends[0]
+	if err := s.Append(w, nil, nil, nil); err != zqic.ErrInvalidTransition {
+		t.Fatal("missing completion", err)
+	}
+	if err := w.CloseWrite(); err != nil {
+		t.Fatal(err)
+	}
+	if err := s.Append(w, nil, nil, done); err != io.ErrClosedPipe {
+		t.Fatal("finished writer", err)
+	}
+	s.Close()
+	if err := s.Append(w, nil, nil, done); err != urex.ErrClosed {
+		t.Fatal("closed owner", err)
 	}
 }
 

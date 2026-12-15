@@ -489,6 +489,9 @@ func TestServiceOpeningAdmission(t *testing.T) {
 	s := p.ends[0]
 	path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}
 	client, server := makeOpening(zqic.ClientRole), makeOpening(zqic.ServerRole)
+	if _, err := s.Dial(zqic.DatagramPath{Local: path.Local}, client); err != zqic.ErrDatagramPath {
+		t.Fatal("missing peer", err)
+	}
 	if _, err := s.Dial(path, server); err != zqic.ErrInvalidTransition {
 		t.Fatal(err)
 	}
@@ -518,6 +521,43 @@ func TestServiceOpeningAdmission(t *testing.T) {
 	p.pollUntil(t, func() bool { return expired == r })
 	if err := r.Abort(urex.ErrClosed); err != zqic.ErrInvalidTransition {
 		t.Fatal("expired route", err)
+	}
+}
+
+func TestServiceOpeningRefusalPreservesPreparation(t *testing.T) {
+	p := boundServicePair(t, "udp4", 1, 0, nil)
+	s := p.ends[0]
+	path := zqic.DatagramPath{Local: s.LocalAddr(), Peer: p.ends[1].LocalAddr()}
+	params := appParams()
+	params.MaxUDPPayloadSize = serviceTestMaxPacket + 1
+	cfg := zqic.OpeningConfig{Role: zqic.ServerRole, TLS: openingCredentials(t), LocalCIDLength: 2, Params: &params}
+	server, err := zqic.PrepareOpening(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	if _, err := s.Accept(server); err != zqic.ErrTransportParam {
+		t.Fatal("advertised receive limit exceeds packet capacity", err)
+	}
+	cfg.Role, cfg.Params = zqic.ClientRole, nil
+	client, err := zqic.PrepareOpening(cfg)
+	if err != nil {
+		t.Fatal(err)
+	}
+	s.Close()
+	if _, err := s.Accept(server); err != urex.ErrClosed {
+		t.Fatal("accept after close", err)
+	}
+	if _, err := s.Dial(path, client); err != urex.ErrClosed {
+		t.Fatal("dial after close", err)
+	}
+	if _, err := s.Adopt(path, nil); err != urex.ErrClosed {
+		t.Fatal("adopt after close", err)
+	}
+	if err := server.Close(); err != nil {
+		t.Fatal("refused accept consumed the preparation", err)
+	}
+	if err := client.Close(); err != nil {
+		t.Fatal("refused dial consumed the preparation", err)
 	}
 }
 
