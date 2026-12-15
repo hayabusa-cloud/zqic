@@ -313,6 +313,11 @@ func TestOwnerPushFieldIdentity(t *testing.T) {
 	fields[0], fields[1] = fields[1], fields[0]
 	n = enc.EncodeFieldSection(first[:], fields)
 	saved := dst
+	for _, section := range []string{"\x00", "\x00\x00\x21", "\x00\x00\x29\xff\x00", "\x00\x00\x21x\x81\xff"} {
+		if server.EncodePushPromise(dst[:], 0, []byte(section)) != 0 || saved != dst {
+			t.Fatal("invalid repeat changed a live promise")
+		}
+	}
 	if server.EncodePushPromise(dst[:], 0, first[:n]) != 0 || saved != dst {
 		t.Fatal("reordered fields changed a live promise")
 	}

@@ -448,6 +448,11 @@ func TestContractPushOwnership(t *testing.T) {
 	}
 	server.SetStreamPriority(0, zqic.H3Priority{Urgency: 1})
 	update := zqic.H3Frame{Type: zqic.H3FramePriorityUpdatePush, Payload: []byte{0, 'u', '=', '7'}}
+	for _, typ := range []zqic.H3FrameType{zqic.H3FramePriorityUpdatePush, zqic.H3FramePriorityUpdateRequest} {
+		if code := server.ProcessControlFrame(zqic.H3Frame{Type: typ, Payload: []byte("\x01u=2")}); code != zqic.H3IDError {
+			t.Fatal("unpromised push or invalid request ID", typ, code)
+		}
+	}
 	if code := server.ProcessControlFrame(update); code != 0 || server.StreamPriority(0).Urgency != 1 || server.PushPriority(0).Urgency != 7 {
 		t.Fatal("push priority", code)
 	}
@@ -465,6 +470,9 @@ func TestContractPushOwnership(t *testing.T) {
 	}
 	if n := server.EncodePushStreamHeader(buf[:], 3, 0); n != 2 || server.StreamPriority(3) != want {
 		t.Fatal("push stream binding", n)
+	}
+	if server.EncodePushStreamHeader(buf[:], 7, 0) != 0 || server.EncodePushStreamHeader(buf[:], 1, 0) != 0 {
+		t.Fatal("rebound a live push")
 	}
 	c := newConnWithStreamCredit(nil, 64, 1, 1)
 	c.H3State = &server
@@ -487,6 +495,9 @@ func TestContractPushOwnership(t *testing.T) {
 	}
 	if server.ProcessControlFrame(cancel) != 0 || !server.PushCanceled(0) || server.EncodePushPromise(buf[:], 0, []byte{0, 0}) != 0 {
 		t.Fatal("server canceled promise")
+	}
+	if server.ProcessControlFrame(update) != 0 || server.PushPriority(0) != zqic.DefaultH3Priority() {
+		t.Fatal("late priority update revived a canceled push")
 	}
 }
 
