@@ -312,51 +312,71 @@ func TestStreamWriterReliablePrefix(t *testing.T) {
 }
 
 func TestStreamWriterProtectedStop(t *testing.T) {
+	const body = "headbody"
 	for _, tc := range []struct {
-		name               string
-		minimum, end, code uint64
+		name                         string
+		assigned, minimum, end, code uint64
 	}{
-		{"explicit zero", 0, 0, 9},
-		{"peer stop", 4, 4, 9},
-		{"local reset", 4, 6, 7},
+		{"explicit zero", 0, 0, 0, 9},
+		{"peer stop", 0, 4, 4, 9},
+		{"local reset", 0, 4, 6, 7},
+		{"partial prefix", 2, 4, 4, 9},
+		{"exact prefix", 4, 4, 4, 9},
+		{"assigned beyond prefix", 6, 4, 4, 9},
+		{"local extension", 5, 4, 6, 7},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
 			peer := appParams()
 			peer.ReliableResetEnabled = true
-			peer.InitialMaxData = 0
+			peer.InitialMaxData = tc.assigned
 			h := new(testHandler)
 			f := appFlight(t, zqic.ClientRole, appParams(), peer, h)
 			s, w := openWriter(t, f)
-			if n, err := w.Write([]byte("headbody")); err != nil || n != 8 {
+			if n, err := w.Write([]byte(body)); err != nil || n != len(body) {
 				t.Fatal(n, err)
 			}
 			if err := w.RequireReliablePrefix(tc.minimum); err != nil {
 				t.Fatal(err)
 			}
+			at := time.Unix(1, 0)
+			keys := appConfig(t, zqic.ServerRole, peer, appParams(), nil).Keys
+			var buf [128]byte
+			if tc.assigned != 0 {
+				pn, frames := numberedWriterPacket(t, f, keys, 1200, at)
+				if len(frames) != 1 || frames[0].data != body[:tc.assigned] {
+					t.Fatal("initial assignment", frames)
+				}
+				if err := f.Receive(0, appSingleACK(buf[:], pn), at); err != nil {
+					t.Fatal(err)
+				}
+			}
 			if tc.code == 7 && w.ResetWriteAt(tc.code, tc.end) != nil {
 				t.Fatal("local decision")
 			}
-			at := time.Unix(1, 0)
-			if err := f.Receive(0, []byte{byte(zqic.FrameStopSending), byte(s.ID), 9}, at); err != nil {
+			if err := f.Receive(1, []byte{byte(zqic.FrameStopSending), byte(s.ID), 9}, at); err != nil {
 				t.Fatal(err)
 			}
-			if n, ok := w.FinalSize(); n != 0 || ok != (tc.end == 0) || h.stopSendingSeen != 1 {
+			known := tc.assigned >= tc.end
+			var before uint64
+			if known {
+				before = tc.assigned
+			}
+			if n, ok := w.FinalSize(); n != before || ok != known || h.stopSendingSeen != 1 {
 				t.Fatal("before credit", n, ok, h.stopSendingSeen)
 			}
-			if err := f.Receive(1, []byte{byte(zqic.FrameMaxData), 8}, at); err != nil {
+			if err := f.Receive(2, []byte{byte(zqic.FrameMaxData), byte(len(body))}, at); err != nil {
 				t.Fatal(err)
 			}
-			keys := appConfig(t, zqic.ServerRole, peer, appParams(), nil).Keys
-			want := zqic.Frame{Type: zqic.FrameResetStreamAt, StreamID: uint64(s.ID), ErrorCode: tc.code, Offset: tc.end, FinalSize: tc.end}
-			pn := sendWriterResetPacket(t, f, keys, at, want, "headbody"[:tc.end])
-			if n, ok := w.FinalSize(); !ok || n != tc.end {
+			final := max(tc.assigned, tc.end)
+			want := zqic.Frame{Type: zqic.FrameResetStreamAt, StreamID: uint64(s.ID), ErrorCode: tc.code, Offset: tc.end, FinalSize: final}
+			pn := sendWriterResetPacket(t, f, keys, at, want, body[tc.assigned:final])
+			if n, ok := w.FinalSize(); !ok || n != final {
 				t.Fatal("committed", n, ok)
 			}
-			var buf [128]byte
-			if err := f.Receive(2, appSingleACK(buf[:], pn), at); err != nil || !s.IsTerminal() {
+			if err := f.Receive(3, appSingleACK(buf[:], pn), at); err != nil || !s.IsTerminal() {
 				t.Fatal("recovery", s.SendState, err)
 			}
-			if n, ok := w.FinalSize(); !ok || n != tc.end {
+			if n, ok := w.FinalSize(); !ok || n != final {
 				t.Fatal("after acknowledgment", n, ok)
 			}
 		})

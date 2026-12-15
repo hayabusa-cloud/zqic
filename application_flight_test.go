@@ -179,7 +179,7 @@ func TestApplicationBothRoles(t *testing.T) {
 }
 
 func TestApplicationEarlyCredit(t *testing.T) {
-	for _, kind := range []string{"connection", "stream", "both", "stream-count"} {
+	for _, kind := range []string{"connection", "stream", "both", "reset", "stream-count"} {
 		for _, sent := range []bool{false, true} {
 			name := kind + "/unsent"
 			if sent {
@@ -187,7 +187,7 @@ func TestApplicationEarlyCredit(t *testing.T) {
 			}
 			t.Run(name, func(t *testing.T) {
 				local := appParams()
-				if kind == "connection" || kind == "both" {
+				if kind == "connection" || kind == "both" || kind == "reset" {
 					local.InitialMaxData = 4
 				}
 				if kind == "stream" || kind == "both" {
@@ -200,6 +200,11 @@ func TestApplicationEarlyCredit(t *testing.T) {
 				first, next := appStream(0, 0, "abcd", false), appStream(0, 4, "e", false)
 				want := "abcde"
 				code := zqic.FlowControlError
+				var reset uint64
+				if kind == "reset" {
+					reset, want = 9, "abcd"
+					next = appResetCode(0, 5, reset)
+				}
 				if kind == "stream-count" {
 					first = []byte{byte(zqic.FrameStreamsBlockedBidi), 1}
 					next = appStream(4, 0, "e", false)
@@ -218,7 +223,7 @@ func TestApplicationEarlyCredit(t *testing.T) {
 					t.Fatal(err)
 				}
 				clear(b)
-				if string(h.streamData) != before || string(h.datagramData) != "a" || f.State() != zqic.ConnEstablished {
+				if string(h.streamData) != before || string(h.datagramData) != "a" || h.resetCode != 0 || f.State() != zqic.ConnEstablished {
 					t.Fatal("dependent input escaped", h, f.State())
 				}
 				if err := f.Receive(2, []byte{byte(zqic.FrameDatagramLen), 1, 'x'}, at); err != nil {
@@ -229,12 +234,13 @@ func TestApplicationEarlyCredit(t *testing.T) {
 				}
 				if sent {
 					appSent(t, a, len(w))
-					if string(h.streamData) != want || string(h.datagramData) != "ab" || f.BytesInFlight() != len(w) {
+					if string(h.streamData) != want || string(h.datagramData) != "ab" || h.resetCode != reset || f.BytesInFlight() != len(w) {
 						t.Fatal(h, f.BytesInFlight(), len(w))
 					}
 				} else {
 					_, err := a.Release(zqic.DatagramUnsent, 0)
-					if !errors.Is(err, zqic.TransportCloseError{Code: code}) || f.State() != zqic.ConnClosing || string(h.datagramData) != "a" || string(h.streamData) != before {
+					if !errors.Is(err, zqic.TransportCloseError{Code: code}) || f.State() != zqic.ConnClosing ||
+						string(h.datagramData) != "a" || string(h.streamData) != before || h.resetCode != 0 {
 						t.Fatal(h, err, f.State())
 					}
 				}
@@ -470,6 +476,49 @@ func TestApplicationTerminalStreamGrants(t *testing.T) {
 	}
 	now = now.Add(time.Millisecond) // allow the previous grant's pacing interval
 	send(7, 0)
+}
+
+func TestApplicationBlockedBytesAcrossGrant(t *testing.T) {
+	for _, report := range [][]byte{
+		{byte(zqic.FrameDataBlocked), 0},
+		{byte(zqic.FrameStreamDataBlocked), 0, 0},
+	} {
+		for _, sent := range []bool{false, true} {
+			local := appParams()
+			local.InitialMaxData, local.InitialMaxStreamDataBL = 0, 0
+			h := new(testHandler)
+			f := appFlight(t, zqic.ClientRole, local, appParams(), h)
+			st, err := f.OpenStream()
+			if err != nil {
+				t.Fatal(err)
+			}
+			if err := f.RaiseReceiveWindow(2); err != nil {
+				t.Fatal(err)
+			}
+			if err := f.RaiseStreamReceiveWindow(st.ID, 2); err != nil {
+				t.Fatal(err)
+			}
+			now := time.Unix(150, 0)
+			var buf [1200]byte
+			p, w := appPrepare(t, f, buf[:], now)
+			a := appPublish(t, p, now)
+			// The report depends on the pending grant. The trailing
+			// datagram makes the exact point of suspension observable.
+			input := append(bytes.Clone(report), byte(zqic.FrameDatagram), 'x')
+			if err := f.Receive(0, input, now); err != nil || len(h.datagramData) != 0 {
+				t.Fatal("early report", report, err, h.datagramData)
+			}
+			clear(input)
+			if sent {
+				appSent(t, a, len(w))
+			} else if retry, err := a.Release(zqic.DatagramUnsent, 0); err != nil || retry.Abandon() != nil {
+				t.Fatal("unsent grant", err)
+			}
+			if string(h.datagramData) != "x" || f.State() != zqic.ConnEstablished {
+				t.Fatal("resumed report", report, sent, h.datagramData, f.State())
+			}
+		}
+	}
 }
 
 func TestApplicationBlockedReportAcrossGrant(t *testing.T) {
