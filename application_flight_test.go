@@ -351,12 +351,29 @@ func TestApplicationHandshakeHandoff(t *testing.T) {
 		t.Fatal("different destination", err)
 	}
 	cfg.PeerCID, _ = zqic.NewConnID([]byte("server01"))
+	for _, tc := range []struct {
+		local, peer string
+		want        error
+	}{
+		{"longer than twenty bytes", "server01", zqic.ErrCIDLength},
+		{"client02", "server01", zqic.ErrTransportParam},
+		{"client01", "server02", zqic.ErrTransportParam},
+	} {
+		cfg.Local.InitialSourceCID, cfg.Peer.InitialSourceCID = []byte(tc.local), []byte(tc.peer)
+		if f, err := zqic.NewApplicationFlight(cfg); err != tc.want || f != nil {
+			t.Fatal("inconsistent source IDs", tc.local, tc.peer, err)
+		}
+	}
+	cfg.Local.InitialSourceCID, cfg.Peer.InitialSourceCID = []byte("client01"), []byte("server01")
 	f, err := zqic.NewApplicationFlight(cfg)
 	if err != nil {
 		t.Fatal(err)
 	}
 	if _, err := zqic.NewApplicationFlight(cfg); err == nil {
 		t.Fatal("accepted a second owner")
+	}
+	if err := f.InitiateKeyUpdate(at); err != iox.ErrWouldBlock {
+		t.Fatal("update before confirmation", err)
 	}
 	if err := f.QueueDatagram([]byte("first")); err != nil {
 		t.Fatal(err)
