@@ -14,6 +14,7 @@ type h3RequestFramePhase uint8
 const (
 	h3RequestFrameInitial h3RequestFramePhase = iota
 	h3RequestFrameHeaders
+	h3RequestFrameHeadersOnly
 	h3RequestFrameTrailers
 )
 
@@ -22,9 +23,12 @@ type H3RequestStreamState struct {
 	phase h3RequestFramePhase
 }
 
-// ProcessFrame checks request-message framing and DATA or trailers after final
-// response headers. Use ProcessResponseHeaders for a decoded response field section.
+// ProcessFrame checks request framing and whether a response permits DATA
+// or trailers. Use ProcessResponseHeaders for a decoded response field section.
 func (s *H3RequestStreamState) ProcessFrame(f H3Frame) H3Error {
+	if s.phase == h3RequestFrameHeadersOnly && (f.Type == H3FrameData || f.Type == H3FrameHeaders) {
+		return H3MessageError
+	}
 	switch f.Type {
 	case H3FrameHeaders:
 		switch s.phase {
@@ -128,7 +132,8 @@ func (h *H3ConnState) ProcessRequestStreamFrame(streamID uint64, f H3Frame) H3Er
 
 // ProcessResponseHeaders advances the client receive direction using an already
 // decoded :status. Use zero for trailers. A 1xx response leaves the stream
-// waiting for its final response. Other frames use ProcessRequestStreamFrame.
+// waiting for its final response. A 204 or 304 permits neither DATA nor
+// trailers. Other frames use ProcessRequestStreamFrame.
 func (h *H3ConnState) ProcessResponseHeaders(streamID uint64, status int) H3Error {
 	if h.role != H3EndpointClient {
 		return H3FrameUnexpected
@@ -142,18 +147,23 @@ func (h *H3ConnState) ProcessResponseHeaders(streamID uint64, status int) H3Erro
 
 // ProcessResponseHeaders checks a decoded response field section on this stream.
 // A zero status identifies trailers. An informational status leaves DATA disabled.
+// A 204 or 304 ends the response at the header section.
 func (s *H3RequestStreamState) ProcessResponseHeaders(status int) H3Error {
 	if status != 0 && (status < 100 || status == 101 || status > 599) {
 		return H3MessageError
 	}
 	switch s.phase {
 	case h3RequestFrameInitial:
-		if status == 0 {
+		switch {
+		case status == 0:
 			return H3MessageError
-		}
-		if status >= 200 {
+		case status == 204 || status == 304:
+			s.phase = h3RequestFrameHeadersOnly
+		case status >= 200:
 			s.phase = h3RequestFrameHeaders
 		}
+	case h3RequestFrameHeadersOnly:
+		return H3MessageError
 	case h3RequestFrameHeaders:
 		if status != 0 {
 			return H3MessageError

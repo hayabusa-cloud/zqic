@@ -8,7 +8,9 @@ Use the HTTP/3 connection state to process requests, responses, push and priorit
 
 `QpackEncoder.EncodeFieldSection` writes a complete field section. A short destination returns zero and preserves its contents for a retry.
 
-A client passes wire frames to `H3ConnState.ProcessRequestStreamFrame`. With an existing field decoder, pass a HEADERS section's decoded status to `ProcessResponseHeaders(streamID, status)` and use zero for trailers. Any number of informational responses can precede the final response. DATA becomes valid after the final response. [HTTP/3 messages](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)
+A client passes wire frames to `H3ConnState.ProcessRequestStreamFrame`. With an existing field decoder, pass a HEADERS section's decoded status to `ProcessResponseHeaders(streamID, status)` and use zero for trailers. Informational responses can precede the final response. DATA before the final response headers or after trailers returns `H3FrameUnexpected`. [HTTP/3 messages](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)
+
+[204 No Content](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.5) and [304 Not Modified](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5) end at the header section. With either decoder, subsequent DATA or trailers on that stream return `H3MessageError`.
 
 ## Server push
 

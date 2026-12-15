@@ -6,6 +6,7 @@ package zqic_test
 
 import (
 	"bytes"
+	"strconv"
 	"testing"
 	"time"
 
@@ -325,6 +326,97 @@ func TestContractResponseSequence(t *testing.T) {
 	}
 	if code := h.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FrameData}); code != zqic.H3FrameUnexpected {
 		t.Fatal("DATA after trailers", code)
+	}
+}
+
+func TestContractResponseFields(t *testing.T) {
+	// QPACK literal name and value, both Huffman encoded. The name is
+	// :status. A decoded length of four must not be mistaken for three.
+	const status = "\x2d\xb8\x84\x8d\x36\xa3"
+	const ok = status + "\x82\x10\x01"
+	const tag = "\x2c\xf2\xb2\x47\x37\x82\x1c\x64" // x-tag: abc
+	for _, tc := range []struct {
+		name, fields string
+		want         zqic.H3Error
+	}{
+		{"literal status and field", ok + tag, 0},
+		{"missing status", tag, zqic.H3MessageError},
+		{"duplicate status", ok + ok, zqic.H3MessageError},
+		{"four digits", status + "\x83\x10\x00\x0f", zqic.H3MessageError},
+		{"switching protocols", status + "\x03" + "101", zqic.H3MessageError},
+		{"truncated literal", status, zqic.QpackDecompressionFailed},
+		{"invalid name padding", "\x29\xff\x00", zqic.QpackDecompressionFailed},
+		{"invalid status padding", status + "\x81\xff", zqic.QpackDecompressionFailed},
+		{"invalid field padding", ok + "\x21x\x81\xff", zqic.QpackDecompressionFailed},
+	} {
+		h := zqic.NewH3ConnState(zqic.H3Settings{})
+		headers := zqic.H3Frame{Type: zqic.H3FrameHeaders, Payload: []byte("\x00\x00" + tc.fields)}
+		if code := h.ProcessRequestFrame(headers); code != tc.want {
+			t.Errorf("%s returned %v, want %v", tc.name, code, tc.want)
+		}
+		if code := h.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FrameData}); (code == 0) != (tc.want == 0) {
+			t.Errorf("DATA after %s returned %v", tc.name, code)
+		}
+	}
+}
+
+func TestContractDecodedResponses(t *testing.T) {
+	server := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
+	if code := server.ProcessResponseHeaders(0, 200); code != zqic.H3FrameUnexpected {
+		t.Fatal("server processed response", code)
+	}
+	h := zqic.NewH3ConnState(zqic.H3Settings{})
+	for _, step := range []struct {
+		id     uint64
+		status int
+		want   zqic.H3Error
+	}{
+		{0, 103, 0}, {4, 201, 0},
+		{8, 204, 0}, {12, 304, 0},
+		{0, 0, zqic.H3MessageError}, {4, 200, zqic.H3MessageError},
+		{8, 0, zqic.H3MessageError}, {12, 0, zqic.H3MessageError},
+		{0, 200, 0}, {4, 0, 0},
+		{4, 0, zqic.H3FrameUnexpected}, {0, 0, 0},
+	} {
+		if got := h.ProcessResponseHeaders(step.id, step.status); got != step.want {
+			t.Fatalf("stream %d status %d returned %v, want %v", step.id, step.status, got, step.want)
+		}
+	}
+}
+
+func TestContractHeadersOnlyResponses(t *testing.T) {
+	enc := zqic.NewQpackEncoder(0)
+	headers := func(name, value string) zqic.H3Frame {
+		t.Helper()
+		var buf [64]byte
+		n := enc.EncodeFieldSection(buf[:], []zqic.QpackEntry{{Name: name, Value: value}})
+		if n == 0 {
+			t.Fatal("encode", name, value)
+		}
+		return zqic.H3Frame{Type: zqic.H3FrameHeaders, Payload: buf[:n]}
+	}
+	for _, status := range []int{204, 304} {
+		final := headers(":status", strconv.Itoa(status))
+		for _, next := range []zqic.H3Frame{
+			{Type: zqic.H3FrameData},
+			{Type: zqic.H3FrameData, Payload: []byte("x")},
+			headers("x-trailer", "end"),
+		} {
+			h := zqic.NewH3ConnState(zqic.H3Settings{})
+			if code := h.ProcessRequestFrame(final); code != 0 {
+				t.Fatal("final response", status, code)
+			}
+			if code := h.ProcessRequestFrame(next); code != zqic.H3MessageError {
+				t.Errorf("wire status %d followed by %+v returned %v", status, next, code)
+			}
+			var s zqic.H3RequestStreamState
+			if code := s.ProcessResponseHeaders(status); code != 0 {
+				t.Fatal("decoded status", status, code)
+			}
+			if code := s.ProcessFrame(next); code != zqic.H3MessageError {
+				t.Errorf("decoded status %d followed by %+v returned %v", status, next, code)
+			}
+		}
 	}
 }
 
