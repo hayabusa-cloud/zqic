@@ -274,11 +274,16 @@ Suppose the writer accepted `abcdefgh` across two appends. With `w.ResetWriteAt(
 
 If the peer omitted `ReliableResetEnabled`, a positive `end` returns `ErrReliableResetUnsupported`. An offset beyond the accepted bytes returns `ErrInvalidTransition`. Either refusal leaves the writer unchanged. Repeating the current reset succeeds. A different reset, a write after reset or a reset after FIN and all data have been acknowledged returns `io.ErrClosedPipe`.
 
-Peer STOP_SENDING reaches `Handler.OnStopSending`. By default, if prefix
-bytes still need credit, the owner cancels them and sends a plain reset at
-the assigned offset. A blocked `Service.Append` finishes with its accepted
-count and `io.ErrClosedPipe` when the writer ends. The receive half of a
-bidirectional stream can continue. Closing the connection revokes its writers.
+Peer STOP_SENDING reaches `Handler.OnStopSending`. By default the owner
+cancels any prefix still waiting for credit and sends RESET_STREAM at the
+assigned offset. For replies on peer-initiated bidirectional streams, a
+peer that supports reliable reset receives RESET_STREAM_AT with reliable
+size zero. This also applies when STOP_SENDING opens the stream before
+the first byte arrives.
+
+A blocked `Service.Append` finishes with its accepted count and
+`io.ErrClosedPipe` when the writer ends. The receive half of a bidirectional
+stream can continue. Closing the connection revokes its writers.
 [QUIC sending states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.1) · [Cancellation](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5)
 
 Some protocols need the peer to identify a stream even after cancellation.

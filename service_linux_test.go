@@ -1215,6 +1215,50 @@ func TestServiceReplyOnFirstGrant(t *testing.T) {
 	}
 }
 
+func TestServiceStopDuringReply(t *testing.T) {
+	server := appParams()
+	server.ReliableResetEnabled = true
+	server.InitialMaxStreamDataBL = 2
+	var reader zqic.StreamReader
+	p := newServicePairWithLimits(t, "udp4", appParams(), server, func(r zqic.StreamReader) { reader = r }, 4, 0)
+	st, err := p.flights[1].OpenStream()
+	if err != nil || !p.flights[1].SendStream(st.ID, 0, []byte("q"), true) {
+		t.Fatal("request", err)
+	}
+	p.pollUntil(t, func() bool { return p.events[0].streamFin })
+	w, err := p.flights[0].StreamWriter(st.ID)
+	if err != nil {
+		t.Fatal(err)
+	}
+	var checks, replies int
+	err = p.ends[0].Append(w, []byte("abcdefgh"), func(zqic.StreamWriter) bool {
+		checks++
+		return true
+	}, func(n int, err error) {
+		replies++
+		if n != 6 || err != io.ErrClosedPipe {
+			t.Errorf("stopped append returned (%d, %v)", n, err)
+		}
+	})
+	if err != nil {
+		t.Fatal(err)
+	}
+	// The first two bytes free two slots in the four-byte writer on ACK.
+	// Holding the reader keeps the reply's stream credit at two.
+	p.pollUntil(t, func() bool { return checks >= 2 })
+	if err := reader.StopRead(19); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return replies != 0 && st.IsTerminal() })
+	p.awaitIdle(t)
+	if checks != 2 || replies != 1 || !st.ReliableSizeKnown || st.ReliableSize != 0 || st.ResetErrorCode != 19 {
+		t.Fatal("reply stop", checks, replies, st.ReliableSizeKnown, st.ReliableSize, st.ResetErrorCode)
+	}
+	if size, ok := w.FinalSize(); !ok || size != 2 || st.FinalSize != size {
+		t.Fatal("reply size", size, ok, st.FinalSize)
+	}
+}
+
 func TestServicePeerStreamWindow(t *testing.T) {
 	params := appParams()
 	params.InitialMaxStreamsUni = 0

@@ -311,6 +311,69 @@ func TestStreamWriterReliablePrefix(t *testing.T) {
 	}
 }
 
+func TestPeerStreamReplyReset(t *testing.T) {
+	at := time.Unix(1, 0)
+	for _, ep := range []struct {
+		name       string
+		role, peer zqic.Role
+		id         zqic.StreamID
+	}{
+		{"client", zqic.ClientRole, zqic.ServerRole, 1},
+		{"server", zqic.ServerRole, zqic.ClientRole, 4},
+	} {
+		for _, tc := range []struct {
+			name      string
+			dataFirst bool
+			want      zqic.FrameType
+		}{
+			{"stop first", false, zqic.FrameResetStreamAt},
+			{"data first", true, zqic.FrameResetStreamAt},
+			{"local offer only", false, zqic.FrameResetStream},
+		} {
+			t.Run(ep.name+"/"+tc.name, func(t *testing.T) {
+				local, peer := appParams(), appParams()
+				local.ReliableResetEnabled = tc.want == zqic.FrameResetStream
+				peer.ReliableResetEnabled = tc.want == zqic.FrameResetStreamAt
+				peer.InitialMaxData = 0
+				h := new(testHandler)
+				f := appFlight(t, ep.role, local, peer, h)
+				id := uint64(ep.id)
+				data := appStream(id, 0, "request", true)
+				if tc.dataFirst {
+					if err := f.Receive(0, data, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				stop := []byte{byte(zqic.FrameStopSending), byte(id), 9}
+				if err := f.Receive(1, stop, at); err != nil {
+					t.Fatal(err)
+				}
+				if _, err := f.StreamWriter(ep.id); err != zqic.ErrInvalidTransition {
+					t.Fatal("writer after stop", err)
+				}
+				if f.SendStream(ep.id, 0, nil, false) {
+					t.Fatal("stopped reply admitted an empty STREAM")
+				}
+				keys := appConfig(t, ep.peer, peer, local, nil).Keys
+				want := zqic.Frame{Type: tc.want, StreamID: id, ErrorCode: 9}
+				pn := sendWriterResetPacket(t, f, keys, at, want, "")
+				var buf [64]byte
+				if err := f.Receive(2, appSingleACK(buf[:], pn), at); err != nil {
+					t.Fatal(err)
+				}
+				if !tc.dataFirst {
+					if err := f.Receive(3, data, at); err != nil {
+						t.Fatal(err)
+					}
+				}
+				if h.stopSendingSeen != 1 || string(h.streamData) != "request" || !h.streamFin {
+					t.Fatal("receive direction", h.stopSendingSeen, string(h.streamData), h.streamFin)
+				}
+			})
+		}
+	}
+}
+
 func TestStreamWriterProtectedStop(t *testing.T) {
 	const body = "headbody"
 	for _, tc := range []struct {

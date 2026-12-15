@@ -429,7 +429,8 @@ func TestFeedbackRejectedRequest(t *testing.T) {
 			t.Fatal("unexpected final size", id, size)
 		}
 	}
-	c := zqic.NewConn(h, 64, 4, 0)
+	// Even with permission for RESET_STREAM_AT, rejection precedes the peer stop.
+	c := newReliableResetConn(t, h, 64, 4, 0, 64)
 	h3 := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
 	c.H3State = &h3
 	now := time.Unix(1, 0)

@@ -264,10 +264,11 @@ func (writer StreamWriter) ResetWrite(code uint64) error {
 // A conflicting decision or a completed FIN returns [io.ErrClosedPipe].
 //
 // The owner sends the prefix as credit permits, then queues RESET_STREAM_AT.
-// A peer STOP_SENDING before the prefix is assigned cancels the remaining
-// send and queues a plain reset at the assigned offset, unless the writer
-// opted into [StreamWriter.RequireReliablePrefix]. A protected writer
-// preserves the chosen reliable size and error code through a peer stop.
+// A peer STOP_SENDING cancels an unprotected prefix still waiting for
+// credit and fixes the final size at the assigned offset. On a stream
+// opened by the peer, this uses RESET_STREAM_AT with reliable size zero
+// if the peer supports it. [StreamWriter.RequireReliablePrefix] preserves
+// the chosen reliable size and error code through a peer stop.
 func (writer StreamWriter) ResetWriteAt(code, reliableSize uint64) error {
 	w := writer.state
 	if w == nil || w.conn.applicationClosed() {
@@ -289,10 +290,14 @@ func (writer StreamWriter) ResetWriteAt(code, reliableSize uint64) error {
 		return ErrInvalidTransition
 	}
 	c := w.conn
-	if reliableSize != 0 && !c.peerReliableReset {
-		return ErrReliableResetUnsupported
+	kind := baseReset
+	if reliableSize != 0 || w.protected {
+		if !c.peerReliableReset {
+			return ErrReliableResetUnsupported
+		}
+		kind = reliableReset
 	}
-	c.startReset(w.stream, code, reliableSize)
+	c.startReset(w.stream, kind, code, reliableSize)
 	c.route.wake()
 	return nil
 }

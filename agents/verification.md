@@ -41,10 +41,12 @@ prefix. Check a gap, a stopped reader and a peer stop while the sender
 waits for credit. A conflicting end must leave the first size intact.
 Rejecting an overlap must preserve both the stream and connection credit.
 An interrupted `OnStream` must not trigger a size callback while unwinding.
-The direct opening test grants reliable reset in only one direction.
+Check the reply reset before and after the first request byte with only
+one endpoint granting reliable reset. A stopped append can have accepted
+more bytes than the peer's final size.
 
 ```bash
-GOWORK=off go test -count=1 -run '^Test(StreamFinalSize|ConnStreamConflicting|StreamWriter(ReliablePrefix|ProtectedStop|ResetAt)|ServiceDirectOpening)' .
+GOWORK=off go test -count=1 -run '^Test(StreamFinalSize|ConnStreamConflicting|StreamWriter(ReliablePrefix|ProtectedStop|ResetAt)|PeerStreamReplyReset|Service(DirectOpening|StopDuringReply))' .
 ```
 
 `BenchmarkImplicitReader` looks up a reader and waits for one byte on each of 64 implicitly opened streams. Each starts with 64 bytes of credit. Compare the wait alone with an increase to 128 bytes, one byte with or without FIN, and a reset. `BenchmarkImplicitStopRead` stops each stream directly. At capacities of 128 and 65,536 bytes, both benchmarks include record creation and map growth. Flight setup, opening the higher ID and building frames run outside the timer.
