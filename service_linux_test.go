@@ -39,6 +39,7 @@ func serviceRuntimeOptions() urex.RuntimeOptions {
 	opts := urex.DefaultRuntimeOptions()
 	opts.Options = []func(*uring.Options){func(o *uring.Options) {
 		o.Entries = uring.EntriesPico
+		o.ReadBufferNum = 2 * o.Entries
 		o.LockedBufferMem = 1 << 18
 	}}
 	return opts

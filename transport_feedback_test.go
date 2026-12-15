@@ -421,7 +421,14 @@ func TestFeedbackRetireReplacement(t *testing.T) {
 }
 
 func TestFeedbackRejectedRequest(t *testing.T) {
-	h := new(testHandler)
+	h := newFinalSizeHandler()
+	var finalSizes int
+	h.observe = func(id zqic.StreamID, size uint64) {
+		finalSizes++
+		if id != 0 || size != 1 {
+			t.Fatal("unexpected final size", id, size)
+		}
+	}
 	c := zqic.NewConn(h, 64, 4, 0)
 	h3 := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
 	c.H3State = &h3
@@ -435,8 +442,14 @@ func TestFeedbackRejectedRequest(t *testing.T) {
 		{Type: zqic.FrameStopSending, StreamID: 4, ErrorCode: 7},
 		{Type: zqic.FrameStream, StreamID: 4, Data: []byte("skip")},
 	}, now)
-	c.OnPacketReceived(2, []zqic.ParsedFrame{{Type: zqic.FrameResetStream, StreamID: 4, FinalSize: 4, ErrorCode: uint64(zqic.H3RequestCancelled)}}, now)
-	if h3.ActiveStreams() != 1 || c.FlowCtrl.Consumed() != 5 || h.resetCode != 0 || h.stopSendingSeen != 0 ||
+	c.OnPacketReceived(2, []zqic.ParsedFrame{
+		{Type: zqic.FrameResetStream, StreamID: 4, FinalSize: 4, ErrorCode: uint64(zqic.H3RequestCancelled)},
+		{Type: zqic.FrameStream, StreamID: 8, Data: []byte("b"), Fin: true},
+	}, now)
+	if finalSizes != 1 || c.FlowCtrl.Consumed() != 6 {
+		t.Fatal("final size notifications and charged bytes", finalSizes, c.FlowCtrl.Consumed())
+	}
+	if h3.ActiveStreams() != 1 || h.resetCode != 0 || h.stopSendingSeen != 0 ||
 		string(h.streamData) != "a" || c.SendStream(4, 0, nil, true) {
 		t.Fatal("rejected request leaked into the application or lost transport credit")
 	}
@@ -452,7 +465,8 @@ func TestFeedbackRejectedRequest(t *testing.T) {
 	}
 	receiveACK(c, 3, pn, pn, now.Add(time.Millisecond))
 	c.Tick(now.Add(time.Millisecond))
-	if !rejection || h3.ActiveStreams() != 0 || h3.DrainState() != zqic.H3DrainClosed || c.Streams.Get(4) != nil {
+	if !rejection || h3.ActiveStreams() != 0 || h3.DrainState() != zqic.H3DrainClosed ||
+		c.Streams.Get(4) != nil || c.Streams.Get(8) != nil {
 		t.Fatal("rejected stream or accepted exchange failed to retire")
 	}
 }

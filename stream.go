@@ -15,7 +15,7 @@ type StreamRecvState uint8
 
 const (
 	StreamRecvRecv       StreamRecvState = iota // receiving data
-	StreamRecvSizeKnown                         // FIN received, total size known
+	StreamRecvSizeKnown                         // FIN or reliable reset fixed the final size
 	StreamRecvDataRecvd                         // all data received (gaps filled)
 	StreamRecvDataRead                          // application consumed all data
 	StreamRecvResetRecvd                        // RESET_STREAM received

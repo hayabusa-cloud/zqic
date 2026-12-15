@@ -339,13 +339,18 @@ func (c *Conn) OpenUniStream() (*Stream, error) {
 	return c.Streams.OpenUni(c.initiator, c.recvBufferSize)
 }
 
-// A peer stop can still cancel a writer waiting for credit. Once the reset
-// is queued, its final size and error code are fixed.
+// A peer stop can cancel an unprotected writer waiting for credit. Once
+// the reset is queued, its final size and error code are fixed.
 func (c *Conn) resetSend(st *Stream, code uint64) {
-	if st.SendState >= StreamSendDataRecvd || st.sendReset != 0 && st.finalKnown {
+	protected := st.writer != nil && st.writer.protected
+	if st.SendState >= StreamSendDataRecvd || st.sendReset != 0 && (st.finalKnown || protected) {
 		return
 	}
-	c.startReset(st, code, 0)
+	var end uint64
+	if protected {
+		end = st.reliableEnd
+	}
+	c.startReset(st, code, end)
 }
 
 // Remove carriers of the previous ending before changing the decision.
@@ -359,7 +364,7 @@ func (s *Scheduler) setReset(st *Stream, kind resetKind, code, reliableSize uint
 func (c *Conn) startReset(st *Stream, code, reliableSize uint64) {
 	s := &c.Scheduler
 	kind := baseReset
-	if reliableSize != 0 {
+	if reliableSize != 0 || st.writer != nil && st.writer.protected {
 		kind = reliableReset
 	}
 	s.setReset(st, kind, code, reliableSize)

@@ -165,6 +165,12 @@ The protected flight uses one path for ordinary traffic. `NewApplicationFlight` 
 
 Use `OpenStream` or `OpenUniStream` and `SendStream` for reliable bytes and FIN. `MaxDatagramPayload` reflects the peer's grant and the current protected header size. `QueueDatagram` copies a whole message. `ReadCrypto` and `WriteCrypto` carry post-handshake TLS records at their own offsets. The owner checks the addressed path and destination CID, then passes each routed short-header packet to `OpenPacket` with writable scratch. `Receive` accepts plaintext that the owner has already authenticated.
 
+Process one packet at a time per connection. A receive callback can write
+a reply, grant credit or close the connection. Wait for the input call to
+return before delivering another packet to the same connection, even on
+the same goroutine. This also applies to `Conn.OnPacketReceived` and
+`Conn.OnPathPacketReceived`.
+
 Give `Prepare` the whole writable UDP draft. After host admission call `Published`, then pass the released target's byte count and outcome to `Release`. The first full send commits flow grants, FIN and the exact protected flight charge. A DATAGRAM leaves the queue after its full host send. A longer destination CID can also discard queued messages that exceed the new payload limit. [Host handle lifecycle](protection.md#sending-handshake-packets)
 
 After waiting for host capacity or receiving a confirmed zero-byte result, check `EligibleAt(now)` before submitting the same ciphertext. An ACK can settle a retransmission, a reset can cancel queued bytes, and a FIN can end permission to grant stream credit. If the packet is obsolete, call `Abandon` and prepare the remaining work under a new packet number. An attempt already accepted by the host still needs its physical result. [Permitted frames](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.3) · [Recovering information](https://www.rfc-editor.org/rfc/rfc9000.html#section-13.3)
@@ -254,17 +260,42 @@ Once all accepted bytes have packet numbers, FIN can travel on its own with no a
 
 ### Ending a write
 
+Use `f.PeerSupportsReliableReset()` in `OnEstablished` to check whether
+the peer accepts RESET_STREAM_AT. Setting `ReliableResetEnabled` locally
+allows the peer to send that frame in the opposite direction.
+
 | Call | What the sender keeps |
 | --- | --- |
 | `w.CloseWrite()` | Every accepted byte, with FIN at the end. This also works on an empty or full writer. |
-| `w.ResetWrite(code)` | A RESET_STREAM accounting for the bytes already assigned to packets. |
-| `w.ResetWriteAt(code, end)` | Reliable delivery through the absolute offset `end`, followed by a reset. Zero has the same effect as `ResetWrite`. |
+| `w.ResetWrite(code)` | A reset accounting for bytes already assigned to packets and any protected prefix. |
+| `w.ResetWriteAt(code, end)` | Reliable delivery through the absolute offset `end`, followed by a reset. Without protection, zero selects an ordinary RESET_STREAM. |
 
 Suppose the writer accepted `abcdefgh` across two appends. With `w.ResetWriteAt(37, 5)`, the owner keeps sending `abcde` as credit arrives. If six bytes already had packet numbers, the final size stays six. The peer may already have received `f`. The reset cannot retract it. [Partial delivery](https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-08.html#section-5) · [Final size](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.5)
 
 If the peer omitted `ReliableResetEnabled`, a positive `end` returns `ErrReliableResetUnsupported`. An offset beyond the accepted bytes returns `ErrInvalidTransition`. Either refusal leaves the writer unchanged. Repeating the current reset succeeds. A different reset, a write after reset or a reset after FIN and all data have been acknowledged returns `io.ErrClosedPipe`.
 
-Peer STOP_SENDING reaches `Handler.OnStopSending`. If the writer still has prefix bytes to assign, the owner cancels them and sends a plain reset at the assigned offset. A blocked `Service.Append` finishes with its accepted count and `io.ErrClosedPipe` when the writer ends. The receive half of a bidirectional stream can continue. Closing the connection revokes its writers. [QUIC sending states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.1) · [Cancellation](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5)
+Peer STOP_SENDING reaches `Handler.OnStopSending`. By default, if prefix
+bytes still need credit, the owner cancels them and sends a plain reset at
+the assigned offset. A blocked `Service.Append` finishes with its accepted
+count and `io.ErrClosedPipe` when the writer ends. The receive half of a
+bidirectional stream can continue. Closing the connection revokes its writers.
+[QUIC sending states](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.1) · [Cancellation](https://www.rfc-editor.org/rfc/rfc9000.html#section-3.5)
+
+Some protocols need the peer to identify a stream even after cancellation.
+Check peer support before opening the stream. Write the complete preface
+and call `w.RequireReliablePrefix(end)` in the same owner turn. Use the
+actual encoded length. The absolute end must fit the already accepted
+bytes and can only increase. A protected writer uses RESET_STREAM_AT even
+when the required prefix is empty. An explicit `ResetWriteAt` can keep a
+longer prefix. A peer stop preserves that decision, including its code.
+Use this option only when the peer can grant the prefix enough stream
+and connection credit. Otherwise the reset can remain pending.
+
+`w.FinalSize()` returns the committed end and a Boolean. A successful
+`Write` or `CloseWrite` alone does not fix the end. If a reset needs more
+credit, the Boolean stays false until the required bytes have packet
+offsets. With protection the eventual size is the larger of the assigned
+offset at reset and the promised end. A known size says nothing about ACKs.
 
 ### Resuming a write with iox
 
@@ -326,7 +357,7 @@ A client can open a bidirectional stream with zero reply credit and call `RaiseS
 
 A higher stream ID opens the lower IDs with the same initiator and direction. If the server first uses unidirectional stream 11, the client can grant bytes on stream 3 or stop reading stream 7. A count that permits stream 15 leaves it unopened. [Stream IDs](https://www.rfc-editor.org/rfc/rfc9000.html#section-2.1)
 
-Looking up a reader or writer for an implicit peer stream creates its record. The receive buffer can wait until payload, FIN, a reset with a promised prefix, or an increase in the receive window. An empty STREAM without FIN can use credit through its offset while the reader still waits for the first byte.
+Looking up a reader or writer for an implicit peer stream creates its record. The receive buffer can wait until payload, FIN or an increase in the receive window. An empty STREAM without FIN can use credit through its offset while the reader still waits for the first byte. A reliable reset alone needs no payload storage. If the first payload covers the promise, a retained reader copies only the promised prefix.
 
 If the client calls `flight.StopRead(7, code)` before any of these operations, the transport tracks gaps without allocating payload buffers. The first admitted peer frame naming stream 7 still triggers `OnStream` once, even for an empty FIN. The owner receives no `OnReadable` or `OnStreamData` callback for that stream.
 
@@ -346,7 +377,26 @@ All streams also share connection credit. Two four-byte records can stall with t
 
 A reliable reset still charges the sender for the full final size. Suppose a stream uses all eight bytes of connection credit and the peer promises only the first two on reset. The receiver can raise MAX_DATA from 8 to 14 before either promised byte arrives. Another stream can use those six bytes while the reader waits. A shorter promise releases only the additional unread bytes it discards. [Final size](https://www.rfc-editor.org/rfc/rfc9000.html#section-4.5) · [Reliable reset draft 08 §5.2](https://www.ietf.org/archive/id/draft-ietf-quic-reliable-stream-reset-08.html#section-5.2)
 
-Budget receive memory using the number of open streams and their buffer sizes. The first stream can still need all eight slots to check overlapping input while the second stream uses the returned credit. For example, eight streams first seen in reliable resets can each promise one missing byte. With an eight-byte connection window and sufficient stream credit, successive final sizes of 8, 7, …, 1 can keep 36 payload bytes live if each grant settles before the next reset.
+`r.FinalSize()` distinguishes an unknown end `(0, false)` from an empty
+direction `(0, true)`. A FIN or reset can establish the size before all
+bytes arrive. For example, after a reset with final size ten and reliable
+size four, the reader can deliver four bytes and report a size of ten.
+Copies retain the result through `StopRead` and stream collection.
+
+For a notification independent of consumption, implement
+`ReceiveFinalSizeHandler` on the connection handler. The first valid FIN
+or reset fixes the size. The owner calls `OnReceiveFinalSize` once per
+admitted stream, after that frame's other callbacks return and only
+while the connection remains open.
+For example, a reset can introduce a stream in `OnStream`, report its
+final size and leave `OnReadable` waiting for the missing prefix.
+`StopRead` suppresses data delivery and preserves the size notification.
+If `Conn.H3State` rejects a request after GOAWAY, its final size still
+counts against connection credit, but the handler receives no notification.
+Duplicates and shorter promises leave the size unchanged. If the connection
+closes first, retire the outstanding accounting with the connection.
+
+Budget receive memory using the number of open streams and their buffer sizes. The first stream can still need all eight slots to check overlapping input while the second stream uses the returned credit. For example, take an eight-byte connection window and eight reliable resets with final sizes 8, 7, …, 1. Each promises one byte. Let each grant settle before the next reset. Receiving just the last byte of each stream and leaving the readers paused can keep 36 payload slots live.
 
 On the plaintext `Conn` helper, queue absolute limits with `EnqueueMaxData`, `EnqueueMaxStreamData`, `EnqueueMaxStreamsBidi` or `EnqueueMaxStreamsUni` on `c.Scheduler`. The connection also queues grants as it releases receive capacity. Each limit takes effect when `Tick`, `TickPath` or `TickPathWithLimit` writes its frame into a numbered packet. If only MAX_DATA fits, the stream's receive limit stays at its previous value. A stream grant requires an open receive direction and an absolute offset within its backing ring. Loss makes the current grant eligible for transmission again. [Flow control frames](https://www.rfc-editor.org/rfc/rfc9000.html#section-19.9)
 

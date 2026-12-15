@@ -219,6 +219,11 @@ func (f *ApplicationFlight) CloseCause() error { return f.conn.CloseCause() }
 // HandshakeConfirmed reports server handshake completion or receipt of HANDSHAKE_DONE by a client.
 func (f *ApplicationFlight) HandshakeConfirmed() bool { return f.conn.confirmed }
 
+// PeerSupportsReliableReset reports whether the authenticated peer advertised
+// support for receiving RESET_STREAM_AT. Local permission to receive the
+// frame is independent. This query neither opens a stream nor sends a reset.
+func (f *ApplicationFlight) PeerSupportsReliableReset() bool { return f.conn.peerReliableReset }
+
 // BytesInFlight returns protected bytes charged to the congestion window.
 func (f *ApplicationFlight) BytesInFlight() int { return f.conn.Congestion.BytesInFlight() }
 

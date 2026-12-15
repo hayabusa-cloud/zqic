@@ -47,6 +47,17 @@ func (r StreamReader) ID() StreamID {
 	return r.stream.ID
 }
 
+// FinalSize reports the peer's final byte count once a FIN or reset fixes it.
+// It includes gaps and any discarded suffix beyond a reliable prefix.
+// The result survives StopRead and collection. A zero reader or an unknown
+// end returns (0, false). This query leaves the readable wait untouched.
+func (r StreamReader) FinalSize() (uint64, bool) {
+	if r.stream == nil || r.stream.RecvState < StreamRecvSizeKnown {
+		return 0, false
+	}
+	return r.stream.FinalSize, true
+}
+
 // Peek borrows the contiguous unread prefix as one or two read-only spans.
 // Consume or copy them before the next owner operation that can change the
 // stream. A gap returns iox.ErrWouldBlock. After consumption, FIN yields

@@ -310,6 +310,63 @@ func TestStreamReceiveFirstReliableReset(t *testing.T) {
 	}
 }
 
+func TestStreamReceiveResetBeforePayload(t *testing.T) {
+	for _, mode := range []string{"eager", "stop", "reader"} {
+		t.Run(mode, func(t *testing.T) {
+			local := appParams()
+			local.ReliableResetEnabled = true
+			h := new(firstFINHandler)
+			cfg := appConfig(t, zqic.ClientRole, local, appParams(), h)
+			var reader zqic.StreamReader
+			if mode == "reader" {
+				cfg.OnReadable = func(r zqic.StreamReader) { reader = r }
+			}
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			payload := appStream(1, 0, "abcdef", true)
+			var calls int
+			h.data = func(p []byte, fin bool) {
+				calls++
+				if fin || string(p) != "ab" || cap(p) != 2 || &p[0] != &payload[len(payload)-6] || h.resetCode != 0 {
+					t.Fatal("expected a bounded borrow before reset", string(p), cap(p), fin, h.resetCode)
+				}
+				if mode == "stop" {
+					if err := f.StopRead(1, 9); err != nil {
+						t.Fatal(err)
+					}
+				}
+			}
+			// An empty FIN and a reordered larger promise add no bytes.
+			for i, p := range [][]byte{appResetAt(1, 6, 4), appStream(1, 6, "", true),
+				appResetAt(1, 6, 2), appResetAt(1, 6, 4), payload} {
+				if err := f.Receive(int64(i), p, time.Unix(1, 0)); err != nil {
+					t.Fatal(i, err)
+				}
+			}
+			clear(payload)
+			if mode == "reader" {
+				if final, ok := reader.FinalSize(); !ok || final != 6 || calls != 0 || h.resetCode != 0 {
+					t.Fatal("retained delivery", final, ok, calls, h.resetCode)
+				}
+				a, b, err := reader.Peek()
+				if err != nil || string(a) != "ab" || len(b) != 0 {
+					t.Fatal("prefix after packet reuse", string(a), len(b), err)
+				}
+				if err := reader.Consume(2); err != nil {
+					t.Fatal(err)
+				}
+				if _, _, err := reader.Peek(); err != (zqic.StreamResetError{Code: 7}) {
+					t.Fatal("terminal result", err)
+				}
+			} else if calls != 1 || mode == "eager" && h.resetCode != 7 || mode == "stop" && h.resetCode != 0 {
+				t.Fatal("eager delivery", calls, h.resetCode)
+			}
+		})
+	}
+}
+
 func TestStreamReceiveResetOrder(t *testing.T) {
 	local := appParams()
 	local.InitialMaxData = 8
@@ -480,10 +537,14 @@ func TestStreamReceiveEmptyOffsets(t *testing.T) {
 
 func TestStreamReceiveFirstFrameAllocations(t *testing.T) {
 	// Use fresh peer IDs in the same small map for warmup and measurement.
-	allocs := func(frames [2][]byte, retained bool) float64 {
+	allocs := func(frame func(uint64) []byte, retained bool) float64 {
+		var frames [4][]byte
+		for i := range frames {
+			frames[i] = frame(uint64(1 + 4*i))
+		}
 		local := appParams()
 		local.ReliableResetEnabled = true
-		local.InitialMaxData, local.InitialMaxStreamDataBR = 4096, 2048
+		local.InitialMaxData, local.InitialMaxStreamDataBR = uint64(len(frames))*2048, 2048
 		cfg := appConfig(t, zqic.ClientRole, local, appParams(), new(testHandler2))
 		cfg.StreamBufferSize = 2048
 		if retained {
@@ -494,15 +555,15 @@ func TestStreamReceiveFirstFrameAllocations(t *testing.T) {
 			t.Fatal(err)
 		}
 		var pn int64
-		return testing.AllocsPerRun(1, func() {
+		return testing.AllocsPerRun(len(frames)-1, func() {
 			if err := f.Receive(pn, frames[pn], time.Unix(1, 0)); err != nil {
 				t.Fatal(err)
 			}
 			pn++
 		})
 	}
-	fin := func(off uint64, data string) [2][]byte {
-		return [2][]byte{appStream(1, off, data, true), appStream(5, off, data, true)}
+	fin := func(off uint64, data string) func(uint64) []byte {
+		return func(id uint64) []byte { return appStream(id, off, data, true) }
 	}
 	eager, reader := allocs(fin(0, "x"), false), allocs(fin(0, "x"), true)
 	if eager != 1 {
@@ -527,13 +588,10 @@ func TestStreamReceiveFirstFrameAllocations(t *testing.T) {
 		}
 	}
 	// Receiving a reset need not construct the reader's error value.
-	reset := [2][]byte{appResetCode(1, 4, zqic.MaxVarint), appResetCode(5, 4, zqic.MaxVarint)}
-	resetAt := func(final, keep uint64) [2][]byte {
-		return [2][]byte{appResetAtCode(1, final, keep, zqic.MaxVarint), appResetAtCode(5, final, keep, zqic.MaxVarint)}
-	}
+	reset := func(id uint64) []byte { return appResetCode(id, 4, zqic.MaxVarint) }
 	for _, retained := range []bool{false, true} {
 		for _, off := range []uint64{0, 2048} {
-			empty := [2][]byte{appStream(1, off, "", false), appStream(5, off, "", false)}
+			empty := func(id uint64) []byte { return appStream(id, off, "", false) }
 			if got := allocs(empty, retained); got != eager {
 				t.Errorf("empty offset %d with retained=%t allocated %g, want only the record", off, retained, got)
 			}
@@ -541,17 +599,34 @@ func TestStreamReceiveFirstFrameAllocations(t *testing.T) {
 		if got := allocs(reset, retained); got != eager {
 			t.Errorf("reset with retained=%t allocated %g, want %g as for eager FIN", retained, got, eager)
 		}
-		if got := allocs(resetAt(4, 0), retained); got != eager {
-			t.Errorf("empty promise with retained=%t allocated %g, want %g", retained, got, eager)
+		complete := eager
+		if retained {
+			complete = reader
 		}
-		if got := allocs(resetAt(4, 2), retained); got != reader {
-			t.Errorf("small final size with retained=%t allocated %g, want %g", retained, got, reader)
-		}
-		if got := allocs(resetAt(1025, 2), retained); got != reader {
-			t.Errorf("inline bitmap with retained=%t allocated %g, want %g", retained, got, reader)
-		}
-		if got := allocs(resetAt(1026, 2), retained); got != reader+1 {
-			t.Errorf("external bitmap with retained=%t allocated %g, want %g", retained, got, reader+1)
+		for _, tc := range []struct {
+			final, keep uint64
+			next        func(uint64) []byte
+			want        float64
+		}{
+			{4, 0, nil, eager},
+			{4, 2, nil, eager},
+			{2048, 2, nil, eager},
+			{2048, 2, fin(2048, ""), eager},
+			{2048, 2, func(id uint64) []byte { return appStream(id, 0, "abc", false) }, complete},
+			{1025, 2, fin(1024, "x"), reader},
+			{1026, 2, fin(1024, "xy"), reader},
+			{1026, 2, fin(1025, "x"), reader + 1},
+		} {
+			resetAt := func(id uint64) []byte {
+				p := appResetAtCode(id, tc.final, tc.keep, zqic.MaxVarint)
+				if tc.next != nil {
+					p = append(p, tc.next(id)...)
+				}
+				return p
+			}
+			if got := allocs(resetAt, retained); got != tc.want {
+				t.Errorf("reset %x with retained=%t allocated %g, want %g", resetAt(1), retained, got, tc.want)
+			}
 		}
 	}
 }

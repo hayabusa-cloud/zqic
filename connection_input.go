@@ -13,12 +13,14 @@ import (
 
 // OnPacketReceived processes an incoming QUIC packet's frames.
 // It updates stream state, flow control, and ACK tracking.
+// Wait for this call to return before delivering another packet to c.
 func (c *Conn) OnPacketReceived(pn int64, frames []ParsedFrame, now time.Time) {
 	c.OnPathPacketReceived(0, pn, frames, now)
 }
 
 // OnPathPacketReceived dispatches an authenticated, eligible Application packet
 // in the receiving path's number space. The path named by a PATH_ACK may differ.
+// Wait for this call to return before passing c another packet, even on a different path.
 func (c *Conn) OnPathPacketReceived(pathID uint64, pn int64, frames []ParsedFrame, now time.Time) {
 	if c.State == ConnDraining || c.State == ConnClosed {
 		return

@@ -5,6 +5,8 @@
 package zqic
 
 // Handler receives transport events on the connection owner for either role.
+// A callback must not deliver another packet to the same connection.
+// Wait for the current packet input call to return.
 type Handler interface {
 	// OnConnection is called when a new QUIC connection is established.
 	OnConnection(conn *ConnState)
@@ -19,7 +21,8 @@ type Handler interface {
 	OnStream(conn *ConnState, streamID StreamID)
 	// OnStreamData borrows data until the callback returns. Its capacity is its length.
 	OnStreamData(conn *ConnState, streamID StreamID, data []byte, fin bool)
-	// OnStreamReset is called when the peer aborts a stream with RESET_STREAM.
+	// OnStreamReset reports a peer reset after any reliable prefix has
+	// been delivered. With OnReadable, the reader reports the reset instead.
 	OnStreamReset(conn *ConnState, streamID StreamID, errorCode uint64)
 	// OnStopSending reports the peer's first request to stop this send direction.
 	OnStopSending(conn *ConnState, streamID StreamID, errorCode uint64)
@@ -34,6 +37,20 @@ type Handler interface {
 	// Closing from a stream callback ends stream delivery immediately.
 	// The reason is borrowed for this call with capacity equal to its length.
 	OnConnectionClose(conn *ConnState, errCode uint64, reason []byte)
+}
+
+// ReceiveFinalSizeHandler is an optional extension of [Handler]. On each
+// admitted stream, the owner calls OnReceiveFinalSize once for the first
+// valid FIN or reset it receives. The callback runs after that frame's
+// other callbacks return and only while the connection remains open.
+//
+// The size includes undelivered bytes. A gap, a pending readable wait or
+// StopRead does not suppress the event. The reliable prefix can still be
+// incomplete. If [Conn.H3State] rejects a request, its final size still
+// counts against connection credit, but the callback does not run.
+type ReceiveFinalSizeHandler interface {
+	Handler
+	OnReceiveFinalSize(conn *ConnState, id StreamID, size uint64)
 }
 
 // ServerHandler is the handler accepted by the server connection helpers.

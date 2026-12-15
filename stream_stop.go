@@ -52,8 +52,12 @@ func (r StreamReader) StopRead(code uint64) error {
 	c.releaseReadSuffix(st, 0)
 	ring := st.RecvRing
 	if st.recvMode == recvPending {
-		// No bytes have arrived and the initial grant can no longer grow.
-		ring.reserveFixedHoles(st.RecvMaxData, st.RecvMaxData)
+		// Only coverage through the promise can still affect completion.
+		limit := st.RecvMaxData
+		if st.ReliableSizeKnown {
+			limit = st.ReliableSize
+		}
+		ring.reserveFixedHoles(limit, limit)
 	}
 	st.recvMode, st.readValue = recvStopped, code
 	ring.buf, ring.scratch = nil, nil

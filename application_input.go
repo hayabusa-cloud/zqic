@@ -37,6 +37,7 @@ func (f *ApplicationFlight) inputErr() error {
 // On a registered flight this call uses the original path. Use
 // Endpoint.OpenPacket to supply the actual receiving address.
 // The input and scratch may be reused on return.
+// Do not call OpenPacket from this connection's packet callbacks.
 func (f *ApplicationFlight) OpenPacket(dst, wire []byte, pnOffset int, now time.Time) error {
 	if err := f.inputErr(); err != nil {
 		return err
@@ -118,6 +119,7 @@ func (f *ApplicationFlight) openPacket(dst, wire []byte, pnOffset int, origin pa
 // Endpoint.OpenPacket for addressed input on a routed connection.
 // It retains the suffix beginning at the first ACK or stream operation that
 // needs the pending UDP result. Later packets are dropped until settlement.
+// Do not call Receive from this connection's packet callbacks.
 func (f *ApplicationFlight) Receive(pn int64, payload []byte, now time.Time) error {
 	if err := f.inputErr(); err != nil {
 		return err

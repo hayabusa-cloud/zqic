@@ -42,36 +42,30 @@ func (c *Conn) recvStream(sid StreamID, end uint64) *Stream {
 	return st
 }
 
-func (c *Conn) checkRecvCredit(st *Stream, end uint64) bool {
+// Only the increase in the highest offset consumes connection credit.
+// On a flight, recvStream has already charged a new peer stream's first frame.
+func (c *Conn) receiveCharge(st *Stream, end uint64) (uint64, bool) {
 	if end > st.RecvMaxData {
-		c.closeWithTransportError(FlowControlError)
-		return false
+		return 0, false
 	}
 	if end <= st.RecvCredit {
-		return true
-	}
-	if end-st.RecvCredit > c.FlowCtrl.Available() {
-		c.closeWithTransportError(FlowControlError)
-		return false
-	}
-	return true
-}
-
-func (c *Conn) consumeRecvCredit(st *Stream, end uint64) bool {
-	if end <= st.RecvCredit {
-		return true
+		return 0, true
 	}
 	delta := end - st.RecvCredit
-	if err := c.FlowCtrl.Consume(delta); err != nil {
-		c.closeWithTransportError(FlowControlError)
-		return false
+	return delta, delta <= c.FlowCtrl.Available()
+}
+
+// No owner callback can spend credit between receiveCharge and this commit.
+func (c *Conn) commitRecvCredit(st *Stream, delta uint64) {
+	if delta == 0 {
+		return
 	}
-	st.RecvCredit = end
+	c.FlowCtrl.consumed += delta
+	st.RecvCredit += delta
 	if st.recvMode == recvStopped {
 		c.recvReleased += delta
 		c.updateConnCredit(false)
 	}
-	return true
 }
 
 func (c *Conn) onStreamReset(f *ParsedFrame) {
@@ -85,40 +79,50 @@ func (c *Conn) onStreamReset(f *ParsedFrame) {
 	if st == nil || !c.acceptResetFields(st, f.FinalSize, f.ErrorCode) {
 		return
 	}
-	if st.recvMode == recvPending {
+	// A grant raised by OnStream cannot extend the accepted final size.
+	// Wait for that callback to choose delivery or discard before reserving.
+	introducing := st.unannounced && st.recvMode == recvPending
+	if introducing {
 		st.recvMode = recvNormal
-		// While a prefix is missing, later STREAM frames can overlap
-		// anywhere below the final size, even beyond the promised bytes.
-		if reliable && f.Offset != 0 {
-			st.RecvRing.reserveFinal(f.FinalSize, f.FinalSize)
-		}
 	}
 	if !c.introduceStream(st) || c.receiveSettled(st) {
 		return
 	}
-	if !reliable {
-		st.FinalSize = f.FinalSize
-		c.resetRecvStream(st, f.ErrorCode)
-		return
-	}
-	if st.ReliableSizeKnown && f.Offset > st.ReliableSize {
+	if reliable && st.ReliableSizeKnown && f.Offset > st.ReliableSize {
 		return // A reordered reset cannot extend the promised prefix.
 	}
-	c.releaseReadSuffix(st, f.Offset)
-	st.FinalSize = f.FinalSize
-	st.ReliableSize = f.Offset
-	st.ReliableSizeKnown = true
-	st.ResetErrorKnown = true
-	st.ResetErrorCode = f.ErrorCode
-	if st.RecvState < StreamRecvSizeKnown {
-		c.Scheduler.removeStreamGrant(st)
-		st.RecvState = StreamRecvSizeKnown
+	first := c.commitReceiveSize(st)
+	st.ResetErrorCode, st.ResetErrorKnown = f.ErrorCode, true
+	if reliable {
+		c.releaseReadSuffix(st, f.Offset)
+		st.ReliableSize, st.ReliableSizeKnown = f.Offset, true
+		if introducing && f.Offset != 0 {
+			if st.recvMode == recvStopped {
+				st.RecvRing.reserveFixedHoles(f.Offset, f.Offset)
+			} else {
+				st.recvMode = recvPending
+			}
+		}
+		c.deliverStreamData(st)
+	} else {
+		c.resetRecvStream(st)
 	}
-	c.deliverStreamData(st)
+	if first {
+		c.notifyFinalSize(st)
+	}
+}
+
+// A first end must cover every charged offset, even across a gap.
+// After that, data may end earlier but every FIN and reset must agree.
+func (st *Stream) acceptsReceiveEnd(end uint64, final bool) bool {
+	if !final {
+		return st.RecvState < StreamRecvSizeKnown || end <= st.FinalSize
+	}
+	return end >= st.RecvCredit && (st.RecvState < StreamRecvSizeKnown || end == st.FinalSize)
 }
 
 func (c *Conn) acceptResetFields(st *Stream, finalSize, errorCode uint64) bool {
-	if finalSize < st.RecvCredit || st.RecvState >= StreamRecvSizeKnown && st.FinalSize != finalSize {
+	if !st.acceptsReceiveEnd(finalSize, true) {
 		c.closeWithTransportError(FinalSizeError)
 		return false
 	}
@@ -126,10 +130,31 @@ func (c *Conn) acceptResetFields(st *Stream, finalSize, errorCode uint64) bool {
 		c.closeWithTransportError(StreamStateError)
 		return false
 	}
-	if !c.checkRecvCredit(st, finalSize) {
+	delta, ok := c.receiveCharge(st, finalSize)
+	if !ok {
+		c.closeWithTransportError(FlowControlError)
 		return false
 	}
-	return c.consumeRecvCredit(st, finalSize)
+	c.commitRecvCredit(st, delta)
+	return true
+}
+
+// An accepted FIN or reset covers every charged offset, so its end is
+// now RecvCredit. The first such frame fixes the size and retires the grant.
+// Only that frame reports the size, after delivery callbacks return.
+func (c *Conn) commitReceiveSize(st *Stream) bool {
+	if st.RecvState >= StreamRecvSizeKnown {
+		return false
+	}
+	c.Scheduler.removeStreamGrant(st)
+	st.FinalSize, st.RecvState = st.RecvCredit, StreamRecvSizeKnown
+	return true
+}
+
+func (c *Conn) notifyFinalSize(st *Stream) {
+	if h, ok := c.handler.(ReceiveFinalSizeHandler); ok && !st.h3Rejected && !c.applicationClosed() {
+		h.OnReceiveFinalSize(&c.State, st.ID, st.FinalSize)
+	}
 }
 
 // releaseReadSuffix runs before shortening the delivery limit. The final
@@ -147,14 +172,11 @@ func (c *Conn) releaseReadSuffix(st *Stream, keep uint64) {
 	}
 }
 
-func (c *Conn) resetRecvStream(st *Stream, errorCode uint64) {
+func (c *Conn) resetRecvStream(st *Stream) {
 	c.releaseReadSuffix(st, 0)
-	st.ResetErrorKnown = true
-	st.ResetErrorCode = errorCode
-	c.Scheduler.removeStreamGrant(st)
 	st.RecvState = StreamRecvResetRecvd
 	if c.onReadable == nil && c.handler != nil && !st.h3Rejected && st.recvMode != recvStopped {
-		c.handler.OnStreamReset(&c.State, st.ID, errorCode)
+		c.handler.OnStreamReset(&c.State, st.ID, st.ResetErrorCode)
 	}
 	c.settleReset(st)
 	if c.onReadable != nil && !st.h3Rejected {
@@ -217,53 +239,51 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 		return
 	}
 
-	if st.RecvState >= StreamRecvSizeKnown && end > st.FinalSize {
+	if !st.acceptsReceiveEnd(end, f.Fin) {
 		c.closeWithTransportError(FinalSizeError)
 		return
-	}
-	if f.Fin {
-		if st.RecvState >= StreamRecvSizeKnown && st.FinalSize != end {
-			c.closeWithTransportError(FinalSizeError)
-			return
-		}
-		if end < st.RecvCredit {
-			c.closeWithTransportError(FinalSizeError)
-			return
-		}
 	}
 	if st.RecvState >= StreamRecvDataRecvd {
 		// Stream receive side is terminal or reset; final-size checks above still apply.
 		return
 	}
-	if !c.checkRecvCredit(st, end) {
+	delta, ok := c.receiveCharge(st, end)
+	if !ok {
+		c.closeWithTransportError(FlowControlError)
 		return
 	}
-	if f.Fin {
-		st.FinalSize = end
-		if st.RecvState < StreamRecvSizeKnown {
-			c.Scheduler.removeStreamGrant(st)
-			st.RecvState = StreamRecvSizeKnown
-		}
-	}
-
-	// Empty nonfinal frames can raise RecvCredit without writing a slot.
-	// Only a payload or FIN determines the storage needed for this stream.
+	// An empty frame can raise RecvCredit. Even a matching FIN adds no
+	// coverage to a reset whose prefix is still entirely missing.
 	r := st.RecvRing
-	if st.recvMode == recvPending && (f.Fin || dataLen != 0) {
+	if st.recvMode == recvPending && (dataLen != 0 || f.Fin && !st.ReliableSizeKnown) {
 		st.recvMode = recvNormal
 		switch {
+		case st.ReliableSizeKnown && (offset != 0 || end < st.ReliableSize):
+			// Until the prefix is complete, overlaps anywhere below the
+			// final size must still agree, including beyond the promise.
+			gaps := st.FinalSize
+			if end == st.FinalSize {
+				gaps = offset
+			}
+			r.reserveFinal(st.FinalSize, gaps)
+		case st.ReliableSizeKnown:
+			// The reset already introduced and charged the stream. Only
+			// the promised bytes remain visible, followed by the reset.
+			keep := st.ReliableSize
+			data = data[:keep:keep]
+			if c.onReadable == nil {
+				r.highOff = keep
+				c.deliverEager(st, data, nil, false)
+				return
+			}
+			r.reserveFinal(keep, 0)
 		case !f.Fin:
 			r.reserveReceive(c.recvBufferSize, false)
 		case offset == 0 && c.onReadable == nil:
-			// OnStream can stop the read. Record credit and coverage before
-			// the callback and keep the packet borrow on the stack.
-			if !c.consumeRecvCredit(st, end) {
-				return
-			}
+			// OnStream can stop the read. Record coverage before the
+			// callback and keep the packet borrow on the stack.
 			r.highOff = end
-			if c.introduceStream(st) && st.recvMode != recvStopped {
-				c.deliverEager(st, data[:len(data):len(data)], nil, true)
-			}
+			c.acceptStreamData(st, delta, true, data[:len(data):len(data)])
 			return
 		default:
 			r.reserveFinal(end, offset)
@@ -272,6 +292,9 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 	readOff := r.ReadOffset()
 	var err error
 	if st.recvMode == recvStopped {
+		if st.ReliableSizeKnown {
+			end = min(end, st.ReliableSize)
+		}
 		if lo := max(offset, readOff); lo < end {
 			err = r.recordRange(lo, end)
 		}
@@ -283,7 +306,7 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 			}
 			if end <= readOff {
 				if f.Fin {
-					c.deliverStreamData(st)
+					c.acceptStreamData(st, delta, true, nil)
 				}
 				return
 			}
@@ -296,11 +319,26 @@ func (c *Conn) onStreamData(f *ParsedFrame) {
 		c.closeForStreamInsertError(err)
 		return
 	}
-	// The peer can first name an implicit stream after the owner stopped reading it.
-	if !c.consumeRecvCredit(st, end) || !c.introduceStream(st) {
+	c.acceptStreamData(st, delta, f.Fin, nil)
+}
+
+// Commit credit and FIN only after validating the data and its overlaps.
+// A retained reader can observe this end even after connection closure.
+func (c *Conn) acceptStreamData(st *Stream, delta uint64, fin bool, borrowed []byte) {
+	c.commitRecvCredit(st, delta)
+	first := fin && c.commitReceiveSize(st)
+	// A previously stopped implicit stream still needs its introduction.
+	if !c.introduceStream(st) {
 		return
 	}
-	c.deliverStreamData(st)
+	if borrowed == nil {
+		c.deliverStreamData(st)
+	} else if st.recvMode != recvStopped {
+		c.deliverEager(st, borrowed, nil, true)
+	}
+	if first {
+		c.notifyFinalSize(st)
+	}
 }
 
 func (c *Conn) closeForStreamInsertError(err error) {

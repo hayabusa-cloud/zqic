@@ -36,13 +36,22 @@ func TestServiceDirectOpening(t *testing.T) {
 			params := appParams()
 			params.MaxUDPPayloadSize, params.MaxDatagramFrameSize = 1200, 1200
 			var order [2]int
+			var sizes [2]uint64
 			for i, role := range []zqic.Role{zqic.ServerRole, zqic.ClientRole} {
 				side := 1 - i
-				open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: role, TLS: creds[side], Params: &params, LocalCIDLength: 2, CryptoBufferSize: 256,
-					Handler: &p.events[side], OnEstablished: func(ref zqic.ConnRef, state zqic.PeerState) {
+				local := params
+				local.ReliableResetEnabled = role == zqic.ServerRole
+				events := &finalSizeHandler{testHandler: &p.events[side], observe: func(_ zqic.StreamID, size uint64) {
+					sizes[side] += size
+				}}
+				open, err := zqic.PrepareOpening(zqic.OpeningConfig{Role: role, TLS: creds[side], Params: &local, LocalCIDLength: 2, CryptoBufferSize: 256,
+					Handler: events, OnEstablished: func(ref zqic.ConnRef, state zqic.PeerState) {
 						f, ok := ref.Flight()
 						if !ok || ref != p.refs[side] || state.NegotiatedProtocol != "zqic-test" {
 							t.Fatal("authenticated owner", ok, ref, state.NegotiatedProtocol)
+						}
+						if f.PeerSupportsReliableReset() != (role == zqic.ClientRole) {
+							t.Fatal("wrong peer permission", role)
 						}
 						peer := creds[1-side].Certificates[0].Leaf
 						if len(state.PeerCertificates) != 1 || !state.PeerCertificates[0].Equal(peer) ||
@@ -86,6 +95,9 @@ func TestServiceDirectOpening(t *testing.T) {
 			}
 			p.pollUntil(t, func() bool { return string(p.events[1].streamData) == "ordered" })
 			p.awaitIdle(t)
+			if n, ok := w.FinalSize(); !ok || n != 7 || sizes != [2]uint64{0, 7} {
+				t.Fatal("final sizes", n, ok, sizes)
+			}
 		})
 	}
 }

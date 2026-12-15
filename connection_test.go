@@ -2392,6 +2392,9 @@ func TestConnStreamConflictingDeliveredPrefixOverlapCloses(t *testing.T) {
 	if string(h.streamData) != "hello" {
 		t.Fatalf("data=%q, want only already delivered hello", h.streamData)
 	}
+	if st := conn.Streams.Get(0); st.RecvCredit != 5 || conn.FlowCtrl.Consumed() != 5 {
+		t.Fatalf("rejected suffix changed credit to stream=%d connection=%d", st.RecvCredit, conn.FlowCtrl.Consumed())
+	}
 }
 
 func TestConnStreamReceiveWindowInsertErrorCloses(t *testing.T) {

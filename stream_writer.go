@@ -21,6 +21,7 @@ type streamWrite struct {
 	end        uint64 // admitted end; Stream.SendCredit is the numbered end
 	finished   bool
 	waiting    bool
+	protected  bool          // reliableEnd is a required prefix, including an explicit zero
 	appendSlot int           // one plus the Service.Append slot, zero when free
 	nextAppend *streamWrite  // shared by the ready and parked lists
 	parkedLink **streamWrite // points to this writer only while parked
@@ -59,6 +60,17 @@ func (w StreamWriter) ID() StreamID {
 		return 0
 	}
 	return w.state.stream.ID
+}
+
+// FinalSize reports the local byte count committed by FIN or reset. A
+// pending write, FIN or reliable reset can still be waiting for credit.
+// Until commitment, and on a zero writer, it returns (0, false). A known
+// end survives collection and does not imply acknowledgment.
+func (w StreamWriter) FinalSize() (uint64, bool) {
+	if w.state == nil || !w.state.stream.finalKnown {
+		return 0, false
+	}
+	return w.state.stream.SendCredit, true
 }
 
 func (w *streamWrite) room() int {
@@ -204,26 +216,58 @@ func (writer StreamWriter) CloseWrite() error {
 	return nil
 }
 
+// RequireReliablePrefix protects the bytes before the absolute end against
+// both local reset and peer STOP_SENDING. Call it after writing the prefix
+// and before returning control to the owner. The end is absolute and can
+// only increase. Zero selects RESET_STREAM_AT even with an empty prefix.
+//
+// The peer must have advertised reliable reset. The writer must be open and
+// the prefix already accepted. A protected reset still needs flow credit
+// for its prefix, even after a peer stop. Copies share the same protection.
+func (writer StreamWriter) RequireReliablePrefix(end uint64) error {
+	w := writer.state
+	if err := w.checkWrite(0); err != nil {
+		return err
+	}
+	if end > MaxVarint {
+		return ErrVarintTooLarge
+	}
+	if end < w.stream.reliableEnd || end > w.end {
+		return ErrInvalidTransition
+	}
+	if !w.conn.peerReliableReset {
+		return ErrReliableResetUnsupported
+	}
+	w.protected, w.stream.reliableEnd = true, end
+	return nil
+}
+
 // ResetWrite aborts this send direction with a QUIC application error code.
 // The reset accounts for every byte already assigned to a packet. Repeating
 // the same reset succeeds. A completed FIN or another reset returns io.ErrClosedPipe.
+// With [StreamWriter.RequireReliablePrefix], it preserves the protected prefix.
 func (writer StreamWriter) ResetWrite(code uint64) error {
+	if w := writer.state; w != nil && w.protected {
+		return writer.ResetWriteAt(code, w.stream.reliableEnd)
+	}
 	return writer.ResetWriteAt(code, 0)
 }
 
 // ResetWriteAt stops further writes and requests reliable delivery of the
 // first reliableSize bytes before a reset. The size is an absolute offset
 // across all accepted writes. Bytes already sent beyond it can still reach
-// the peer. A zero size is equivalent to [StreamWriter.ResetWrite].
+// the peer. Without prefix protection a zero size selects [StreamWriter.ResetWrite].
 //
 // A positive size requires peer support ([ErrReliableResetUnsupported]).
-// A size beyond the accepted end returns [ErrInvalidTransition]. Repeating
-// the current decision succeeds. A conflicting decision or a completed FIN
-// returns [io.ErrClosedPipe].
+// A size below a protected prefix or beyond the accepted end returns
+// [ErrInvalidTransition]. Repeating the current decision succeeds.
+// A conflicting decision or a completed FIN returns [io.ErrClosedPipe].
 //
 // The owner sends the prefix as credit permits, then queues RESET_STREAM_AT.
 // A peer STOP_SENDING before the prefix is assigned cancels the remaining
-// send and queues a plain reset at the assigned offset.
+// send and queues a plain reset at the assigned offset, unless the writer
+// opted into [StreamWriter.RequireReliablePrefix]. A protected writer
+// preserves the chosen reliable size and error code through a peer stop.
 func (writer StreamWriter) ResetWriteAt(code, reliableSize uint64) error {
 	w := writer.state
 	if w == nil || w.conn.applicationClosed() {
@@ -241,7 +285,7 @@ func (writer StreamWriter) ResetWriteAt(code, reliableSize uint64) error {
 	if w.stream.SendState == StreamSendDataRecvd {
 		return io.ErrClosedPipe
 	}
-	if reliableSize > w.end {
+	if reliableSize < w.stream.reliableEnd || reliableSize > w.end {
 		return ErrInvalidTransition
 	}
 	c := w.conn

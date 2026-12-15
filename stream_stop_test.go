@@ -218,6 +218,85 @@ func TestStopReadLossAndPeerReset(t *testing.T) {
 	}
 }
 
+func TestStopReadPendingReliablePrefix(t *testing.T) {
+	for _, tc := range []struct {
+		name string
+		role zqic.Role
+		id   uint64
+		keep uint64
+	}{
+		{"during introduction", zqic.ClientRole, 3, 21},
+		{"after reset", zqic.ServerRole, 2, 1026},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			const final = 2048
+			local := appParams()
+			local.InitialMaxData, local.InitialMaxStreamDataUni = final, final
+			local.ReliableResetEnabled = true
+			h := new(testHandler)
+			cfg := appConfig(t, tc.role, local, appParams(), h)
+			cfg.StreamBufferSize = final
+			cfg.OnReadable = func(zqic.StreamReader) { t.Fatal("stopped reader woke") }
+			f, err := zqic.NewApplicationFlight(cfg)
+			if err != nil {
+				t.Fatal(err)
+			}
+			id := zqic.StreamID(tc.id)
+			stop := func(id zqic.StreamID) {
+				if err := f.StopRead(id, 9); err != nil {
+					t.Fatal(err)
+				}
+			}
+			if tc.role == zqic.ClientRole {
+				h.onStream = stop
+			}
+			var pn int64
+			now := time.Unix(1, 0)
+			feed := func(p []byte) {
+				t.Helper()
+				if err := f.Receive(pn, p, now); err != nil {
+					t.Fatal(pn, err)
+				}
+				pn++
+				now = now.Add(time.Millisecond)
+			}
+			feed(appResetAt(tc.id, final, tc.keep))
+			if h.onStream == nil {
+				stop(id)
+			}
+			// Force the gap bitmap, then cover the last promised byte and
+			// a distant suffix. Only the missing prefix can delay retirement.
+			for i := uint64(1); i < 20; i += 2 {
+				feed(appStream(tc.id, i, "x", false))
+			}
+			feed(appStream(tc.id, tc.keep-1, "x", false))
+			feed(appStream(tc.id, final-1, "y", true))
+			feed(appResetAt(tc.id, final, 20))
+			feed(appResetAt(tc.id, final, tc.keep))
+			feed(appStream(tc.id, 1, "xxxxxxxxxxxxxxxxxxxx", false))
+			// The output turn collects terminal streams.
+			flush := func() {
+				var wire [1200]byte
+				p, data := appPrepare(t, f, wire[:], now)
+				appSent(t, appPublish(t, p, now), len(data))
+			}
+			flush()
+			r, err := f.StreamReader(id)
+			if err != nil {
+				t.Fatal("retired with a gap", err)
+			}
+			feed(appStream(tc.id, 0, "x", false))
+			flush()
+			if _, err := f.StreamReader(id); err != zqic.ErrInvalidTransition {
+				t.Fatal("promised bytes complete", err)
+			}
+			if size, ok := r.FinalSize(); !ok || size != final {
+				t.Fatal("final size after stop", size, ok)
+			}
+		})
+	}
+}
+
 func TestStopReadReliablePrefixAndTerminalHandles(t *testing.T) {
 	var zero zqic.StreamReader
 	if zero.StopRead(0) != zqic.ErrInvalidTransition {

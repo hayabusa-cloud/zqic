@@ -30,11 +30,22 @@ GOWORK=off go test -run '^$' -bench '^Benchmark(ZeroWindowOpen|PeerStreamReceive
 
 The `empty` and `empty-offset` cases receive no payload and no FIN. The former uses offset zero. The latter charges 64 bytes of connection credit per stream. Compare both with `initial` at the two receive capacities.
 
-Compare `reset` (RESET_STREAM with final size zero) and `reset-at-zero` (RESET_STREAM_AT with final size four and no promised bytes) with `fin`. None needs payload or gap storage. Both `reset-at-prefix` and `reset-at-gap` promise two bytes. At final size four, all gaps fit as intervals. At size 21, a bitmap may be needed and fits in the same table. These cases measure the reset frame alone, before any promised data arrives.
+Compare `reset` (RESET_STREAM with final size zero) and `reset-at-zero` (RESET_STREAM_AT with final size four and no promised bytes) with `fin`. Both `reset-at-prefix` and `reset-at-gap` promise two bytes. These cases measure the reset frame alone. None needs payload or gap storage.
 
-`TestStreamReceiveFirstFrameAllocations` checks when a separate bitmap becomes necessary. A FIN carrying one byte crosses that threshold at offset 1,025. An empty FIN or a reset with a positive reliable size crosses it at final size 1,026.
+`TestStreamReceiveFirstFrameAllocations` checks when a separate bitmap becomes necessary. A FIN carrying one byte crosses that threshold at offset 1,025. An empty FIN crosses it at final size 1,026. After a reliable reset, even a matching empty FIN leaves the cursor unbacked. A first payload reaching the final size leaves at most its starting offset in possible gaps. A complete first prefix needs only a copy for a retained reader.
 
 `TestStreamReaderResetObservations` checks repeated reads with the largest application error code. The first observation can allocate the error value. Reader copies share it even if a reliable reset later shortens the promised prefix.
+
+For final sizes, vary the assigned offset independently of the reliable
+prefix. Check a gap, a stopped reader and a peer stop while the sender
+waits for credit. A conflicting end must leave the first size intact.
+Rejecting an overlap must preserve both the stream and connection credit.
+An interrupted `OnStream` must not trigger a size callback while unwinding.
+The direct opening test grants reliable reset in only one direction.
+
+```bash
+GOWORK=off go test -count=1 -run '^Test(StreamFinalSize|ConnStreamConflicting|StreamWriter(ReliablePrefix|ProtectedStop|ResetAt)|ServiceDirectOpening)' .
+```
 
 `BenchmarkImplicitReader` looks up a reader and waits for one byte on each of 64 implicitly opened streams. Each starts with 64 bytes of credit. Compare the wait alone with an increase to 128 bytes, one byte with or without FIN, and a reset. `BenchmarkImplicitStopRead` stops each stream directly. At capacities of 128 and 65,536 bytes, both benchmarks include record creation and map growth. Flight setup, opening the higher ID and building frames run outside the timer.
 

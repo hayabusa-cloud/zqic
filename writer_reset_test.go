@@ -132,6 +132,9 @@ func TestStreamWriterResetAtCredit(t *testing.T) {
 						t.Fatal(err)
 					}
 					want := zqic.Frame{Type: zqic.FrameResetStream, StreamID: id, ErrorCode: 9, FinalSize: 2}
+					if n, ok := w.FinalSize(); !ok || n != 2 {
+						t.Fatal("canceled promise", n, ok)
+					}
 					if w.ResetWriteAt(7, 5) != io.ErrClosedPipe || w.ResetWrite(9) != nil {
 						t.Fatal("peer stop did not replace the pending decision")
 					}
@@ -172,6 +175,9 @@ func TestStreamWriterResetAtAfterFINACK(t *testing.T) {
 	if err := w.CloseWrite(); err != nil {
 		t.Fatal(err)
 	}
+	if n, ok := w.FinalSize(); ok || n != 0 {
+		t.Fatal("FIN still pending", n, ok)
+	}
 	fin, frames := numberedWriterPacket(t, f, keys, 1200, at)
 	if len(frames) != 1 || !frames[0].fin || frames[0].offset != 4 {
 		t.Fatal("expected separate FIN", frames)
@@ -182,6 +188,9 @@ func TestStreamWriterResetAtAfterFINACK(t *testing.T) {
 	}
 	if err := w.ResetWriteAt(7, 2); err != nil {
 		t.Fatal(err)
+	}
+	if n, ok := w.FinalSize(); !ok || n != 4 {
+		t.Fatal("numbered bytes beyond promise", n, ok)
 	}
 	if err := f.Receive(1, appSingleACK(ack[:], data), at); err != nil || st.IsTerminal() {
 		t.Fatal("FIN ACK settled the queued reset", err, st.SendState)
@@ -267,12 +276,18 @@ func TestStreamWriterResetAtAllocations(t *testing.T) {
 		if n, err := w.Write([]byte("abcd")); n != 4 || err != nil {
 			t.Fatal(n, err)
 		}
+		if !f.PeerSupportsReliableReset() || w.RequireReliablePrefix(2) != nil {
+			t.Fatal("prefix")
+		}
 		if err := w.ResetWriteAt(7, 2); err != nil {
 			t.Fatal(err)
 		}
 		p, n, err := f.Prepare(wire[:], at)
 		if err != nil {
 			t.Fatal(err)
+		}
+		if size, ok := w.FinalSize(); !ok || size != 2 {
+			t.Fatal(size, ok)
 		}
 		a, err := p.Published(at)
 		if err != nil {
