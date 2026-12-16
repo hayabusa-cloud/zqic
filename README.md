@@ -8,9 +8,11 @@
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` implements QUIC v1 for Go clients and servers. Use a reliable bidirectional stream for a request and its reply. On the same connection, send a player’s position in a DATAGRAM when each update replaces the last.
+`zqic` implements QUIC v1 for Go clients and servers. Its Linux service runs on [urex](https://pkg.go.dev/code.hybscloud.com/urex), which uses `io_uring` to send and receive UDP packets.
 
-On Linux, `Service` shares one UDP socket across connections. A single goroutine runs the [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop. It handles TLS 1.3 handshakes, packet I/O, deadlines, and your callbacks. Blocking a callback delays every connection on the loop.
+The API is designed for **local reasoning**. Each send operation specifies how much data it accepts, when the caller can reuse the buffer, and who retries. With these guarantees and a shared application protocol, developers and [AI coding agents](AGENTS.md) can implement and check each endpoint independently.
+
+A telemetry server, for example, can confirm a subscription over a reliable stream and send live readings as unreliable DATAGRAMs on the same connection. If the subscription expires during the exchange, the server can stop writing the reply. Bytes it has already written may still reach the client.
 
 ## Installation
 
@@ -18,13 +20,17 @@ On Linux, `Service` shares one UDP socket across connections. A single goroutine
 go get code.hybscloud.com/zqic
 ```
 
-Use Go 1.27 or later. The service requires Linux 6.18 or later with io_uring enabled on amd64, arm64, riscv64, or loong64. The default arm64 build requires FEAT_LSE2. Allow 64 MiB of locked memory for the default ring.
+Use Go 1.27 or later. The service requires Linux 6.18 or later with `io_uring` enabled on amd64, arm64, riscv64, or loong64. The default arm64 build requires FEAT_LSE2. Allow 64 MiB of locked memory for the default ring.
 
-## Accept one connection on urex
+## Run a server on urex
 
-This server accepts one connection on `127.0.0.1:4433`, prints the negotiated application protocol, and exits. The next two blocks form the body of `func serve(ctx context.Context, cert tls.Certificate) error`. Supply an ECDSA or Ed25519 certificate with its private key.
+A `Service` shares one UDP socket across connections. One goroutine runs the urex event loop and handles TLS 1.3 handshakes, packet I/O, deadlines, and callbacks. Call all service methods, including `Wake`, on that goroutine. A blocking callback delays every connection on the loop.
 
-Register `svc.Middleware()` once. Bind a UDP socket with [sock](https://pkg.go.dev/code.hybscloud.com/sock) and pass its descriptor to `BindFD`. On success, the service owns the socket and closes it at shutdown. Call all service methods, including `Wake`, on the event-loop goroutine.
+The server below accepts one connection on `127.0.0.1:4433`, prints the negotiated application protocol, and exits. The two code blocks form the body of `func serve(ctx context.Context, cert tls.Certificate) error`. Pass an ECDSA or Ed25519 certificate with its private key.
+
+### Bind the UDP socket
+
+Register `svc.Middleware()` once when creating the runtime. Bind the socket with [sock](https://pkg.go.dev/code.hybscloud.com/sock) and pass its descriptor to `BindFD`. On success, the service takes ownership of the socket and closes it at shutdown.
 
 ```go
 runCtx, fail := context.WithCancelCause(ctx)
@@ -58,7 +64,9 @@ if err := svc.BindFD(socket.FD().Raw()); err != nil {
 }
 ```
 
-Prepare the TLS handshake before starting the loop. A successful `Accept` reserves a connection slot and transfers ownership of `opening` to the service. If it fails, the caller can retry or close `opening`. The handshake runs in `rt.Run`.
+### Accept a connection
+
+Prepare the TLS handshake and pass `opening` to `Accept`. On success, the service reserves a connection slot and takes ownership of `opening`. On failure, you can retry or close it. The event loop drives the handshake during `rt.Run`.
 
 ```go
 var protocol string
@@ -90,17 +98,19 @@ fmt.Println(protocol)
 return nil
 ```
 
-Configure the client with the server name, a pool of trusted roots, and `example/1` in its ALPN list. The server prints `example/1` on success. If the client offers only `different/1`, `OnError` cancels the loop and `serve` returns the TLS error.
+On the client, use `ClientRole` with `Dial`. Configure the server name and trusted roots, then include `example/1` in the ALPN list. The server prints `example/1` on success. If the client offers only `different/1`, `OnError` cancels the loop and `serve` returns the TLS error.
 
-Here `rt.Stop()` requests shutdown of the entire runtime. Once the callback returns, `rt.Run` drives shutdown. To serve multiple clients, keep the loop running and call `PrepareOpening` for each `Accept`. Pending accepts and active connections share `Capacity`.
+For an already authenticated connection, use `Adopt`. [Client and server setup](transport.md#running-on-urex)
 
-In `OnError`, use `ConnRef` to handle a failed handshake without disconnecting other clients. A zero reference signals a terminal UDP error. On normal shutdown, each pending opening reports `urex.ErrClosed` with its own reference. [Closing a connection or the service](transport.md#closing-a-connection-or-the-service)
+### Serve multiple clients
 
-Clients use `ClientRole` with `Dial`. Use `Adopt` to take over an authenticated connection. [Client and server setup](transport.md#running-on-urex)
+In this example, `rt.Stop()` requests shutdown of the entire runtime. `rt.Run` begins shutdown when the callback returns. To serve more clients, keep the loop running and call `PrepareOpening` for each `Accept`. Pending accepts and active connections share `Capacity`.
+
+Handle each failed handshake separately using the `ConnRef` passed to `OnError`. A zero reference signals a terminal UDP error. During normal shutdown, each pending opening reports `urex.ErrClosed` with its own reference. [Closing a connection or the service](transport.md#closing-a-connection-or-the-service)
 
 ## Write a reply under backpressure
 
-To send a reply, replace `rt.Stop()` in `OnEstablished` with `flight, ok := ref.Flight()`. If `ok` is `true`, open a unidirectional stream with `func openReply(flight *zqic.ApplicationFlight) (zqic.StreamWriter, error)`.
+To confirm an existing subscription after the handshake, replace `rt.Stop()` in `OnEstablished` with `flight, ok := ref.Flight()`. If `ok` is `true`, open a new unidirectional stream. The following code is the body of `func openReply(flight *zqic.ApplicationFlight) (zqic.StreamWriter, error)`.
 
 ```go
 stream, err := flight.OpenUniStream()
@@ -110,7 +120,9 @@ if err != nil {
 return flight.StreamWriter(stream.ID)
 ```
 
-The reply starts with a four-byte big-endian length followed by `"ok"`. On the event loop, create `msg := &reply{allowed: true}` and call `msg.send(svc, w)` with the writer `w` returned by `openReply`. The service checks `grant` before each write attempt.
+The reply consists of a four-byte big-endian length followed by the two bytes of `"ok"`. On the event loop, create `msg := &reply{allowed: true}` and call `msg.send(svc, w)` with the writer `w` returned by `openReply`.
+
+Pass two callbacks to `Service.Append`. Before each write attempt, `grant` checks `msg.allowed` to see whether the subscription is still active. When the request ends, `done` records the result and closes the write side of the stream on success or denial.
 
 ```go
 type reply struct {
@@ -132,27 +144,30 @@ func (r *reply) send(svc *zqic.Service, w zqic.StreamWriter) error {
 }
 ```
 
-If `Append` returns `nil`, the service has queued the request. Keep `data` unchanged until `done` runs. With `OpeningConfig.StreamSendBufferSize` set to `4`, the header fills the send buffer.
+If `Append` returns `nil`, the service has queued the request and will handle retries. Keep `data` unchanged until `done` runs. If `Append` returns an error, the caller retains the request and `done` will never run for it.
 
-| After the header | Completion | Bytes accepted locally |
+### How a guarded write resumes
+
+The [service](service_write_linux.go) represents each write attempt as a [kont](https://pkg.go.dev/code.hybscloud.com/kont) operation. With `OpeningConfig.StreamSendBufferSize` set to `4`, the first internal write fills the buffer with the header and returns `(4, iox.ErrWouldBlock)`. Following the [iox](https://pkg.go.dev/code.hybscloud.com/iox) contract, the service counts all four bytes before waiting for space.
+
+The [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) residual for this write is the total number of bytes accepted. That count determines where to resume. Even if QUIC retransmits the header, the next write starts at `data[4:]`.
+
+An acknowledgment (ACK) can free buffer space. The application decides whether the service may write `"ok"`. The service evaluates `grant` with [cove](https://pkg.go.dev/code.hybscloud.com/cove) on the same event loop that performs the write.
+
+| Event after the header | Completion | Bytes accepted locally |
 | --- | --- | --- |
-| An acknowledgment (ACK) frees space and the reply is still allowed. | `done(6, nil)` | Header and `"ok"` |
-| The event loop sets `msg.allowed` to `false` and calls `svc.Wake()` while the payload is waiting. | `done(4, zqic.ErrAppendDenied)` | Header only |
+| An ACK frees space while the subscription is active. | `done(6, nil)` | Header and `"ok"` |
+| The subscription expires. The application sets `msg.allowed` to `false` and calls `svc.Wake()` on the event loop. | `done(4, zqic.ErrAppendDenied)` | Header only |
 
-In `done`, `n` counts bytes accepted locally. The callback can report success before the peer receives the payload.
+To test a change to the expiration policy, try both values of `msg.allowed` after the header and check `n` and `err` in `done`. The count `n` covers all bytes accepted for this reply across all attempts.
 
-Here `w.CloseWrite()` sets the final offset to `n`. Revoking permission still allows the header to reach the peer. Send the next reply on a new stream so its bytes cannot complete the abandoned message.
-
-The retry depends on which call returned `iox.ErrWouldBlock`.
-
-- `Append` refused the entire request because the writer was busy or the queue was full. The service won’t call `done`. Retry the request on `w` when space is available.
-- If `w.Write(data)` accepted `n` bytes, retry only `data[n:]` in `OnWritable`.
-
-[Guarded writes](transport.md#guarded-stream-writes) · [Resuming a write with iox](transport.md#resuming-a-write-with-iox)
+Here `w.CloseWrite()` sets the final offset to `n`. Revoking permission cannot retract the header. Use a new stream for the next reply so its bytes cannot complete the abandoned message.
 
 ## Read a length-prefixed message
 
-QUIC preserves byte order within a stream. The application defines message boundaries. In `OpeningConfig.OnReadable`, pass the reader to `func readLength(r zqic.StreamReader) (uint32, error)`. On success, the helper consumes exactly four bytes, even when the header spans both slices returned by `Peek`.
+`done(6, nil)` can run before the client receives the payload. QUIC preserves byte order within a stream. The client uses the length prefix to determine when the full reply has arrived.
+
+In `OpeningConfig.OnReadable`, pass the reader to `func readLength(r zqic.StreamReader) (uint32, error)`. On success, it consumes exactly four bytes, even if the header spans both slices returned by `Peek`.
 
 ```go
 if err := r.Readable(4); err != nil {
@@ -168,19 +183,27 @@ copy(header[n:], second)
 return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 ```
 
-If `Readable(4)` returns `iox.ErrWouldBlock`, return to the event loop. Retry in `OnReadable` when the header is complete or the stream ends. Waiting grants no credit. Both the stream and the connection need enough credit for the four bytes.
+If `Readable(4)` returns `iox.ErrWouldBlock`, yield to the event loop. Retry in `OnReadable` when the header is complete or the stream ends. Waiting does not increase receive credit. Both the stream and the connection need credit for at least four bytes.
 
-Track the remaining payload length (`2` bytes here) for each stream. Call `Peek` immediately. The payload may already be available. Decode or copy only the bytes of this message from the borrowed, read-only slices, then call `Consume(n)` for the bytes used.
+Track the remaining payload length per stream (`2` bytes here). The payload may already be available, so call `Peek` immediately. Decode or copy only this message’s bytes from the borrowed, read-only slices and release them with `Consume(n)`.
 
-Keep reading until the stream ends or you get `iox.ErrWouldBlock`. If reading the payload would block, save the remaining count and resume in `OnReadable`.
+Read until the stream ends. If a read returns `iox.ErrWouldBlock`, save the remaining byte count and resume in `OnReadable`.
 
-If `io.EOF` arrives before the header or payload is complete, consume any remaining bytes and discard the message. The header-only reply above ends this way. [Reading a stream](transport.md#receive-grants-and-stream-retirement)
+If `io.EOF` arrives early, consume any remaining bytes and discard the incomplete message. [Reading a stream](transport.md#receive-grants-and-stream-retirement)
+
+If you use [sess](https://pkg.go.dev/code.hybscloud.com/sess) to describe the receiver’s role, keep its [receive operation](transport.md#guarded-stream-writes) pending while decoding the payload. Resume it once with the complete value `"ok"`. If the stream ends after the header, discard that operation and start a new one for the next stream.
+
+### What the client can infer
+
+Suppose the subscription expires after the writer accepts all six bytes but before the client reads them. The client sees the same `"ok"` as it would for an active subscription. If the client must enforce expiration, the application protocol can include an expiration time and specify how to account for clock skew.
 
 ## Limit concurrent streams
 
+With one stream per reply, the peer’s stream limit determines when you can open the next stream.
+
 ### Outgoing streams
 
-If `OpenUniStream` returns `zqic.ErrStreamLimit`, call [`flight.StreamAvailable(zqic.StreamUni, wake)`](transport.md#waiting-for-a-stream). Retry immediately on `nil`. On `iox.ErrWouldBlock`, retry in `wake` when the peer raises the limit. The wait reserves no stream ID.
+If `OpenUniStream` returns `zqic.ErrStreamLimit`, call [`flight.StreamAvailable(zqic.StreamUni, wake)`](transport.md#waiting-for-a-stream). Retry immediately on `nil`. On `iox.ErrWouldBlock`, retry in `wake` when the peer raises the limit. Waiting reserves no stream ID.
 
 ### Incoming streams
 
@@ -190,21 +213,29 @@ In `OnEstablished`, call [`flight.SetPeerStreamWindow(zqic.StreamUni, 1)`](trans
 
 ## Send a DATAGRAM
 
-Each QUIC DATAGRAM carries one message. QUIC does not retransmit lost DATAGRAMs.
+When only the latest reading matters, send each sample as a single QUIC DATAGRAM. Each DATAGRAM preserves the message boundary without a stream or an application-level length prefix. QUIC does not retransmit lost DATAGRAMs.
 
-- To receive them, set `MaxDatagramFrameSize` to a positive value in `OpeningConfig.Params`. Supplying `Params` replaces the opening defaults, so set the stream and byte limits too.
+- To receive DATAGRAMs, set `MaxDatagramFrameSize` to a positive value in `OpeningConfig.Params`. Supplying `Params` replaces the opening defaults, so set the stream and byte limits too.
 - To send one, check `limit, ok := flight.MaxDatagramPayload()`. If `ok` is `true` and `len(data) <= limit`, call `flight.QueueDatagram(data)`. On success, the queue holds a copy, so you can reuse the buffer immediately.
 
-[DATAGRAM limits and queue results](transport.md#unreliable-datagrams)
+## Retry a blocked send
+
+When a send returns `iox.ErrWouldBlock`, first account for any progress. For example, if `w.Write(data)` returns `(4, iox.ErrWouldBlock)`, resume with `data[4:]` in `OnWritable`.
+
+| Call | Local result | Next step |
+| --- | --- | --- |
+| [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | The writer accepted `n` bytes. | Retry only `data[n:]` in the configured `OnWritable` callback. |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | The writer was busy or the queue was full. No request was queued. | Retry the entire request on `w` when space is available. |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | The queue was full. No bytes were copied. | When a slot opens, retry the whole sample or send a newer one. |
 
 ## Run the examples and tests
 
-Run these commands from the repository root.
+Run the following checks from the repository root. The [Go source map](agents/source.md) links each operation to its implementation.
 
-1. Run the [socket example](example_linux_test.go) and guarded write tests. `TestServiceFramedAppend` checks that the peer receives only the header on the first stream and the complete reply on the next.
-2. Check [mutual TLS, streams, and DATAGRAMs](service_opening_linux_test.go) over IPv4 and IPv6.
+1. Run the [socket example](example_linux_test.go) and guarded write tests. In `TestServiceFramedAppend`, the peer receives only the header on the first stream and the complete reply on the next.
+2. Verify [mutual TLS, streams, and DATAGRAMs](service_opening_linux_test.go) over IPv4 and IPv6.
 3. Check [stream credit](service_linux_test.go) with an idle socket and with a reader holding the final byte.
-4. Test shutdown and submission limits. In `TestServiceRuntimeStopAfterAppend`, the writer accepts four bytes and the completion callback stops the runtime. The peer receives none.
+4. Check shutdown and submission limits. In `TestServiceRuntimeStopAfterAppend`, the callback stops the runtime after the writer accepts four bytes. The peer receives none.
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
