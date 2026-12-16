@@ -302,7 +302,7 @@ func (m *StreamMap) retire(st *Stream, c *Conn) {
 	delete(m.streams, id)
 	if c != nil {
 		c.Scheduler.removeStreamGrant(st)
-		c.retireStream(id)
+		c.retireStream(st)
 	}
 }
 

@@ -19,13 +19,13 @@ func (c *Conn) finishStream(st *Stream) {
 	}
 	st.h3Closed = true
 	if st.recvMode == sendOnly && st.sendReset != 0 {
+		c.H3State.RemoveStreamPriority(uint64(st.ID))
 		if p := c.H3State.pushOnStream(uint64(st.ID)); p != nil {
 			c.H3State.settlePush(p.id, &c.H3State.canceledPushes)
 		}
 	} else {
 		c.H3State.StreamClosedID(uint64(st.ID))
 	}
-	c.H3State.RemoveStreamPriority(uint64(st.ID))
 }
 
 func (c *Conn) sendControlStream(sid StreamID) *Stream {
@@ -473,10 +473,12 @@ func (c *Conn) collectStreams() {
 	}
 }
 
-func (c *Conn) retireStream(id StreamID) {
+func (c *Conn) retireStream(st *Stream) {
+	id := st.ID
 	c.Scheduler.trimStream(uint64(id), 0)
-	if c.H3State != nil {
-		c.H3State.RemoveStreamPriority(uint64(id))
+	if c.H3State != nil && !st.h3Closed {
+		// Rejected and caller-managed streams can bypass HTTP/3 completion.
+		c.H3State.retireStreamPriority(uint64(id))
 	}
 	if id.Initiator() != c.initiator && !c.closing() {
 		kind := id.Type()

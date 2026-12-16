@@ -10,7 +10,9 @@ Use the HTTP/3 connection state to process requests, responses, push and priorit
 
 With static QPACK, the Required Insert Count is zero. A negative [Base](https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.2) causes `QpackDecompressionFailed` before a client accepts response headers or records a push promise.
 
-A client passes wire frames to `H3ConnState.ProcessRequestStreamFrame`. With an existing field decoder, pass a HEADERS section's decoded status to `ProcessResponseHeaders(streamID, status)` and use zero for trailers. Informational responses can precede the final response. DATA before the final response headers or after trailers returns `H3FrameUnexpected`. [HTTP/3 messages](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)
+A client passes wire frames to `H3ConnState.ProcessRequestStreamFrame`. Each informational or final response must begin with `:status` as its only pseudo-header. Trailers may contain only ordinary fields. A violation returns `H3MessageError` without advancing the stream. [HTTP/3 pseudo-headers](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.3)
+
+If you decode fields yourself, check the same rules before calling `ProcessResponseHeaders(streamID, status)`. Pass the decoded status or zero for trailers. DATA before the final response headers or after trailers returns `H3FrameUnexpected`. [HTTP/3 messages](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)
 
 [204 No Content](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.5) and [304 Not Modified](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5) end at the header section. With either decoder, subsequent DATA or trailers on that stream return `H3MessageError`.
 
@@ -27,6 +29,8 @@ If a complete SETTINGS frame ends partway through an identifier or value, `OnSet
 The four HTTP/2 frame types reserved by HTTP/3 produce `H3FrameUnexpected` on request streams and on a control stream after SETTINGS. Other unknown extension frames are ignored there. The H3_DATAGRAM setting accepts zero or one. An invalid value returns `H3SettingsError` before the peer settings take effect. [RFC 9114 §7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8) · [RFC 9297 §2.1.1](https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1)
 
 A PRIORITY_UPDATE carries a Structured Fields dictionary. For example, `u=5, i` sets urgency 5 and enables incremental delivery. Unknown members and unusable values take no effect. A malformed dictionary leaves the exchange's current priority in place. [HTTP priorities](https://www.rfc-editor.org/rfc/rfc9218.html#section-4)
+
+The stream priority table holds up to 32 hints, including updates that arrive before their requests. When driving `H3ConnState` directly, call `StreamClosedID(id)` as each request finishes. It releases that request's slot and ignores later updates for the same ID. An attached `Conn` handles completion automatically.
 
 You can marshal the priority field into a buffer and pass the same buffer to `EncodeH3PriorityUpdate`. If the frame does not fit, the encoder returns zero and preserves the field for a retry. On input, pass one frame's payload to `ParseH3PriorityUpdate`. The returned priority bytes borrow that payload, and appending to them preserves the next frame in the buffer.
 

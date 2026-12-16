@@ -306,7 +306,7 @@ func responseStatus(data []byte) (int, H3Error) {
 	}
 	status := 0
 	var malformed bool
-	for off < len(data) {
+	for first := true; off < len(data); first = false {
 		name, value, used, err := qpackField(data[off:])
 		if err != nil {
 			return 0, QpackDecompressionFailed
@@ -317,7 +317,12 @@ func responseStatus(data []byte) (int, H3Error) {
 		if err != nil {
 			return 0, QpackDecompressionFailed
 		}
-		if n != len(key) || string(key[:]) != ":status" {
+		// Only a leading :status is allowed. Finish decoding even after a
+		// message error so a QPACK failure still takes precedence.
+		if !first || n != len(key) || string(key[:]) != ":status" {
+			if key[0] == ':' {
+				malformed = true
+			}
 			if _, err := value.prefix(nil); err != nil {
 				return 0, QpackDecompressionFailed
 			}
@@ -328,7 +333,7 @@ func responseStatus(data []byte) (int, H3Error) {
 		if err != nil {
 			return 0, QpackDecompressionFailed
 		}
-		if status != 0 || n != len(digits) || digits[0] < '1' || digits[0] > '5' ||
+		if n != len(digits) || digits[0] < '1' || digits[0] > '5' ||
 			digits[1] < '0' || digits[1] > '9' || digits[2] < '0' || digits[2] > '9' {
 			malformed = true
 		} else {

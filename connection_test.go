@@ -2690,6 +2690,8 @@ func TestConnPeerStreamLimitViolationCloses(t *testing.T) {
 func TestConnClosedStreamIdentityNotReopened(t *testing.T) {
 	h := &testHandler{}
 	conn := zqic.NewConn(h, 65535, 100, 100)
+	h3 := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
+	conn.H3State = &h3
 	now := time.Now()
 
 	st := zqic.NewStream(0, 64)
@@ -2699,6 +2701,10 @@ func TestConnClosedStreamIdentityNotReopened(t *testing.T) {
 	conn.Tick(now)
 	if conn.Streams.Get(0) != nil {
 		t.Fatal("terminal stream was not collected")
+	}
+	h3.SetStreamPriority(0, zqic.H3Priority{Urgency: 1})
+	if h3.StreamPriority(0) != zqic.DefaultH3Priority() {
+		t.Fatal("collected stream accepted a priority update")
 	}
 
 	conn.OnPacketReceived(0, []zqic.ParsedFrame{{

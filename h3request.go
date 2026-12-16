@@ -106,6 +106,8 @@ func (h *H3ConnState) ProcessRequestFrame(f H3Frame) H3Error {
 
 // ProcessRequestStreamFrame dispatches a frame received on a request stream.
 // Request frame sequencing is tracked independently for each stream ID.
+// On a client, response HEADERS must start with :status as the only
+// pseudo-header. Trailers must contain no pseudo-headers.
 func (h *H3ConnState) ProcessRequestStreamFrame(streamID uint64, f H3Frame) H3Error {
 	if f.Type == H3FramePushPromise {
 		if code := h.onPushPromiseFrame(f.Payload); code != 0 {
@@ -130,10 +132,11 @@ func (h *H3ConnState) ProcessRequestStreamFrame(streamID uint64, f H3Frame) H3Er
 	return state.ProcessFrame(f)
 }
 
-// ProcessResponseHeaders advances the client receive direction using an already
-// decoded :status. Use zero for trailers. A 1xx response leaves the stream
-// waiting for its final response. A 204 or 304 permits neither DATA nor
-// trailers. Other frames use ProcessRequestStreamFrame.
+// ProcessResponseHeaders advances the client receive direction after the caller
+// validates the pseudo-headers and their order. Pass the decoded :status or
+// zero for trailers. A 1xx response leaves the stream waiting for its final
+// response. A 204 or 304 permits neither DATA nor trailers. Other frames use
+// ProcessRequestStreamFrame.
 func (h *H3ConnState) ProcessResponseHeaders(streamID uint64, status int) H3Error {
 	if h.role != H3EndpointClient {
 		return H3FrameUnexpected
@@ -145,7 +148,8 @@ func (h *H3ConnState) ProcessResponseHeaders(streamID uint64, status int) H3Erro
 	return s.ProcessResponseHeaders(status)
 }
 
-// ProcessResponseHeaders checks a decoded response field section on this stream.
+// ProcessResponseHeaders checks the status and phase after the caller validates
+// the response pseudo-headers and their order.
 // A zero status identifies trailers. An informational status leaves DATA disabled.
 // A 204 or 304 ends the response at the header section.
 func (s *H3RequestStreamState) ProcessResponseHeaders(status int) H3Error {

@@ -341,6 +341,10 @@ func TestContractResponseFields(t *testing.T) {
 	}{
 		{"literal status and field", ok + tag, 0},
 		{"missing status", tag, zqic.H3MessageError},
+		{"status after regular field", tag + ok, zqic.H3MessageError},
+		{"method before status", "\xd1\xd9", zqic.H3MessageError},
+		{"path after status", ok + "\xc1", zqic.H3MessageError},
+		{"unknown pseudo-header", ok + "\x22:x\x00", zqic.H3MessageError},
 		{"duplicate status", ok + ok, zqic.H3MessageError},
 		{"four digits", status + "\x83\x10\x00\x0f", zqic.H3MessageError},
 		{"switching protocols", status + "\x03" + "101", zqic.H3MessageError},
@@ -348,6 +352,8 @@ func TestContractResponseFields(t *testing.T) {
 		{"invalid name padding", "\x29\xff\x00", zqic.QpackDecompressionFailed},
 		{"invalid status padding", status + "\x81\xff", zqic.QpackDecompressionFailed},
 		{"invalid field padding", ok + "\x21x\x81\xff", zqic.QpackDecompressionFailed},
+		{"invalid pseudo-header padding", ok + "\x22:x\x81\xff", zqic.QpackDecompressionFailed},
+		{"bad encoding after misplaced status", tag + ok + "\x80", zqic.QpackDecompressionFailed},
 	} {
 		h := zqic.NewH3ConnState(zqic.H3Settings{})
 		headers := zqic.H3Frame{Type: zqic.H3FrameHeaders, Payload: []byte("\x00\x00" + tc.fields)}
@@ -357,6 +363,31 @@ func TestContractResponseFields(t *testing.T) {
 		if code := h.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FrameData}); (code == 0) != (tc.want == 0) {
 			t.Errorf("DATA after %s returned %v", tc.name, code)
 		}
+	}
+}
+
+func TestContractResponseTrailers(t *testing.T) {
+	h := zqic.NewH3ConnState(zqic.H3Settings{})
+	headers := func(fields string) zqic.H3Error {
+		return h.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FrameHeaders, Payload: []byte("\x00\x00" + fields)})
+	}
+	if code := headers("\xd9"); code != 0 { // :status 200
+		t.Fatal("response", code)
+	}
+	for _, field := range []string{"\xd9", "\xc1", "\x22:x\x00"} {
+		if code := headers(field); code != zqic.H3MessageError {
+			t.Fatalf("pseudo-header %x in trailers returned %v", field, code)
+		}
+	}
+	data := zqic.H3Frame{Type: zqic.H3FrameData}
+	if code := h.ProcessRequestFrame(data); code != 0 {
+		t.Fatal("rejected trailers ended the body", code)
+	}
+	if code := headers("\x21x\x01y"); code != 0 {
+		t.Fatal("regular trailers", code)
+	}
+	if code := h.ProcessRequestFrame(data); code != zqic.H3FrameUnexpected {
+		t.Fatal("DATA after trailers", code)
 	}
 }
 
@@ -417,6 +448,75 @@ func TestContractHeadersOnlyResponses(t *testing.T) {
 				t.Errorf("decoded status %d followed by %+v returned %v", status, next, code)
 			}
 		}
+	}
+}
+
+func TestContractRequestPriorityLifetime(t *testing.T) {
+	h := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
+	p := zqic.H3Priority{Urgency: 1}
+	h.SetStreamPriority(8, p) // Can arrive before the stream.
+	h.StreamOpened()
+	h.SetStreamPriority(4, p)
+	h.StreamClosedID(4)
+	if h.StreamPriority(4) != zqic.DefaultH3Priority() || h.StreamPriority(8) != p {
+		t.Error("closing the last active request must release only its priority")
+	}
+	h.SetStreamPriority(4, p)
+	h.SetStreamPriority(0, p) // Lower stream still outstanding.
+	if h.StreamPriority(4) != zqic.DefaultH3Priority() || h.StreamPriority(0) != p {
+		t.Error("only stream 0 should accept the update")
+	}
+}
+
+func TestContractRetiredRequestPriorities(t *testing.T) {
+	c := newConnWithStreamCredit(nil, 4096, 64, 0)
+	c.State = zqic.ConnEstablished
+	h := zqic.NewH3ConnStateWithRole(zqic.H3Settings{}, zqic.H3EndpointServer)
+	c.H3State = &h
+	if code := h.OnSettingsFrame(nil); code != 0 {
+		t.Fatal(code)
+	}
+	now := time.Unix(10, 0)
+	var pn int64
+	open := func(id uint64) {
+		c.OnPacketReceived(pn, []zqic.ParsedFrame{{Type: zqic.FrameStream, StreamID: id, Fin: true}}, now)
+		pn++
+	}
+	update := func(id uint64) {
+		t.Helper()
+		payload := append(zqic.AppendVarint(nil, id), "u=0"...)
+		if code := h.ProcessControlFrame(zqic.H3Frame{Type: zqic.H3FramePriorityUpdateRequest, Payload: payload}); code != 0 {
+			t.Fatalf("priority for %d returned %v", id, code)
+		}
+	}
+	// A full table's worth of delayed updates must leave room for a live request.
+	for id := uint64(0); id < 128; id += 4 {
+		open(id)
+		acknowledgeResponse(t, c, id, pn, now)
+		pn++
+		now = now.Add(time.Millisecond)
+		c.Tick(now)
+		if c.Streams.Get(zqic.StreamID(id)) != nil || h.ActiveStreams() != 0 {
+			t.Fatalf("stream %d still active", id)
+		}
+		update(id)
+	}
+	for _, id := range []uint64{128, 132} {
+		open(id)
+		if !c.SendStream(id, 0, []byte("response"), true) {
+			t.Fatalf("response on %d refused", id)
+		}
+	}
+	update(132)
+	packet, _ := c.Tick(now)
+	var order []uint64
+	for _, f := range decodedFrames(t, packet) {
+		if f.Type.IsStream() {
+			order = append(order, f.StreamID)
+		}
+	}
+	if len(order) != 2 || order[0] != 132 || order[1] != 128 {
+		t.Fatalf("scheduled %v, want [132 128]", order)
 	}
 }
 
@@ -614,5 +714,15 @@ func TestContractSteadyStateAllocations(t *testing.T) {
 	})
 	if allocs != 0 {
 		t.Fatalf("literal response field section: %g allocations", allocs)
+	}
+	var id uint64
+	allocs = testing.AllocsPerRun(1000, func() {
+		h.StreamOpened()
+		h.SetStreamPriority(id, zqic.H3Priority{})
+		h.StreamClosedID(id)
+		id += 4
+	})
+	if allocs != 0 {
+		t.Fatalf("in-order request completion: %g allocations", allocs)
 	}
 }

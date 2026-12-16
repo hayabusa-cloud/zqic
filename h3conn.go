@@ -36,6 +36,7 @@ type H3ConnState struct {
 	// PRIORITY_UPDATE frames and removed on stream close.
 	streamPriority [32]streamPrioEntry
 	nStreamPrio    int
+	closedRequests sequenceSet // Request stream sequences, including out-of-order completions.
 }
 
 // H3EndpointRole identifies the HTTP/3 endpoint role for peer GOAWAY
@@ -243,8 +244,10 @@ func (h *H3ConnState) StreamClosed() {
 }
 
 // StreamClosedID records completion of a request stream or a bound push
-// stream. Other unidirectional streams do not contribute to drain.
+// stream. A completed request releases its priority and ignores late updates.
+// Other unidirectional streams do not contribute to drain.
 func (h *H3ConnState) StreamClosedID(streamID uint64) {
+	h.retireStreamPriority(streamID)
 	if !isH3RequestStreamID(streamID) {
 		if p := h.pushOnStream(streamID); p != nil {
 			h.FinishPush(p.id)
@@ -287,10 +290,12 @@ func (h *H3ConnState) CanOpenStream(streamID uint64) bool {
 	return streamID < h.requestGateID
 }
 
-// SetStreamPriority stores or updates the priority for a stream.
-// Per RFC 9218, PRIORITY_UPDATE frames set per-stream urgency and
-// incremental scheduling hints.
+// SetStreamPriority stores or updates a stream's scheduling hints.
+// It accepts early hints for future requests and ignores closed requests.
 func (h *H3ConnState) SetStreamPriority(streamID uint64, p H3Priority) {
+	if isH3RequestStreamID(streamID) && h.closedRequests.contains(streamID>>2) {
+		return
+	}
 	// Clamp urgency to valid range
 	if p.Urgency > 7 {
 		p.Urgency = 7
@@ -323,7 +328,15 @@ func (h *H3ConnState) StreamPriority(streamID uint64) H3Priority {
 	return DefaultH3Priority()
 }
 
-// RemoveStreamPriority removes the priority entry for a closed stream.
+func (h *H3ConnState) retireStreamPriority(streamID uint64) {
+	h.RemoveStreamPriority(streamID)
+	if isH3RequestStreamID(streamID) {
+		seq := streamID >> 2
+		h.closedRequests.add(seq, seq+1)
+	}
+}
+
+// RemoveStreamPriority clears a hint without closing the stream.
 func (h *H3ConnState) RemoveStreamPriority(streamID uint64) {
 	for i := 0; i < h.nStreamPrio; i++ {
 		if h.streamPriority[i].streamID == streamID {
