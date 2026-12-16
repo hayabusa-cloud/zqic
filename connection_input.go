@@ -417,7 +417,7 @@ func (c *Conn) processFrame(f *ParsedFrame, now time.Time, receiving *Path, ack 
 
 	case f.Type == FrameACKFrequency:
 		if af := f.ackFrequency(); ack != nil && af != nil {
-			if _, code := ack.onAckFrequency(*af); code != 0 {
+			if _, code := ack.onAckFrequency(*af, uint64(c.localMinAckDelay)); code != 0 {
 				c.closeWithTransportError(code)
 			}
 		}

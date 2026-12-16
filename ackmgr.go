@@ -157,15 +157,15 @@ func (am *AckManager) OnImmediateACK() {
 // or greater. The caller validates extension/packet eligibility, QUIC varint
 // bounds and the advertised minimum delay before calling this method.
 func (am *AckManager) OnAckFrequency(f AckFreqFrame) bool {
-	applied, _ := am.onAckFrequency(f)
+	applied, _ := am.onAckFrequency(f, 0)
 	return applied
 }
 
-func (am *AckManager) onAckFrequency(f AckFreqFrame) (bool, TransportError) {
+func (am *AckManager) onAckFrequency(f AckFreqFrame, minDelay uint64) (bool, TransportError) {
 	if f.SequenceNumber < am.remoteSeq {
 		return false, 0
 	}
-	if f.RequestMaxAckDelay >= (1<<14)*1000 {
+	if f.RequestMaxAckDelay < minDelay || f.RequestMaxAckDelay >= (1<<14)*1000 {
 		return false, ProtocolViolation
 	}
 	am.remoteSeq = f.SequenceNumber + 1

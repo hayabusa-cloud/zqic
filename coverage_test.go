@@ -408,11 +408,24 @@ func TestParseH3FrameTruncatedLength(t *testing.T) {
 }
 
 func TestH3ConnOnSettingsParseError(t *testing.T) {
-	h := zqic.NewH3ConnState(zqic.H3Settings{})
-	// Invalid settings: odd-length varint sequence
-	he := h.OnSettingsFrame([]byte{0xff}) // truncated varint
-	if he == 0 {
-		t.Error("expected H3SettingsError for invalid settings payload")
+	for _, tc := range []struct {
+		payload []byte
+		want    zqic.H3Error
+	}{
+		{[]byte{0x40}, zqic.H3FrameError},
+		{[]byte{6}, zqic.H3FrameError},
+		{[]byte{6, 0x40}, zqic.H3FrameError},
+		{[]byte{6, 8, 1}, zqic.H3FrameError},
+		{[]byte{2, 0}, zqic.H3SettingsError},
+		{[]byte{0x33, 2}, zqic.H3SettingsError},
+	} {
+		h := zqic.NewH3ConnState(zqic.H3Settings{})
+		if got := h.OnSettingsFrame(tc.payload); got != tc.want {
+			t.Errorf("%x: got %#x, want %#x", tc.payload, got, tc.want)
+		}
+		if h.SettingsReceived() || h.RemoteSettings != (zqic.H3Settings{}) {
+			t.Errorf("%x: published invalid settings", tc.payload)
+		}
 	}
 }
 

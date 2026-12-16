@@ -102,6 +102,79 @@ func TestAckManagerRejectsInvalidDelay(t *testing.T) {
 	}
 }
 
+func TestApplicationACKRequests(t *testing.T) {
+	absent, offered := appParams(), appParams()
+	offered.MinAckDelay = 1000
+	zero, err := zqic.ParseTransportParams(transportField(zqic.ParamMinAckDelay, []byte{0}))
+	if err != nil {
+		t.Fatal(err)
+	}
+	immediate := []byte{byte(zqic.FrameImmediateACK)}
+	request := func(seq, delay uint64) []byte {
+		var buf [32]byte
+		n := zqic.EncodeAckFreqFrame(buf[:], zqic.AckFreqFrame{
+			SequenceNumber: seq, AckElicitingThreshold: 4, RequestMaxAckDelay: delay,
+		})
+		return buf[:n]
+	}
+	now := time.Unix(1, 0)
+	for _, tc := range []struct {
+		name        string
+		local, peer zqic.TransportParams
+		frame       []byte
+		delay       time.Duration
+		code        zqic.TransportError
+	}{
+		{"no offer", absent, absent, immediate, 0, zqic.FrameEncodingError},
+		{"peer only immediate", absent, offered, immediate, 0, zqic.FrameEncodingError},
+		{"peer only frequency", absent, offered, request(0, 1000), 0, zqic.FrameEncodingError},
+		{"explicit zero immediate", zero, absent, immediate, 0, 0},
+		{"explicit zero frequency", zero, absent, request(0, 0), 0, 0},
+		{"immediate", offered, absent, immediate, 0, 0},
+		{"minimum", offered, absent, request(0, 1000), time.Millisecond, 0},
+		{"below minimum", offered, absent, request(0, 999), 0, zqic.ProtocolViolation},
+		{"maximum", offered, absent, request(0, 16_383_999), 16_383_999 * time.Microsecond, 0},
+		{"above maximum", offered, absent, request(0, 16_384_000), 0, zqic.ProtocolViolation},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			f := appFlight(t, zqic.ClientRole, tc.local, tc.peer, nil)
+			err := f.Receive(0, tc.frame, now)
+			if tc.code != 0 {
+				if err != (zqic.TransportCloseError{Code: tc.code}) {
+					t.Fatalf("receive = %v, want close %#x", err, tc.code)
+				}
+				return
+			}
+			if err != nil {
+				t.Fatal(err)
+			}
+			if at, ok := f.NextDeadline(now); !ok || at != now.Add(tc.delay) {
+				t.Fatalf("ACK in %v, armed=%v, want %v", at.Sub(now), ok, tc.delay)
+			}
+		})
+	}
+
+	f := appFlight(t, zqic.ClientRole, offered, absent, nil)
+	for pn, frame := range [][]byte{request(1, 2000), request(1, 0), request(0, 999)} {
+		if err := f.Receive(int64(pn), frame, now); err != nil {
+			t.Fatalf("packet %d: %v", pn, err)
+		}
+	}
+	if at, ok := f.NextDeadline(now); !ok || at != now.Add(2*time.Millisecond) {
+		t.Fatal("obsolete request changed ACK deadline", at, ok)
+	}
+}
+
+func TestConnAckDelayParameters(t *testing.T) {
+	valid, invalid := appParams(), appParams()
+	invalid.MinAckDelay = invalid.MaxAckDelay*1000 + 1
+	for _, pair := range [][2]*zqic.TransportParams{{&invalid, &valid}, {&valid, &invalid}} {
+		if _, err := zqic.NewConnWithParams(nil, pair[0], pair[1], 128); err != zqic.ErrTransportParam {
+			t.Errorf("local minimum %d, peer minimum %d: %v", pair[0].MinAckDelay, pair[1].MinAckDelay, err)
+		}
+	}
+}
+
 func TestConnAckFrequencyDelayError(t *testing.T) {
 	c := zqic.NewConn(nil, 4096, 4, 4)
 	c.State = zqic.ConnEstablished

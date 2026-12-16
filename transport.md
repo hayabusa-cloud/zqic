@@ -163,6 +163,8 @@ Set `ApplicationConfig.Handshake` when continuing a `HandshakeFlight`. The two f
 
 The protected flight uses one path for ordinary traffic. `NewApplicationFlight` returns `ErrTransportParam` if both endpoints advertise the multipath parameter `initial_max_path_id`. The synchronous `Conn` API supports path selection for numbered plaintext. [Choosing a sending path](#choosing-a-sending-path)
 
+Advertising `min_ack_delay` lets the peer send ACK_FREQUENCY and IMMEDIATE_ACK in 1-RTT packets. Each endpoint grants permission independently. Set `TransportParams.MinAckDelay` in microseconds. Zero omits the parameter in new settings. Parsing preserves an explicitly advertised zero. The flight ignores obsolete requests and checks each new delay against the local minimum and the exclusive upper bound of 16,384,000 microseconds. [ACK Frequency draft 14 §§3–5](https://www.ietf.org/archive/id/draft-ietf-quic-ack-frequency-14.html#section-3)
+
 Use `OpenStream` or `OpenUniStream` and `SendStream` for reliable bytes and FIN. `MaxDatagramPayload` reflects the peer's grant and the current protected header size. `QueueDatagram` copies a whole message. `ReadCrypto` and `WriteCrypto` carry post-handshake TLS records at their own offsets. The owner checks the addressed path and destination CID, then passes each routed short-header packet to `OpenPacket` with writable scratch. `Receive` accepts plaintext that the owner has already authenticated.
 
 Process one packet at a time per connection. A receive callback can write

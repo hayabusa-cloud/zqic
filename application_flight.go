@@ -65,6 +65,7 @@ type ApplicationFlight struct {
 	err            error
 	probe          bool
 	receiveResetAt bool
+	receiveAckFreq bool
 	closing        *flightClose
 	paths          *endpointPaths
 	handoffPath    *endpointPath // the server's original path until registered with an endpoint
@@ -155,7 +156,8 @@ func NewApplicationFlight(cfg ApplicationConfig) (*ApplicationFlight, error) {
 		c.initiator = StreamInitClient
 	}
 	maxInput := int(min(cfg.Local.MaxUDPPayloadSize, 65527))
-	f := &ApplicationFlight{conn: c, keys: cfg.Keys, peer: cfg.PeerCID, handshake: h, receiveResetAt: cfg.Local.ReliableResetEnabled,
+	f := &ApplicationFlight{conn: c, keys: cfg.Keys, peer: cfg.PeerCID, handshake: h,
+		receiveResetAt: cfg.Local.ReliableResetEnabled, receiveAckFreq: cfg.Local.hasMinAckDelay(),
 		writeSize: writeSize, peerCIDLimit: cfg.Peer.ActiveCIDLimit, sentCID: sentCID, nonProbingPN: -1}
 	if cfg.Role == ServerRole {
 		f.handoffPath = &endpointPath{id: originalPathID, hasPeer: true, mtu: true}

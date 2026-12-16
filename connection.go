@@ -49,6 +49,7 @@ type Conn struct {
 	nextLoss                              time.Time
 	lossArmed                             bool
 	localAckExponent, peerAckExponent     uint8
+	localMinAckDelay                      uint32 // microseconds, bounded by the advertised max_ack_delay
 	peerMaxAckDelay, localMaxAckDelay     time.Duration
 	peerStreamData                        [3]uint64 // bidi_local, bidi_remote, uni in the peer's parameters
 	localStreamData                       [3]uint64 // receive windows in our parameter order
@@ -119,12 +120,12 @@ func NewConn(handler ServerHandler, initialMaxData uint64, initialMaxStreamsBidi
 // provisioned per stream. It must cover every advertised stream receive window.
 // The owner validates handshake identities and extension eligibility before dispatch.
 func NewConnWithParams(handler ServerHandler, local, peer *TransportParams, recvBufferSize int) (*Conn, error) {
-	if local == nil || peer == nil || recvBufferSize <= 0 || recvBufferSize&(recvBufferSize-1) != 0 || local.MaxAckDelay >= 1<<14 {
+	if local == nil || peer == nil || recvBufferSize <= 0 || recvBufferSize&(recvBufferSize-1) != 0 {
 		return nil, ErrTransportParam
 	}
 	for _, tp := range [...]*TransportParams{local, peer} {
 		if tp.InitialMaxData > MaxVarint || tp.InitialMaxStreamsBidi > MaxStreamsLimit || tp.InitialMaxStreamsUni > MaxStreamsLimit ||
-			tp.InitialMaxPathID > MaxPathIDLimit || tp.MaxDatagramFrameSize > MaxVarint {
+			tp.InitialMaxPathID > MaxPathIDLimit || tp.MaxDatagramFrameSize > MaxVarint || !tp.validAckDelays() {
 			return nil, ErrTransportParam
 		}
 	}
@@ -136,6 +137,7 @@ func NewConnWithParams(handler ServerHandler, local, peer *TransportParams, recv
 	c.localMaxStreams = [2]uint64{local.InitialMaxStreamsBidi, local.InitialMaxStreamsUni}
 	c.localStreamData = [3]uint64{local.InitialMaxStreamDataBL, local.InitialMaxStreamDataBR, local.InitialMaxStreamDataUni}
 	c.recvBufferSize = recvBufferSize
+	c.localMinAckDelay = uint32(local.MinAckDelay)
 	c.localMaxAckDelay = time.Duration(local.MaxAckDelay) * time.Millisecond
 	if !c.SetPeerStreamDataLimits(peer.InitialMaxStreamDataBL, peer.InitialMaxStreamDataBR, peer.InitialMaxStreamDataUni) ||
 		!c.SetACKDelayExponents(local.AckDelayExponent, peer.AckDelayExponent) || !c.SetPeerMaxACKDelay(peer.MaxAckDelay) ||

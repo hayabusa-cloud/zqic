@@ -220,6 +220,18 @@ func (f *ApplicationFlight) acknowledge(ack *AckFrame, now time.Time) bool {
 	return true
 }
 
+func (f *ApplicationFlight) acceptsExtension(typ FrameType) bool {
+	switch typ {
+	case FrameDatagram, FrameDatagramLen:
+		return true // Conn checks the complete frame against the local size limit.
+	case FrameResetStreamAt:
+		return f.receiveResetAt
+	case FrameACKFrequency, FrameImmediateACK:
+		return f.receiveAckFreq
+	}
+	return false
+}
+
 func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin, path *endpointPath, now time.Time, urgency ackUrgency) error {
 	c := f.conn
 	for len(payload) > 0 && !c.applicationClosed() {
@@ -243,8 +255,7 @@ func (f *ApplicationFlight) frames(payload []byte, pn int64, origin packetOrigin
 		if ack != nil && ack.RangeCount > len(ack.ranges) {
 			f.ranges = ack.Ranges
 		}
-		if raw.Type > FrameHandshakeDone && raw.Type != FrameDatagram && raw.Type != FrameDatagramLen &&
-			!(raw.Type == FrameResetStreamAt && f.receiveResetAt) {
+		if raw.Type > FrameHandshakeDone && !f.acceptsExtension(raw.Type) {
 			f.protocolError(FrameEncodingError, raw.Type, now)
 			break
 		}

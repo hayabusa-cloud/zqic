@@ -8,6 +8,8 @@ Use the HTTP/3 connection state to process requests, responses, push and priorit
 
 `QpackEncoder.EncodeFieldSection` writes a complete field section. A short destination returns zero and preserves its contents for a retry.
 
+With static QPACK, the Required Insert Count is zero. A negative [Base](https://www.rfc-editor.org/rfc/rfc9204.html#section-4.5.1.2) causes `QpackDecompressionFailed` before a client accepts response headers or records a push promise.
+
 A client passes wire frames to `H3ConnState.ProcessRequestStreamFrame`. With an existing field decoder, pass a HEADERS section's decoded status to `ProcessResponseHeaders(streamID, status)` and use zero for trailers. Informational responses can precede the final response. DATA before the final response headers or after trailers returns `H3FrameUnexpected`. [HTTP/3 messages](https://www.rfc-editor.org/rfc/rfc9114.html#section-4.1)
 
 [204 No Content](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.3.5) and [304 Not Modified](https://www.rfc-editor.org/rfc/rfc9110.html#section-15.4.5) end at the header section. With either decoder, subsequent DATA or trailers on that stream return `H3MessageError`.
@@ -19,6 +21,8 @@ Servers use `EncodePushPromise` for stateful output. A successful write records 
 Each endpoint tracks up to 32 live pushes. `EncodePushStreamHeader` binds a push to a server unidirectional stream. For a bound stream, `Conn` completes the push when FIN and its data are acknowledged, or cancels it when a reset and any reliable prefix are acknowledged. An owner driving completion itself calls `FinishPush(id)`. Use `EncodeCancelPush` to send cancellation on the control stream. Completion and cancellation release a slot. `PushCanceled` also reports a cancellation that reached the client before its promise. Graceful drain finishes after the last accepted request and push settle. [Push cancellation](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.3)
 
 ## Priorities and settings
+
+If a complete SETTINGS frame ends partway through an identifier or value, `OnSettingsFrame` returns `H3FrameError` and leaves the peer settings unchanged. [Frame layout](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.1)
 
 The four HTTP/2 frame types reserved by HTTP/3 produce `H3FrameUnexpected` on request streams and on a control stream after SETTINGS. Other unknown extension frames are ignored there. The H3_DATAGRAM setting accepts zero or one. An invalid value returns `H3SettingsError` before the peer settings take effect. [RFC 9114 §7.2.8](https://www.rfc-editor.org/rfc/rfc9114.html#section-7.2.8) · [RFC 9297 §2.1.1](https://www.rfc-editor.org/rfc/rfc9297.html#section-2.1.1)
 

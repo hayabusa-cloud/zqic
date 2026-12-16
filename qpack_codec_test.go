@@ -12,6 +12,35 @@ import (
 	"code.hybscloud.com/zqic"
 )
 
+func TestQpackStaticBase(t *testing.T) {
+	// Required Insert Count is zero. A set sign makes Base negative.
+	for _, tc := range []struct {
+		section []byte
+		fields  int
+		want    error
+	}{
+		{[]byte{0, 0x7f, 1, 0xd9}, 1, nil},
+		{[]byte{0, 0x80, 0xd9}, 0, zqic.ErrFrameType},
+		{[]byte{0, 0xff, 1, 0xd9}, 0, zqic.ErrFrameType},
+		{[]byte{0, 0xff}, 0, zqic.ErrFrameTruncated},
+	} {
+		emitted := 0
+		_, err := zqic.NewQpackDecoder(0).DecodeFieldSection(tc.section, func(zqic.QpackEntry) { emitted++ })
+		if err != tc.want || emitted != tc.fields {
+			t.Errorf("%x: emitted %d, err=%v, want %d, %v", tc.section, emitted, err, tc.fields, tc.want)
+		}
+	}
+
+	h := zqic.NewH3ConnState(zqic.DefaultH3Settings())
+	headers := zqic.H3Frame{Type: zqic.H3FrameHeaders, Payload: []byte{0, 0x80, 0xd9}}
+	if code := h.ProcessRequestFrame(headers); code != zqic.QpackDecompressionFailed {
+		t.Errorf("negative Base: %#x", code)
+	}
+	if code := h.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FrameData}); code != zqic.H3FrameUnexpected {
+		t.Errorf("DATA after invalid HEADERS: %#x", code)
+	}
+}
+
 func TestQpackCodecIndexed(t *testing.T) {
 	enc := zqic.NewQpackEncoder(0)
 	dec := zqic.NewQpackDecoder(0)

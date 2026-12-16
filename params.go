@@ -140,6 +140,15 @@ func (tp *TransportParams) hasPathLimit() bool {
 	return tp.HasInitialMaxPathID || tp.InitialMaxPathID != 0
 }
 
+func (tp *TransportParams) hasMinAckDelay() bool {
+	return tp.MinAckDelay != 0 || tp.present&transportParamBit(ParamMinAckDelay) != 0
+}
+
+// draft-ietf-quic-ack-frequency-14 §3 compares microseconds to milliseconds.
+func (tp *TransportParams) validAckDelays() bool {
+	return tp.MaxAckDelay < 1<<14 && tp.MinAckDelay <= tp.MaxAckDelay*1000
+}
+
 // DefaultTransportParams returns transport params with RFC 9000 defaults.
 func DefaultTransportParams() TransportParams {
 	return TransportParams{
@@ -189,7 +198,7 @@ func MarshalTransportParamsSize(tp *TransportParams) int {
 	if addr := tp.preferredAddress.bytes(); addr != nil {
 		n = addTransportParamSize(n, marshalParamBytesSize(ParamPreferredAddress, addr))
 	}
-	if tp.MinAckDelay > 0 || tp.present&transportParamBit(ParamMinAckDelay) != 0 {
+	if tp.hasMinAckDelay() {
 		n = addTransportParamSize(n, marshalParamUintSize(ParamMinAckDelay, tp.MinAckDelay))
 	}
 	if tp.ReliableResetEnabled {
@@ -247,7 +256,7 @@ func MarshalTransportParams(tp *TransportParams, dst []byte) int {
 	if addr := tp.preferredAddress.bytes(); addr != nil {
 		off += marshalParamBytes(dst[off:], ParamPreferredAddress, addr)
 	}
-	if tp.MinAckDelay > 0 || tp.present&transportParamBit(ParamMinAckDelay) != 0 {
+	if tp.hasMinAckDelay() {
 		off += marshalParamUint(dst[off:], ParamMinAckDelay, tp.MinAckDelay)
 	}
 	if tp.ReliableResetEnabled {
@@ -363,7 +372,7 @@ func ParseTransportParams(data []byte) (TransportParams, error) {
 	if tp.AckDelayExponent > 20 {
 		return tp, ErrTransportParam
 	}
-	if tp.MaxAckDelay >= 1<<14 {
+	if !tp.validAckDelays() {
 		return tp, ErrTransportParam
 	}
 	if tp.ActiveCIDLimit < 2 {
@@ -374,10 +383,6 @@ func ParseTransportParams(data []byte) (TransportParams, error) {
 		return tp, ErrTransportParam
 	}
 	if tp.InitialMaxStreamsUni > MaxStreamsLimit {
-		return tp, ErrTransportParam
-	}
-	// draft-ietf-quic-ack-frequency-14 §3: compare microseconds to milliseconds.
-	if tp.MinAckDelay > tp.MaxAckDelay*1000 {
 		return tp, ErrTransportParam
 	}
 	return tp, nil

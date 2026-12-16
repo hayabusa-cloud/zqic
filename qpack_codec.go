@@ -239,24 +239,19 @@ func fieldSectionPrefix(data []byte) (int, error) {
 		return 0, ErrFrameTruncated
 	}
 
-	// Encoded Field Section Prefix (RFC 9204 §4.5.1)
-	off := 0
-	reqInsertCnt, n := QpackConsumePrefixInt(data[off:], 8)
+	reqInsertCnt, off := QpackConsumePrefixInt(data, 8)
+	if off == 0 {
+		return 0, ErrFrameTruncated
+	}
+	_, n := QpackConsumePrefixInt(data[off:], 7)
 	if n == 0 {
 		return 0, ErrFrameTruncated
 	}
-	off += n
-
-	// Delta Base
-	_, n = QpackConsumePrefixInt(data[off:], 7)
-	if n == 0 {
-		return 0, ErrFrameTruncated
+	// With zero required inserts, a set sign gives Base = -1 - Delta Base (RFC 9204 §4.5.1.2).
+	if reqInsertCnt != 0 || data[off]&0x80 != 0 {
+		return off + n, ErrFrameType
 	}
-	off += n
-	if reqInsertCnt != 0 {
-		return off, ErrFrameType
-	}
-	return off, nil
+	return off + n, nil
 }
 
 func qpackField(data []byte) (name, value qpackText, consumed int, err error) {

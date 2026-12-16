@@ -585,6 +585,10 @@ func TestH3ConnStatePushPromise(t *testing.T) {
 	if code := client.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FramePushPromise, Payload: tooLarge}); code != zqic.H3IDError {
 		t.Fatalf("PUSH_PROMISE above MAX_PUSH_ID error=%#x want ID_ERROR", code)
 	}
+	negativeBase := zqic.H3Frame{Type: zqic.H3FramePushPromise, Payload: []byte{1, 0, 0x80}}
+	if code := client.ProcessRequestFrame(negativeBase); code != zqic.QpackDecompressionFailed || client.FinishPush(1) {
+		t.Fatalf("PUSH_PROMISE with negative Base: %#x", code)
+	}
 	if code := client.ProcessRequestFrame(zqic.H3Frame{Type: zqic.H3FramePushPromise, Payload: payload}); code != 0 {
 		t.Fatalf("valid PUSH_PROMISE error=%#x", code)
 	}

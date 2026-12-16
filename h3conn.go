@@ -121,6 +121,9 @@ func (h *H3ConnState) OnSettingsFrame(payload []byte) H3Error {
 		return H3FrameUnexpected // duplicate SETTINGS
 	}
 	s, err := ParseH3Settings(payload)
+	if err == ErrFrameTruncated {
+		return H3FrameError
+	}
 	if err != nil {
 		return H3SettingsError
 	}
