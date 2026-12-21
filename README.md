@@ -8,7 +8,11 @@
 
 **English** | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` implements QUIC v1 for Go clients and servers. On Linux, the [urex](https://pkg.go.dev/code.hybscloud.com/urex) event loop drives the protocol and handles UDP I/O through `io_uring`. A single connection can carry both reliable byte streams and best-effort QUIC DATAGRAMs.
+QUIC v1 in Go, backed by [urex](https://pkg.go.dev/code.hybscloud.com/urex) and `io_uring` on Linux.
+
+## Overview
+
+`zqic` is a QUIC v1 transport for Go clients and servers. A single connection can carry reliable byte streams and best-effort QUIC DATAGRAMs. On Linux, the urex event loop drives TLS, UDP I/O and protocol deadlines.
 
 For example, a telemetry server can confirm a subscription on a stream and send each live reading in a separate DATAGRAM. If the subscription expires midway through the reply, the server can stop writing. The client may still receive the bytes the writer has already accepted.
 
@@ -20,9 +24,19 @@ The server uses the accepted byte count to determine where to resume and the sub
 go get code.hybscloud.com/zqic
 ```
 
-Use Go 1.27 or later. The service requires Linux 6.18 or later with `io_uring` enabled on amd64, arm64, riscv64, or loong64. The default arm64 build requires FEAT_LSE2. Allow 64 MiB of locked memory for the default ring.
+Use Go 1.27 or later. The service requires Linux 6.18 or later with `io_uring` enabled on amd64, arm64, riscv64, or loong64. The default arm64 build requires FEAT_LSE2.
+
+Each default ring registers 64 MiB of buffers. To allow for kernel queues, start with 80 MiB per default ring when sizing `RLIMIT_MEMLOCK`. Include all rings running under the same account. See the [urex sizing examples](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
 
 ## Run a server on urex
+
+From the repository root, try a [client and server on loopback](service_opening_linux_test.go). The test creates its own certificates.
+
+```sh
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
+```
+
+Expect `PASS` for both `udp4` and `udp6`. In each case the peers authenticate each other, exchange DATAGRAMs and deliver `"ordered"` on a stream.
 
 A `Service` shares one UDP socket across connections. One goroutine runs the urex event loop and handles TLS 1.3 handshakes, packet I/O, deadlines, and callbacks. Call all service methods, including `Wake`, on that goroutine. A blocking callback delays every connection on the loop.
 
@@ -100,7 +114,7 @@ return nil
 
 On the client, use `ClientRole` with `Dial`. Configure the server name and trusted roots, then include `example/1` in the ALPN list. The server prints `example/1` on success. If the client offers only `different/1`, `OnError` cancels the loop and `serve` returns the TLS error.
 
-If the connection is already authenticated, use [`Adopt`](transport.md#running-on-urex) to attach it to the service.
+If the connection is already authenticated, use [`Adopt`](transport.md#adopting-an-established-connection) to attach it to the service.
 
 ### Serve multiple clients
 
@@ -152,7 +166,9 @@ If `Append` returns `nil`, the service has queued the request and will handle re
 
 ### How a guarded write resumes
 
-To process a queued request, the [service](service_write_linux.go) runs each write attempt as a [kont](https://pkg.go.dev/code.hybscloud.com/kont) operation on the urex event loop. For example, with `OpeningConfig.StreamSendBufferSize` set to `4`, only the header fits. The first internal write returns `(4, iox.ErrWouldBlock)`.
+For each [write attempt](service_write_linux.go), the service uses [kont](https://pkg.go.dev/code.hybscloud.com/kont) to describe the operation and [takt](https://pkg.go.dev/code.hybscloud.com/takt) to run it on the urex owner.
+
+For example, with `OpeningConfig.StreamSendBufferSize` set to `4`, only the header fits. The first internal write returns `(4, iox.ErrWouldBlock)`.
 
 This [iox](https://pkg.go.dev/code.hybscloud.com/iox) result reports progress and backpressure together. The service records the running total of accepted bytes in a [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) residual. That count determines **where to resume**. Even if QUIC retransmits the header, the next write starts at `data[4:]`.
 
@@ -197,7 +213,7 @@ After a complete header, track the remaining payload length per stream (`2` byte
 
 [Read until the stream ends](transport.md#receive-grants-and-stream-retirement). On `iox.ErrWouldBlock`, save the remaining byte count and resume in `OnReadable`. If `io.EOF` arrives before the payload is complete, discard the partial message.
 
-For a client using [sess](https://pkg.go.dev/code.hybscloud.com/sess), the entire reply corresponds to one [receive operation](transport.md#guarded-stream-writes). Keep it pending until the application decodes the complete value, then resume it once with `"ok"`. If the stream ends early, discard the pending receive and start a new one for the next stream.
+For a client using [sess](https://pkg.go.dev/code.hybscloud.com/sess), the entire reply corresponds to one [receive operation](agents/host/retries.md#deliver-a-typed-result). Keep it pending until the application decodes the complete value, then resume it once with `"ok"`. If the stream ends early, discard the pending receive and start a new one for the next stream.
 
 ### What the client can infer
 
@@ -238,8 +254,10 @@ When a stream write or a DATAGRAM send returns `iox.ErrWouldBlock`, first accoun
 | Call | Local result | Retry |
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | The writer copied the first `n` bytes. | Write only `data[n:]` in the configured `OnWritable` callback. |
-| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | The writer was busy or the queue was full. No request was queued. | Resubmit the entire request on `w` when space is available. |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | The writer was busy or the queue was full. No request was queued. | If `w` is busy, retry the whole request from the previous append’s `done`. If the service queue is full, retry when a completion frees a slot. |
 | [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | The queue was full. No bytes were copied. | When a slot opens, retry the whole sample or send a newer one. |
+
+Only a blocked `Write` or `Writable` requests `OnWritable`. Once `Append` succeeds, the service handles retries and leaves any existing wait intact. See [who retries each operation](agents/host/retries.md).
 
 ## Run the examples and tests
 
@@ -251,7 +269,7 @@ To verify these behaviors, run the following checks from the repository root. Th
 4. Check shutdown and submission limits. In `TestServiceRuntimeStopAfterAppend`, the callback stops the runtime after the writer accepts four bytes. The peer receives none.
 
 ```sh
-GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(GuardedAppend|FramedAppend|AppendWritable))$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(RuntimeStopAfterAppend|OpeningShutdown|SubmissionCapacity)$' .

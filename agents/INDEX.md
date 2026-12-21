@@ -1,14 +1,16 @@
-# zqic contributor guide
+# Building with zqic
 
-Go callers import `code.hybscloud.com/zqic`. Start with the [package instructions](../AGENTS.md) for caller responsibilities and the [Go source map](source.md) to find the implementation of a particular operation.
+Start with the [server example](../README.md#run-a-server-on-urex) and the [owner and buffer contracts](../AGENTS.md#caller-contracts). Choose a guide by the decision your application needs to make.
 
-| Topic | Start here |
+| Caller decision | Guide |
 | --- | --- |
-| Opening a client or server connection on urex | [Caller setup](../transport.md#opening-a-connection) and [TLS and admission sources](source.md) |
-| Packet ownership, timers and the urex UDP service | [Packet host](host/INDEX.md) |
-| Protocol rules, stream ordering, packet budgets and recovery | [Transport](transport/INDEX.md) |
-| Stream backpressure and buffer reuse | [Nonblocking results](refs/nonblocking-outcomes.md) and [buffer lifetimes](refs/resource-ownership.md) |
-| Wire formats and negotiated extensions | [QUIC and HTTP/3 references](refs/quic-wire.md) |
-| Changing or reviewing the Go implementation | [Contributor instructions](contributing/INDEX.md), [task guides](skills/INDEX.md) and [package rules](../rules/INDEX.md) |
-| Looking up a caller contract | [References](refs/INDEX.md) and [writing style](style.md) |
-| Running the examples, module and host tests | [Executable examples](refs/go-executable-examples.md) and [verification](verification.md) |
+| Open a connection or attach one authenticated elsewhere | [Client and server setup](../transport.md#opening-a-connection) · [Handoff](../transport.md#adopting-an-established-connection) |
+| Wait for a stream, resume a write or drop a sample | [Who retries](host/retries.md) · [Nonblocking results](refs/nonblocking-outcomes.md) |
+| Interpret a short reply at FIN | [Message boundaries](host/retries.md#finish-one-message) · [Stream reassembly](refs/stream-reassembly.md) |
+| Reuse a packet or buffer | [Resource ownership](refs/resource-ownership.md) · [Packet host](host/INDEX.md) |
+| Drive QUIC directly | [Transport](transport/INDEX.md) · [Wire formats and negotiation](refs/quic-wire.md) |
+| Test a peer or a caller example | [Interoperability](clients/interoperability.md) · [Executable examples](refs/go-executable-examples.md) |
+
+## Changing zqic
+
+Use the [source map](source.md) to find the implementation and [verification](verification.md) to select checks. See the [contributor guide](contributing/INDEX.md), [task guides](skills/INDEX.md), [package rules](../rules/INDEX.md), [references](refs/INDEX.md) and [writing style](style.md).

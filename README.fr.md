@@ -8,7 +8,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | [日本語](README.ja.md) | **Français**
 
-`zqic` implémente QUIC v1 pour les clients et les serveurs écrits en Go. Sous Linux, la boucle d’événements d’[urex](https://pkg.go.dev/code.hybscloud.com/urex) pilote le protocole et utilise `io_uring` pour envoyer et recevoir les paquets UDP. Une même connexion peut transporter à la fois des flux d’octets fiables et des trames DATAGRAM QUIC sans garantie de livraison.
+QUIC v1 en Go avec [urex](https://pkg.go.dev/code.hybscloud.com/urex) et `io_uring` sous Linux.
+
+## Présentation
+
+`zqic` implémente le transport QUIC v1 pour les clients et les serveurs écrits en Go. Une même connexion peut transporter des flux d’octets fiables et des trames DATAGRAM QUIC sans garantie de livraison. Sous Linux, la boucle d’événements d’urex gère la négociation TLS, les entrées-sorties UDP et les délais du protocole.
 
 Par exemple, un serveur de télémétrie peut confirmer un abonnement sur un flux et envoyer chaque mesure en temps réel dans un DATAGRAM. Si l’abonnement expire en cours de réponse, le serveur peut interrompre l’écriture. Les octets déjà acceptés par le flux peuvent encore parvenir au client.
 
@@ -20,9 +24,19 @@ Le serveur se sert du nombre d’octets acceptés pour déterminer ce qu’il re
 go get code.hybscloud.com/zqic
 ```
 
-Utilisez Go 1.27 ou une version ultérieure. Le service nécessite Linux 6.18 ou une version ultérieure avec `io_uring` activé sur amd64, arm64, riscv64 ou loong64. La compilation par défaut pour arm64 nécessite FEAT_LSE2. Prévoyez 64 Mio de mémoire verrouillable pour l’anneau par défaut.
+Utilisez Go 1.27 ou une version ultérieure. Le service nécessite Linux 6.18 ou une version ultérieure avec `io_uring` activé sur amd64, arm64, riscv64 ou loong64. La compilation par défaut pour arm64 nécessite FEAT_LSE2.
+
+Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des files du noyau, prévoyez environ 80 Mio par anneau dans la configuration par défaut. Incluez tous les anneaux utilisés par le même compte dans le calcul de `RLIMIT_MEMLOCK`. Consultez les [exemples de dimensionnement d’urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
 
 ## Exécuter un serveur avec urex
+
+Depuis la racine du dépôt, essayez [un client et un serveur sur l’interface de bouclage](service_opening_linux_test.go). Le test génère ses propres certificats.
+
+```sh
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
+```
+
+Les deux cas `udp4` et `udp6` doivent afficher `PASS`. Dans chaque cas, les deux extrémités s’authentifient mutuellement, échangent des trames DATAGRAM et transmettent `"ordered"` sur un flux.
 
 Une instance de `Service` partage un socket UDP entre plusieurs connexions. Une seule goroutine exécute la boucle d’événements d’urex et gère les négociations TLS 1.3, les échanges de paquets, les échéances et les fonctions de rappel. Appelez toutes les méthodes du service, y compris `Wake`, depuis cette goroutine. Si une fonction de rappel se bloque, toutes les connexions de la boucle prennent du retard.
 
@@ -100,7 +114,7 @@ return nil
 
 Côté client, utilisez `ClientRole` avec `Dial`. Configurez le nom du serveur et un ensemble de certificats racines de confiance, puis ajoutez `example/1` à la liste ALPN. Si la négociation aboutit, le serveur affiche `example/1`. Si le client propose uniquement `different/1`, `OnError` interrompt la boucle et `serve` renvoie l’erreur TLS.
 
-Si la connexion est déjà authentifiée, utilisez [`Adopt`](transport.md#running-on-urex) pour la rattacher au service.
+Si la connexion est déjà authentifiée, utilisez [`Adopt`](transport.md#adopting-an-established-connection) pour la rattacher au service.
 
 ### Servir plusieurs clients
 
@@ -152,7 +166,9 @@ Si `Append` renvoie `nil`, le service a mis la demande en file d’attente et se
 
 ### Reprise d’une écriture soumise à autorisation
 
-Une fois la demande en file d’attente, le [service](service_write_linux.go) exécute chaque tentative d’écriture sous la forme d’une opération [kont](https://pkg.go.dev/code.hybscloud.com/kont) dans la boucle d’événements d’urex. Par exemple, si `OpeningConfig.StreamSendBufferSize` vaut `4`, l’en-tête remplit le tampon. La première écriture interne renvoie `(4, iox.ErrWouldBlock)`.
+Pour chaque [tentative d’écriture](service_write_linux.go), le service décrit l’opération avec [kont](https://pkg.go.dev/code.hybscloud.com/kont) et l’exécute avec [takt](https://pkg.go.dev/code.hybscloud.com/takt) sur la goroutine qui pilote urex.
+
+Par exemple, si `OpeningConfig.StreamSendBufferSize` vaut `4`, l’en-tête remplit le tampon. La première écriture interne renvoie `(4, iox.ErrWouldBlock)`.
 
 Ce résultat d’[iox](https://pkg.go.dev/code.hybscloud.com/iox) indique à la fois le nombre d’octets écrits et la saturation du tampon. Le service conserve le nombre cumulé d’octets acceptés dans un état résiduel de [tempo](https://pkg.go.dev/code.hybscloud.com/tempo). Ce total détermine **où reprendre l’écriture**. Même si QUIC retransmet l’en-tête, l’écriture suivante reprend à `data[4:]`.
 
@@ -197,7 +213,7 @@ Une fois l’en-tête lu, mémorisez pour chaque flux le nombre d’octets du co
 
 [Poursuivez la lecture jusqu’à la fin du flux](transport.md#receive-grants-and-stream-retirement). Si une lecture renvoie `iox.ErrWouldBlock`, conservez le nombre d’octets restants et reprenez la lecture dans `OnReadable`. Si `io.EOF` survient avant la fin du contenu, écartez le message incomplet.
 
-Pour un client qui utilise [sess](https://pkg.go.dev/code.hybscloud.com/sess), chaque réponse correspond à une seule [opération de réception](transport.md#guarded-stream-writes). Laissez-la en attente jusqu’à ce que l’application ait décodé la valeur complète, puis reprenez-la une seule fois avec `"ok"`. Si le flux se termine prématurément, abandonnez l’opération en attente et démarrez-en une autre pour le flux suivant.
+Pour un client qui utilise [sess](https://pkg.go.dev/code.hybscloud.com/sess), chaque réponse correspond à une seule [opération de réception](agents/host/retries.md#deliver-a-typed-result). Laissez-la en attente jusqu’à ce que l’application ait décodé la valeur complète, puis reprenez-la une seule fois avec `"ok"`. Si le flux se termine prématurément, abandonnez l’opération en attente et démarrez-en une autre pour le flux suivant.
 
 ### Ce que le client peut déduire de la réponse
 
@@ -238,8 +254,10 @@ Si une écriture sur un flux ou l’envoi d’un DATAGRAM renvoie `iox.ErrWouldB
 | Appel | Résultat local | Nouvelle tentative |
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | Le flux a copié les `n` premiers octets. | Écrivez uniquement `data[n:]` dans la fonction de rappel `OnWritable` configurée. |
-| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | Une écriture était déjà en cours ou la file était pleine. La demande n’a pas été mise en file. | Dès qu’une place se libère, soumettez à nouveau la demande entière sur le même `w`. |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | Une écriture était déjà en cours ou la file était pleine. La demande n’a pas été mise en file. | Si `w` est occupé, soumettez à nouveau la demande entière depuis le rappel `done` de l’opération précédente. Si la file est pleine, attendez que la fin d’une autre opération libère une place. |
 | [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La file était pleine. Aucun octet n’a été copié. | Dès qu’une place se libère, soumettez à nouveau l’échantillon complet ou envoyez-en un plus récent. |
+
+Seuls `Write` et `Writable` demandent un rappel `OnWritable` en cas de manque de place. Une fois la demande acceptée par `Append`, le service gère les nouvelles tentatives et préserve les attentes en cours. Consultez le [guide des reprises](agents/host/retries.md).
 
 ## Exécuter les exemples et les tests
 
@@ -251,7 +269,7 @@ Pour vérifier ces comportements, exécutez les tests suivants depuis la racine 
 4. Vérifiez l’arrêt et les limites de la file de soumission. Dans `TestServiceRuntimeStopAfterAppend`, la fonction de rappel arrête l’environnement d’exécution dès que le flux a accepté quatre octets. Le destinataire ne reçoit aucun octet.
 
 ```sh
-GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(GuardedAppend|FramedAppend|AppendWritable))$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(RuntimeStopAfterAppend|OpeningShutdown|SubmissionCapacity)$' .

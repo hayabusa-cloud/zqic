@@ -1,6 +1,6 @@
 # Go and native stack dependencies
 
-The root Linux service runs on the urex owner. A guarded stream append can accept a prefix, wait for capacity and finish on a later owner turn. [Module manifest](../../go.mod) · [Guarded append](../../service_write_linux.go)
+The root Linux service runs on the urex owner. A successful `Service.Append` queues one request. Its first write can accept a prefix and leave the suffix for a later owner turn. [Module manifest](../../go.mod) · [Guarded append](../../service_write_linux.go)
 
 | Package | Role |
 | --- | --- |
@@ -14,4 +14,4 @@ The root Linux service runs on the urex owner. A guarded stream append can accep
 | `sock` and `iofd` | Identify the bound socket's address family and scope before handoff. |
 | `zcall` | System calls below the socket and ring layers. |
 
-If the grant is withdrawn after a partial write, the completion callback receives the accepted prefix length and `ErrAppendDenied`. Applications using `sess` supply message framing and advance the receiving role when its complete message arrives. A transport ACK alone gives the sender no evidence that the peer application processed those bytes. [Running on urex](../../transport.md#running-on-urex) · [Runtime responsibilities](../refs/runtime-boundary.md)
+If the grant is withdrawn after a partial write, the completion callback receives the accepted prefix length and `ErrAppendDenied`. Applications using [`sess`](retries.md#deliver-a-typed-result) supply the framing and advance the receiving role once the complete message arrives. A transport ACK alone gives the sender no evidence that the peer application processed those bytes. [Running on urex](../../transport.md#running-on-urex) · [Runtime responsibilities](../refs/runtime-boundary.md)

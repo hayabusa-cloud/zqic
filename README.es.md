@@ -8,7 +8,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | **Español** | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` implementa QUIC v1 para clientes y servidores escritos en Go. En Linux, el bucle de eventos de [urex](https://pkg.go.dev/code.hybscloud.com/urex) ejecuta el protocolo y usa `io_uring` para enviar y recibir datagramas UDP. Una misma conexión puede transportar flujos de bytes fiables y tramas DATAGRAM de QUIC sin garantía de entrega.
+QUIC v1 en Go con [urex](https://pkg.go.dev/code.hybscloud.com/urex) e `io_uring` en Linux.
+
+## Descripción general
+
+`zqic` implementa el transporte QUIC v1 para clientes y servidores escritos en Go. Una misma conexión puede transportar flujos de bytes fiables y tramas DATAGRAM de QUIC sin garantía de entrega. En Linux, el bucle de eventos de urex gestiona la negociación TLS, la E/S de UDP y los temporizadores del protocolo.
 
 Por ejemplo, un servidor de telemetría puede confirmar una suscripción por un flujo y enviar cada medición en tiempo real en una trama DATAGRAM. Si la suscripción caduca a mitad de la respuesta, el servidor puede interrumpir la escritura. El cliente aún puede recibir los bytes que el escritor ya ha aceptado.
 
@@ -20,9 +24,19 @@ El servidor usa el número de bytes aceptados para localizar la parte pendiente 
 go get code.hybscloud.com/zqic
 ```
 
-Usa Go 1.27 o posterior. El servicio requiere Linux 6.18 o posterior con `io_uring` habilitado en amd64, arm64, riscv64 o loong64. La compilación predeterminada para arm64 requiere FEAT_LSE2. Permite que el anillo predeterminado bloquee 64 MiB de memoria.
+Usa Go 1.27 o posterior. El servicio requiere Linux 6.18 o posterior con `io_uring` habilitado en amd64, arm64, riscv64 o loong64. La compilación predeterminada para arm64 requiere FEAT_LSE2.
+
+Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las colas del núcleo, calcula `RLIMIT_MEMLOCK` a partir de una estimación de 80 MiB por anillo con la configuración predeterminada. Incluye todos los anillos que se ejecuten con la misma cuenta. Consulta los [ejemplos de cálculo de urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
 
 ## Ejecutar un servidor con urex
+
+Desde la raíz del repositorio, prueba [un cliente y un servidor en la interfaz de bucle local](service_opening_linux_test.go). La prueba genera sus propios certificados.
+
+```sh
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
+```
+
+Tanto `udp4` como `udp6` deben mostrar `PASS`. En ambos casos, los dos extremos se autentican mutuamente, intercambian tramas DATAGRAM y transmiten `"ordered"` por un flujo.
 
 Cada `Service` comparte un socket UDP entre varias conexiones. Una sola goroutine ejecuta el bucle de eventos de urex y gestiona la negociación TLS 1.3, el envío y la recepción de paquetes, los plazos y las funciones de retorno. Llama a todos los métodos del servicio, incluido `Wake`, desde esa goroutine. Si una función de retorno se bloquea, retrasa todas las conexiones del bucle.
 
@@ -100,7 +114,7 @@ return nil
 
 En el cliente, usa `ClientRole` con `Dial`. Configura el nombre del servidor y un conjunto de certificados raíz de confianza e incluye `example/1` en la lista ALPN. Si la negociación tiene éxito, el servidor muestra `example/1`. Si el cliente solo ofrece `different/1`, `OnError` cancela la ejecución del bucle y `serve` devuelve el error de TLS.
 
-Si la conexión ya está autenticada, puedes incorporarla al servicio con [`Adopt`](transport.md#running-on-urex).
+Si la conexión ya está autenticada, puedes incorporarla al servicio con [`Adopt`](transport.md#adopting-an-established-connection).
 
 ### Atender a varios clientes
 
@@ -152,7 +166,9 @@ Si `Append` devuelve `nil`, la solicitud está en la cola y el servicio se encar
 
 ### Cómo se reanuda una escritura sujeta a autorización
 
-Una vez encolada la solicitud, el [servicio](service_write_linux.go) ejecuta cada intento de escritura como una operación de [kont](https://pkg.go.dev/code.hybscloud.com/kont) en el bucle de eventos de urex. Por ejemplo, si `OpeningConfig.StreamSendBufferSize` vale `4`, en el búfer solo cabe la cabecera. La primera escritura interna devuelve `(4, iox.ErrWouldBlock)`.
+En cada [intento de escritura](service_write_linux.go), el servicio usa [kont](https://pkg.go.dev/code.hybscloud.com/kont) para describir la operación y [takt](https://pkg.go.dev/code.hybscloud.com/takt) para ejecutarla en la goroutine que controla urex.
+
+Por ejemplo, si `OpeningConfig.StreamSendBufferSize` vale `4`, en el búfer solo cabe la cabecera. La primera escritura interna devuelve `(4, iox.ErrWouldBlock)`.
 
 Este resultado de [iox](https://pkg.go.dev/code.hybscloud.com/iox) indica a la vez cuánto se ha escrito y que el búfer está lleno. El servicio registra el total acumulado de bytes aceptados en un estado residual de [tempo](https://pkg.go.dev/code.hybscloud.com/tempo). Esa cifra determina **dónde reanudar la escritura**. Aunque QUIC retransmita la cabecera, la siguiente escritura empieza en `data[4:]`.
 
@@ -197,7 +213,7 @@ Una vez leída la cabecera, guarda para cada flujo el número de bytes que falta
 
 [Lee hasta el final del flujo](transport.md#receive-grants-and-stream-retirement). Si recibes `iox.ErrWouldBlock`, guarda el número de bytes pendientes y reanuda la lectura en `OnReadable`. Si recibes `io.EOF` antes de completar la carga útil, descarta el mensaje incompleto.
 
-Si el cliente usa [sess](https://pkg.go.dev/code.hybscloud.com/sess), cada respuesta corresponde a una sola [operación de recepción](transport.md#guarded-stream-writes). Mantenla pendiente hasta que la aplicación decodifique el valor completo y reanúdala una sola vez con `"ok"`. Si el flujo termina antes de tiempo, descarta la operación pendiente e inicia otra para el siguiente flujo.
+Si el cliente usa [sess](https://pkg.go.dev/code.hybscloud.com/sess), cada respuesta corresponde a una sola [operación de recepción](agents/host/retries.md#deliver-a-typed-result). Mantenla pendiente hasta que la aplicación decodifique el valor completo y reanúdala una sola vez con `"ok"`. Si el flujo termina antes de tiempo, descarta la operación pendiente e inicia otra para el siguiente flujo.
 
 ### Qué puede deducir el cliente
 
@@ -238,8 +254,10 @@ Si una escritura en un flujo o el envío de un DATAGRAM devuelve `iox.ErrWouldBl
 | Llamada | Resultado local | Reintento |
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | El escritor copió los primeros `n` bytes. | Escribe solo `data[n:]` en la función de retorno `OnWritable` que hayas configurado. |
-| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | El escritor estaba ocupado o la cola estaba llena. La solicitud no entró en la cola. | Cuando haya espacio, vuelve a enviar la solicitud completa al mismo `w`. |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | El escritor estaba ocupado o la cola estaba llena. La solicitud no entró en la cola. | Si `w` está ocupado, vuelve a enviar la solicitud completa desde `done` de la operación anterior. Si la cola está llena, espera a que se libere una plaza al terminar otra solicitud. |
 | [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La cola estaba llena. No se copió ningún byte. | Cuando haya espacio, vuelve a enviar la muestra completa o envía otra más reciente. |
+
+Solo una llamada a `Write` o `Writable` que se queda sin espacio solicita `OnWritable`. Una vez que `Append` acepta la solicitud, el servicio gestiona los reintentos y conserva las esperas pendientes. Consulta [quién reintenta cada operación](agents/host/retries.md).
 
 ## Ejecutar los ejemplos y las pruebas
 
@@ -251,7 +269,7 @@ Para verificar estos comportamientos, ejecuta las siguientes comprobaciones desd
 4. Comprueba el cierre y los límites de envío de operaciones al kernel. En `TestServiceRuntimeStopAfterAppend`, la función de retorno detiene el entorno de ejecución después de que el escritor acepte cuatro bytes. El otro extremo no recibe ninguno.
 
 ```sh
-GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(GuardedAppend|FramedAppend|AppendWritable))$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(RuntimeStopAfterAppend|OpeningShutdown|SubmissionCapacity)$' .

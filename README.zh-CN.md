@@ -8,7 +8,11 @@
 
 [English](README.md) | **简体中文** | [Español](README.es.md) | [日本語](README.ja.md) | [Français](README.fr.md)
 
-`zqic` 是面向 Go 客户端和服务端的 QUIC v1 实现。在 Linux 上，[urex](https://pkg.go.dev/code.hybscloud.com/urex) 事件循环驱动协议运行，并通过 `io_uring` 收发 UDP 数据报。同一条连接既可以承载可靠的字节流，也可以传输不保证送达的 QUIC DATAGRAM。
+使用 Go 实现的 QUIC v1，在 Linux 上基于 [urex](https://pkg.go.dev/code.hybscloud.com/urex) 和 `io_uring` 运行。
+
+## 概述
+
+`zqic` 是面向 Go 客户端和服务端的 QUIC v1 传输协议实现。同一条连接既能承载可靠的字节流，也能传输不保证送达的 QUIC DATAGRAM。在 Linux 上，urex 事件循环负责 TLS 握手、UDP 收发和协议超时处理。
 
 例如，遥测服务端可以通过一条流确认订阅，并将每个实时读数放在单独的 DATAGRAM 中发送。如果订阅在应答写到一半时到期，服务端可以停止写入。客户端仍可能收到写入端已经接纳的字节。
 
@@ -20,9 +24,19 @@
 go get code.hybscloud.com/zqic
 ```
 
-请使用 Go 1.27 或更高版本。服务要求 Linux 6.18 或更高版本，并启用 `io_uring`。支持的架构包括 amd64、arm64、riscv64 和 loong64。默认的 arm64 构建要求 CPU 支持 FEAT_LSE2。请为默认的环形队列预留 64 MiB 可锁定内存。
+请使用 Go 1.27 或更高版本。服务要求 Linux 6.18 或更高版本，并启用 `io_uring`。支持的架构包括 amd64、arm64、riscv64 和 loong64。默认的 arm64 构建要求 CPU 支持 FEAT_LSE2。
+
+每个环形队列默认注册 64 MiB 的缓冲区。为内核队列预留空间时，可按每个默认环形队列 80 MiB 估算 `RLIMIT_MEMLOCK`，并计入同一用户下运行的所有环形队列。请参阅 [urex 内存估算示例](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory)。
 
 ## 在 urex 上运行服务端
+
+在仓库根目录运行以下命令，即可通过回环接口试用[客户端和服务端](service_opening_linux_test.go)。测试会自行生成证书。
+
+```sh
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
+```
+
+`udp4` 和 `udp6` 两项测试都应显示 `PASS`。在每项测试中，双方相互验证身份，交换 DATAGRAM，并通过一条流传输 `"ordered"`。
 
 一个 `Service` 可以让多个连接共用一个 UDP 套接字。运行 urex 事件循环的 goroutine 负责 TLS 1.3 握手、数据包收发、超时处理和回调执行。所有服务方法（包括 `Wake`）都应在这个 goroutine 上调用。任一回调阻塞都会拖慢该循环上的所有连接。
 
@@ -100,7 +114,7 @@ return nil
 
 客户端使用 `ClientRole` 和 `Dial` 建立连接。请配置服务端名称和可信根证书池，并将 `example/1` 加入 ALPN 列表。握手成功后，服务端打印 `example/1`。如果客户端只提供 `different/1`，`OnError` 会取消事件循环，`serve` 随即返回 TLS 错误。
 
-如果连接已经通过认证，可以用 [`Adopt`](transport.md#running-on-urex) 将其交给服务管理。
+如果连接已经通过认证，可以用 [`Adopt`](transport.md#adopting-an-established-connection) 将其交给服务管理。
 
 ### 处理多个客户端的连接
 
@@ -152,7 +166,9 @@ func (r *reply) send(svc *zqic.Service, w zqic.StreamWriter) error {
 
 ### 写入受阻后如何恢复
 
-请求入队后，[服务](service_write_linux.go)在 urex 事件循环中将每次写入尝试作为一个 [kont](https://pkg.go.dev/code.hybscloud.com/kont) 操作来执行。例如，将 `OpeningConfig.StreamSendBufferSize` 设为 `4` 时，缓冲区恰好只能容纳头部，服务内部的第一次写入返回 `(4, iox.ErrWouldBlock)`。
+对于每次[写入尝试](service_write_linux.go)，服务用 [kont](https://pkg.go.dev/code.hybscloud.com/kont) 描述操作，再用 [takt](https://pkg.go.dev/code.hybscloud.com/takt) 在驱动 urex 事件循环的 goroutine 上执行。
+
+例如，将 `OpeningConfig.StreamSendBufferSize` 设为 `4` 时，缓冲区恰好只能容纳头部，服务内部的第一次写入返回 `(4, iox.ErrWouldBlock)`。
 
 根据 [iox](https://pkg.go.dev/code.hybscloud.com/iox) 的约定，这个结果同时反映了写入进度和背压。服务在 [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) 的残余状态中记录累计接纳的字节数，据此确定**从哪里继续写入**。即使 QUIC 重传了头部，下一次写入仍从 `data[4:]` 开始。
 
@@ -197,7 +213,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 
 [持续读取直到流结束](transport.md#receive-grants-and-stream-retirement)。如果返回 `iox.ErrWouldBlock`，请保存剩余字节数，并在 `OnReadable` 中继续读取。如果消息体尚未收齐就收到 `io.EOF`，请丢弃这条不完整的消息。
 
-对于使用 [sess](https://pkg.go.dev/code.hybscloud.com/sess) 的客户端，一条完整的应答对应一次[接收操作](transport.md#guarded-stream-writes)。请让该操作保持挂起，等应用解码出完整的值后，再用 `"ok"` 恢复一次。如果流提前结束，请丢弃挂起的接收操作，并为下一条流发起新的接收操作。
+对于使用 [sess](https://pkg.go.dev/code.hybscloud.com/sess) 的客户端，一条完整的应答对应一次[接收操作](agents/host/retries.md#deliver-a-typed-result)。请让该操作保持挂起，等应用解码出完整的值后，再用 `"ok"` 恢复一次。如果流提前结束，请丢弃挂起的接收操作，并为下一条流发起新的接收操作。
 
 ### 客户端能从应答中知道什么
 
@@ -238,8 +254,10 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 | 调用 | 本地结果 | 重试方式 |
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | 写入端已复制前 `n` 个字节。 | 在已配置的 `OnWritable` 回调中只写入 `data[n:]`。 |
-| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | 写入句柄正忙或队列已满，请求未入队。 | 有空位后，在同一个 `w` 上重新提交整个请求。 |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | 写入句柄正忙或队列已满，请求未入队。 | 如果 `w` 正忙，在上一次追加写入的 `done` 中重新提交整个请求。如果服务队列已满，等有请求完成并腾出空位后再重试。 |
 | [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | 队列已满，未复制任何字节。 | 队列腾出空间后，重新提交完整的采样数据，或改发最新的采样值。 |
+
+只有 `Write` 或 `Writable` 受阻时才会请求 `OnWritable` 回调。`Append` 一旦入队，服务会自行重试，已有的等待仍然有效。详见[各项操作由谁重试](agents/host/retries.md)。
 
 ## 运行示例和测试
 
@@ -251,7 +269,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 4. 检查停机和提交队列容量受限时的行为。在 `TestServiceRuntimeStopAfterAppend` 中，写入端接纳了四个字节，完成回调随即停止运行时。对端一个字节也没收到。
 
 ```sh
-GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(GuardedAppend|FramedAppend|AppendWritable))$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(RuntimeStopAfterAppend|OpeningShutdown|SubmissionCapacity)$' .

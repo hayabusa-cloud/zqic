@@ -1,6 +1,8 @@
 # Verification
 
-Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` selects the checked-out module. The native service uses local UDP sockets and io_uring on Linux 6.18 or later. Allow 64 MiB of locked memory for the default ring. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. The race run needs a supported architecture, cgo and a C compiler.
+Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` selects the checked-out module. The native service uses local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. The race run needs a supported architecture, cgo and a C compiler.
+
+If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
 
 ```sh
 GOWORK=off go list ./...
@@ -8,6 +10,12 @@ GOWORK=off go test ./...
 GOWORK=off go vet ./...
 GOWORK=off go test -cover ./...
 GOWORK=off go test -race ./...
+```
+
+To check [write ownership](host/retries.md), run the following cases on Linux. A refused append schedules no completion. Revocation after four of six bytes reports exactly four accepted bytes. A replacement message starts on a fresh stream. Only a separate blocked `Write` or `Writable` requests `OnWritable`.
+
+```sh
+GOWORK=off go test -count=1 -run '^TestService(AppendRefusal|GuardedAppend|FramedAppend|AppendWritable|BlockedAppendWaitsForGrantWake)$' .
 ```
 
 For a TLS or service-admission change, run the opening tests on Linux. They exercise mutual TLS, streams and DATAGRAMs over IPv4 and IPv6. They also check what a client write reports when the server declines its certificate, and how deadlines and pending sends affect error callbacks. [Opening tests](../service_opening_linux_test.go)
