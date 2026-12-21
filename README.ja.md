@@ -8,7 +8,11 @@
 
 [English](README.md) | [简体中文](README.zh-CN.md) | [Español](README.es.md) | **日本語** | [Français](README.fr.md)
 
-`zqic` は、Go のクライアントとサーバー向けの QUIC v1 実装です。Linux では [urex](https://pkg.go.dev/code.hybscloud.com/urex) のイベントループがプロトコル処理を進め、`io_uring` で UDP パケットを送受信します。1 つの接続で、信頼性のあるバイトストリームとベストエフォートの QUIC DATAGRAM の両方を利用できます。
+Linux 上で [urex](https://pkg.go.dev/code.hybscloud.com/urex) と `io_uring` を使う Go の QUIC v1 実装です。
+
+## 概要
+
+`zqic` は、Go のクライアントとサーバー向けに QUIC v1 のトランスポートを実装したパッケージです。1 つの接続で、信頼性のあるバイトストリームとベストエフォートの QUIC DATAGRAM の両方を利用できます。Linux では urex のイベントループが TLS ハンドシェイク、UDP の送受信、プロトコルのタイムアウト処理を担います。
 
 たとえば、テレメトリーサーバーはストリームで購読の確認を送り、測定値を 1 件ずつ DATAGRAM でリアルタイムに送信できます。応答の書き込み中に購読期限が切れた場合、サーバーは書き込みを中止できます。ライターがすでに受け付けたバイトは、その後もクライアントに届くことがあります。
 
@@ -20,9 +24,19 @@
 go get code.hybscloud.com/zqic
 ```
 
-Go 1.27 以降を使用してください。サービスは `io_uring` を有効にした Linux 6.18 以降で動作し、amd64、arm64、riscv64、loong64 に対応しています。arm64 の既定のビルドには FEAT_LSE2 が必要です。既定のリング用に 64 MiB のメモリをロックできるようにしてください。
+Go 1.27 以降を使用してください。サービスは `io_uring` を有効にした Linux 6.18 以降で動作し、amd64、arm64、riscv64、loong64 に対応しています。arm64 の既定のビルドには FEAT_LSE2 が必要です。
+
+既定ではリングごとに 64 MiB のバッファを登録します。カーネルのキューの分も含め、既定の設定ではリングあたり 80 MiB を目安に `RLIMIT_MEMLOCK` を設定してください。同じユーザーで使用するすべてのリングを計算に含めます。[urex のメモリ見積もり例](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory)も参照してください。
 
 ## urex でサーバーを動かす
+
+リポジトリのルートで次のコマンドを実行すると、[クライアントとサーバーのループバック通信](service_opening_linux_test.go)を試せます。証明書はテスト内で生成されます。
+
+```sh
+GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
+```
+
+`udp4` と `udp6` の両方で `PASS` と表示されます。各テストでクライアントとサーバーが相互に認証し、DATAGRAM を交換して、ストリームで `"ordered"` を送受信します。
 
 `Service` では、複数の接続で 1 つの UDP ソケットを共有します。urex のイベントループを実行する 1 つの goroutine が、TLS 1.3 ハンドシェイク、パケットの送受信、タイムアウトの処理、コールバックの呼び出しを担当します。`Wake` を含むサービスのすべてのメソッドは、この goroutine から呼び出します。コールバックがブロックすると、このループで扱うすべての接続に遅延が生じます。
 
@@ -100,7 +114,7 @@ return nil
 
 クライアント側では `ClientRole` と `Dial` を使います。サーバー名と信頼するルート証明書のプールを設定し、ALPN の候補に `example/1` を加えます。成功するとサーバーは `example/1` と表示します。クライアントが `different/1` だけを提示した場合は、`OnError` がループの実行をキャンセルし、`serve` が TLS エラーを返します。
 
-接続がすでに認証済みの場合は、[`Adopt`](transport.md#running-on-urex) でサービスに引き継ぎます。
+接続がすでに認証済みの場合は、[`Adopt`](transport.md#adopting-an-established-connection) でサービスに引き継ぎます。
 
 ### 複数のクライアントに対応する
 
@@ -152,7 +166,9 @@ func (r *reply) send(svc *zqic.Service, w zqic.StreamWriter) error {
 
 ### 書き込みを再開するときの許可の確認
 
-要求がキューに入ると、[サービス](service_write_linux.go)は、書き込みの試行を 1 回ずつ [kont](https://pkg.go.dev/code.hybscloud.com/kont) の操作として urex のイベントループ上で実行します。たとえば、`OpeningConfig.StreamSendBufferSize` を `4` に設定すると、ヘッダーだけでバッファが埋まり、サービス内部の最初の書き込みは `(4, iox.ErrWouldBlock)` を返します。
+[書き込みを試みる](service_write_linux.go)たびに、サービスは [kont](https://pkg.go.dev/code.hybscloud.com/kont) で操作を表現し、[takt](https://pkg.go.dev/code.hybscloud.com/takt) を使って urex を駆動する goroutine 上で実行します。
+
+たとえば、`OpeningConfig.StreamSendBufferSize` を `4` に設定すると、ヘッダーだけでバッファが埋まり、サービス内部の最初の書き込みは `(4, iox.ErrWouldBlock)` を返します。
 
 この戻り値は [iox](https://pkg.go.dev/code.hybscloud.com/iox) の契約に従い、書き込みの進捗とバックプレッシャーを同時に示します。サービスは [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) の残余状態に、受け付けたバイト数の合計を記録します。この合計から**書き込みの再開位置**が決まります。QUIC がヘッダーを再送しても、次の書き込みは `data[4:]` から始まります。
 
@@ -197,7 +213,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 
 [ストリームが終了するまで読み続けます](transport.md#receive-grants-and-stream-retirement)。`iox.ErrWouldBlock` が返ったら、残りのバイト数を保存し、`OnReadable` で読み取りを再開します。ペイロードがそろう前に `io.EOF` が返ったら、不完全なメッセージを破棄します。
 
-クライアントで [sess](https://pkg.go.dev/code.hybscloud.com/sess) を使う場合、応答 1 件が 1 回の[受信操作](transport.md#guarded-stream-writes)に対応します。アプリケーションが値全体をデコードするまで受信操作を保留し、`"ok"` を渡して一度だけ再開します。途中でストリームが終了した場合は、保留中の操作を破棄し、次のストリームで新たに受信を開始します。
+クライアントで [sess](https://pkg.go.dev/code.hybscloud.com/sess) を使う場合、応答 1 件が 1 回の[受信操作](agents/host/retries.md#deliver-a-typed-result)に対応します。アプリケーションが値全体をデコードするまで受信操作を保留し、`"ok"` を渡して一度だけ再開します。途中でストリームが終了した場合は、保留中の操作を破棄し、次のストリームで新たに受信を開始します。
 
 ### クライアントが応答から判断できること
 
@@ -238,8 +254,10 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 | 呼び出し | 送信側の処理結果 | 再試行の方法 |
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | ライターが先頭の `n` バイトをコピーしました。 | 設定した `OnWritable` コールバックで `data[n:]` だけを書き込みます。 |
-| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | ライターが使用中かキューが満杯で、要求はキューに入っていません。 | 空きができたら同じ `w` で要求全体を再度キューに入れます。 |
+| [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | ライターが使用中かキューが満杯で、要求はキューに入っていません。 | `w` が使用中なら、前の要求の `done` で要求全体をキューに入れ直します。サービスのキューが満杯なら、別の要求が完了して空きができた時点で再試行します。 |
 | [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | キューが満杯で、1 バイトもコピーされていません。 | 空きができたらサンプル全体をもう一度キューに入れるか、新しいサンプルを送ります。 |
+
+`OnWritable` を要求するのは、空き不足で `Write` または `Writable` が待ちに入ったときだけです。`Append` が要求を受け付けるとサービスが再試行を引き受け、既存の待機はそのまま残ります。詳しくは[操作ごとの再試行の担当](agents/host/retries.md)を参照してください。
 
 ## 実行例とテスト
 
@@ -251,7 +269,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 4. 終了時と送信要求を投入できないときの動作を確認します。`TestServiceRuntimeStopAfterAppend` では、送信側が 4 バイトを受け付けた直後に完了コールバックでランタイムを停止します。相手には 1 バイトも届きません。
 
 ```sh
-GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(Guarded|Framed)Append)$' .
+GOWORK=off go test -v -count=1 -timeout=120s -run '^(ExampleService_BindFD|TestService(GuardedAppend|FramedAppend|AppendWritable))$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(DirectOpening|OpeningProtocolMismatch)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(StreamAvailableFromIdle|PeerStreamWindow)$' .
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestService(RuntimeStopAfterAppend|OpeningShutdown|SubmissionCapacity)$' .
