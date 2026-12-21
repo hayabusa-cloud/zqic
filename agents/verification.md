@@ -2,6 +2,8 @@
 
 Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` selects the checked-out module. The native service uses local UDP sockets and io_uring on Linux 6.18 or later. The service builds on amd64, arm64, riscv64 and loong64. The default arm64 build requires FEAT_LSE2. The race run needs a supported architecture, cgo and a C compiler.
 
+The loopback test and other [direct TLS opening tests](../transport.md#opening-a-connection) call `PrepareOpening`. In Go’s FIPS 140 mode, this call returns an error before the handshake starts.
+
 If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
 
 ```sh

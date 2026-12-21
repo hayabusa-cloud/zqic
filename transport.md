@@ -12,7 +12,7 @@ Use an exclusive UDP bind for each independent service on the same host. One ser
 
 ### Opening a connection
 
-Call `PrepareOpening` for each new connection before handing it to the urex owner. Configure `tls.Config.NextProtos` with a common ALPN protocol. The client supplies the server name and an in-memory root pool. The server supplies a static ECDSA or Ed25519 certificate. For mutual TLS, the client also supplies its certificate and the server sets `ClientAuth` and `ClientCAs`. [Opening options](opening.go)
+Call `PrepareOpening` for each new connection before handing it to the urex owner. It returns an error when Go’s FIPS 140 mode is enabled. Configure `tls.Config.NextProtos` with a common ALPN protocol. The client supplies the server name and an in-memory root pool. The server supplies a static ECDSA or Ed25519 certificate. For mutual TLS, the client also supplies its certificate and the server sets `ClientAuth` and `ClientCAs`. [Opening options](opening.go)
 
 On the client, pass the local and peer addresses to `Dial`. This example uses a socket bound to a concrete IP address. For a wildcard bind, set `path.Local` to the concrete local IP and the bound port.
 
@@ -65,7 +65,7 @@ Run the Linux socket tests to exercise mutual TLS, streams and DATAGRAMs over IP
 GOWORK=off go test -v -count=1 -run '^Test(PrepareOpening|ServiceDirectOpening|ServiceOpeningClientAuthentication)$' .
 ```
 
-The service uses a full TLS 1.3 certificate handshake with AES-128-GCM/SHA-256 or AES-256-GCM/SHA-384. The default key-exchange groups are X25519 and P-256. When the peer presents a certificate, the owner verifies its CertificateVerify signature and applies the configured chain policy. The owner checks Finished before exposing the flight. The maximum TLS message body is 64 KiB, or 256 KiB and up to 64 certificates for a Certificate message. This profile requires FIPS 140 mode to be disabled and excludes session resumption, 0-RTT and custom TLS verification callbacks.
+The service uses a full TLS 1.3 certificate handshake with AES-128-GCM/SHA-256 or AES-256-GCM/SHA-384. The default key-exchange groups are X25519 and P-256. When the peer presents a certificate, the owner verifies its CertificateVerify signature and applies the configured chain policy. The owner checks Finished before exposing the flight. The maximum TLS message body is 64 KiB, or 256 KiB and up to 64 certificates for a Certificate message. This profile excludes session resumption, 0-RTT and custom TLS verification callbacks.
 
 A client can reach the 1,200-byte Initial datagram minimum by coalescing packets. The first destination ID selects the route. A later Initial for that ID can bind the accept to the client address even if the server could not decrypt an earlier packet. Before address validation, each byte in a complete packet attributed to that destination grants three bytes of send allowance, including bytes received before that Initial. [Packet coalescing](https://www.rfc-editor.org/rfc/rfc9000.html#section-12.2) · [Address validation](https://www.rfc-editor.org/rfc/rfc9000.html#section-8.1) · [Initial datagram size](https://www.rfc-editor.org/rfc/rfc9000.html#section-14.1)
 
@@ -502,7 +502,7 @@ Pass `MaxDatagramFrameSize` in each endpoint's parameters to `NewConnWithParams`
 | `nil` | Drive packet output. |
 | `zqic.ErrDatagramUnsupported` | Use the application's fallback for this direction. |
 | `zqic.ErrDatagramTooLarge` | Choose a smaller application payload. |
-| `iox.ErrWouldBlock` | Retry when a queue slot becomes available. |
+| `iox.ErrWouldBlock` | Drive packet output to free a slot, then retry the whole payload. On urex, [retry on an application event or timer](agents/host/retries.md#choose-the-write-path) or send a newer sample. No callback signals a free slot. |
 | `zqic.ErrInvalidTransition` | Stop enqueueing on this connection. |
 
 `c.Scheduler.EnqueueDatagram(p)` reports admission to the connection queue as a Boolean. A standalone `Scheduler` borrows its payload until `BuildPacket` consumes the entry or `Reset` clears it. When the builder reaches a standalone DATAGRAM that does not fit, it drops that entry. [Standalone scheduler example](example_test.go)

@@ -30,7 +30,7 @@ Go 1.27 以降を使用してください。サービスは `io_uring` を有効
 
 ## urex でサーバーを動かす
 
-リポジトリのルートで次のコマンドを実行すると、[クライアントとサーバーのループバック通信](service_opening_linux_test.go)を試せます。証明書はテスト内で生成されます。
+リポジトリのルートで次のコマンドを実行すると、[クライアントとサーバーのループバック通信](service_opening_linux_test.go)を試せます。テストでは証明書を自動生成し、以下のサーバー例と同様に [`PrepareOpening`](transport.md#opening-a-connection) を呼び出します。Go の FIPS 140 モードが有効な場合、この呼び出しはエラーを返します。
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
@@ -255,7 +255,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | ライターが先頭の `n` バイトをコピーしました。 | 設定した `OnWritable` コールバックで `data[n:]` だけを書き込みます。 |
 | [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | ライターが使用中かキューが満杯で、要求はキューに入っていません。 | `w` が使用中なら、前の要求の `done` で要求全体をキューに入れ直します。サービスのキューが満杯なら、別の要求が完了して空きができた時点で再試行します。 |
-| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | キューが満杯で、1 バイトもコピーされていません。 | 空きができたらサンプル全体をもう一度キューに入れるか、新しいサンプルを送ります。 |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | キューが満杯で、1 バイトもコピーされていません。空きができてもコールバックは呼ばれません。 | 次のサンプルに切り替えるか、タイマーや別のアプリケーションイベントをきっかけに、イベントループ上で元のサンプル全体を再度キューに入れます。 |
 
 `OnWritable` を要求するのは、空き不足で `Write` または `Writable` が待ちに入ったときだけです。`Append` が要求を受け付けるとサービスが再試行を引き受け、既存の待機はそのまま残ります。詳しくは[操作ごとの再試行の担当](agents/host/retries.md)を参照してください。
 

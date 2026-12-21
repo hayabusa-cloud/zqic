@@ -30,7 +30,7 @@ Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las
 
 ## Ejecutar un servidor con urex
 
-Desde la raíz del repositorio, prueba [un cliente y un servidor en la interfaz de bucle local](service_opening_linux_test.go). La prueba genera sus propios certificados.
+Desde la raíz del repositorio, prueba [un cliente y un servidor en la interfaz de bucle local](service_opening_linux_test.go). La prueba genera sus propios certificados. Al igual que el servidor del ejemplo, usa [`PrepareOpening`](transport.md#opening-a-connection), que devuelve un error si está activado el modo FIPS 140 de Go.
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
@@ -255,7 +255,7 @@ Si una escritura en un flujo o el envío de un DATAGRAM devuelve `iox.ErrWouldBl
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | El escritor copió los primeros `n` bytes. | Escribe solo `data[n:]` en la función de retorno `OnWritable` que hayas configurado. |
 | [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | El escritor estaba ocupado o la cola estaba llena. La solicitud no entró en la cola. | Si `w` está ocupado, vuelve a enviar la solicitud completa desde `done` de la operación anterior. Si la cola está llena, espera a que se libere una plaza al terminar otra solicitud. |
-| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La cola estaba llena. No se copió ningún byte. | Cuando haya espacio, vuelve a enviar la muestra completa o envía otra más reciente. |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La cola estaba llena y no se copió ningún byte. Al liberarse un espacio, no se ejecuta ninguna función de retorno. | Envía la siguiente muestra o vuelve a enviar la muestra completa en el bucle de eventos cuando venza un temporizador o se produzca otro evento de la aplicación. |
 
 Solo una llamada a `Write` o `Writable` que se queda sin espacio solicita `OnWritable`. Una vez que `Append` acepta la solicitud, el servicio gestiona los reintentos y conserva las esperas pendientes. Consulta [quién reintenta cada operación](agents/host/retries.md).
 
