@@ -30,7 +30,7 @@ Each default ring registers 64 MiB of buffers. To allow for kernel queues, start
 
 ## Run a server on urex
 
-From the repository root, try a [client and server on loopback](service_opening_linux_test.go). The test creates its own certificates.
+From the repository root, try a [client and server on loopback](service_opening_linux_test.go). The test creates its own certificates. Like the server below, it calls [`PrepareOpening`](transport.md#opening-a-connection), which returns an error in Go’s FIPS 140 mode.
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
@@ -255,7 +255,7 @@ When a stream write or a DATAGRAM send returns `iox.ErrWouldBlock`, first accoun
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | The writer copied the first `n` bytes. | Write only `data[n:]` in the configured `OnWritable` callback. |
 | [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | The writer was busy or the queue was full. No request was queued. | If `w` is busy, retry the whole request from the previous append’s `done`. If the service queue is full, retry when a completion frees a slot. |
-| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | The queue was full. No bytes were copied. | When a slot opens, retry the whole sample or send a newer one. |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | The queue was full, so nothing was copied. No callback signals a free slot. | Send the next sample, or retry the whole sample on the event loop when a timer fires or another application event arrives. |
 
 Only a blocked `Write` or `Writable` requests `OnWritable`. Once `Append` succeeds, the service handles retries and leaves any existing wait intact. See [who retries each operation](agents/host/retries.md).
 

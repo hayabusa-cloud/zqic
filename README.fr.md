@@ -30,7 +30,7 @@ Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des f
 
 ## Exécuter un serveur avec urex
 
-Depuis la racine du dépôt, essayez [un client et un serveur sur l’interface de bouclage](service_opening_linux_test.go). Le test génère ses propres certificats.
+Depuis la racine du dépôt, essayez [un client et un serveur sur l’interface de bouclage](service_opening_linux_test.go). Le test génère ses propres certificats. Comme le serveur ci-dessous, il utilise [`PrepareOpening`](transport.md#opening-a-connection), qui renvoie une erreur si le mode FIPS 140 de Go est activé.
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
@@ -255,7 +255,7 @@ Si une écriture sur un flux ou l’envoi d’un DATAGRAM renvoie `iox.ErrWouldB
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | Le flux a copié les `n` premiers octets. | Écrivez uniquement `data[n:]` dans la fonction de rappel `OnWritable` configurée. |
 | [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | Une écriture était déjà en cours ou la file était pleine. La demande n’a pas été mise en file. | Si `w` est occupé, soumettez à nouveau la demande entière depuis le rappel `done` de l’opération précédente. Si la file est pleine, attendez que la fin d’une autre opération libère une place. |
-| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La file était pleine. Aucun octet n’a été copié. | Dès qu’une place se libère, soumettez à nouveau l’échantillon complet ou envoyez-en un plus récent. |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | La file était pleine et aucun octet n’a été copié. Aucun rappel ne signale qu’une place se libère. | Envoyez l’échantillon suivant ou soumettez à nouveau l’échantillon entier dans la boucle d’événements à l’expiration d’un temporisateur ou lors d’un autre événement de l’application. |
 
 Seuls `Write` et `Writable` demandent un rappel `OnWritable` en cas de manque de place. Une fois la demande acceptée par `Append`, le service gère les nouvelles tentatives et préserve les attentes en cours. Consultez le [guide des reprises](agents/host/retries.md).
 

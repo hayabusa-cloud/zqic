@@ -30,7 +30,7 @@ go get code.hybscloud.com/zqic
 
 ## 在 urex 上运行服务端
 
-在仓库根目录运行以下命令，即可通过回环接口试用[客户端和服务端](service_opening_linux_test.go)。测试会自行生成证书。
+在仓库根目录运行以下命令，即可通过回环接口试用[客户端和服务端](service_opening_linux_test.go)。测试会自行生成证书，并与下方的服务端示例一样调用 [`PrepareOpening`](transport.md#opening-a-connection)。如果 Go 启用了 FIPS 140 模式，该调用会返回错误。
 
 ```sh
 GOWORK=off go test -v -count=1 -timeout=120s -run '^TestServiceDirectOpening$' .
@@ -255,7 +255,7 @@ return binary.BigEndian.Uint32(header[:]), r.Consume(4)
 | --- | --- | --- |
 | [`w.Write(data)`](transport.md#resuming-a-write-with-iox) | 写入端已复制前 `n` 个字节。 | 在已配置的 `OnWritable` 回调中只写入 `data[n:]`。 |
 | [`svc.Append(w, data, grant, done)`](transport.md#guarded-stream-writes) | 写入句柄正忙或队列已满，请求未入队。 | 如果 `w` 正忙，在上一次追加写入的 `done` 中重新提交整个请求。如果服务队列已满，等有请求完成并腾出空位后再重试。 |
-| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | 队列已满，未复制任何字节。 | 队列腾出空间后，重新提交完整的采样数据，或改发最新的采样值。 |
+| [`flight.QueueDatagram(data)`](transport.md#unreliable-datagrams) | 队列已满，未复制任何字节。队列腾出空位时不会触发回调。 | 可以改发下一次采样值。如果仍需发送原样本，等定时器触发或其他应用事件到来后，在事件循环中重新提交整个样本。 |
 
 只有 `Write` 或 `Writable` 受阻时才会请求 `OnWritable` 回调。`Append` 一旦入队，服务会自行重试，已有的等待仍然有效。详见[各项操作由谁重试](agents/host/retries.md)。
 

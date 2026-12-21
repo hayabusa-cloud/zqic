@@ -12,7 +12,8 @@ Use `StreamWriter.Write` when the caller manages the remaining bytes. Use `Servi
 | `svc.Append(w, data, grant, done)` returns `iox.ErrWouldBlock` | No bytes were taken and no callback follows. If `w` is busy, retry the whole request from its pending completion. If the service queue is full, retry when a completion frees a slot. |
 | `Append` returns another error | Handle it at the call site. You still own the data. |
 | `Append` returns `nil` | Leave `data` unchanged until the single `done(n, err)`. The service retries the suffix when space opens. Account for `n` even on error. |
-| `flight.QueueDatagram(data)` returns `iox.ErrWouldBlock` | Nothing was queued. Retry the whole sample after a slot opens or replace it with a newer one. Success copies the payload. |
+| `flight.QueueDatagram(data)` returns `iox.ErrWouldBlock` | Nothing was queued. No callback signals a free slot. Send the next sample, or retry the original in full on the owner when a timer fires or another application event arrives. |
+| `flight.QueueDatagram(data)` returns `nil` | The queue holds a copy. You can reuse `data` immediately. |
 
 Copies of `w` share one outstanding append. The service frees its slot before `done`, so that callback can queue the next request. Serialize other writes on this stream to keep a message contiguous. Only a blocked `Write` or `Writable` requests `OnWritable`. An append leaves an existing wait intact.
 
