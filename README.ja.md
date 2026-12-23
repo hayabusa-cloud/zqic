@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Go 1.27 以降を使用してください。サービスは `io_uring` を有効にした Linux 6.18 以降で動作し、amd64、arm64、riscv64、loong64 に対応しています。arm64 の既定のビルドには FEAT_LSE2 が必要です。
 
-既定ではリングごとに 64 MiB のバッファを登録します。カーネルのキューの分も含め、既定の設定ではリングあたり 80 MiB を目安に `RLIMIT_MEMLOCK` を設定してください。同じユーザーで使用するすべてのリングを計算に含めます。[urex のメモリ見積もり例](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory)も参照してください。
+既定ではリングごとに 64 MiB のバッファを登録します。カーネルのキューの分も含め、既定の設定ではリングあたり 80 MiB を目安に `RLIMIT_MEMLOCK` を設定してください。同じユーザーで使用するすべてのリングを計算に含めます。[urex のメモリ見積もり例](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory)も参照してください。
 
 ## urex でサーバーを動かす
 

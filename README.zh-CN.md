@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 请使用 Go 1.27 或更高版本。服务要求 Linux 6.18 或更高版本，并启用 `io_uring`。支持的架构包括 amd64、arm64、riscv64 和 loong64。默认的 arm64 构建要求 CPU 支持 FEAT_LSE2。
 
-每个环形队列默认注册 64 MiB 的缓冲区。为内核队列预留空间时，可按每个默认环形队列 80 MiB 估算 `RLIMIT_MEMLOCK`，并计入同一用户下运行的所有环形队列。请参阅 [urex 内存估算示例](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory)。
+每个环形队列默认注册 64 MiB 的缓冲区。为内核队列预留空间时，可按每个默认环形队列 80 MiB 估算 `RLIMIT_MEMLOCK`，并计入同一用户下运行的所有环形队列。请参阅 [urex 内存估算示例](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory)。
 
 ## 在 urex 上运行服务端
 

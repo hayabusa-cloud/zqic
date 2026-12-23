@@ -1,19 +1,17 @@
 # Packet host responsibilities
 
-On Linux, mount `Service` on the urex runtime and bind its UDP socket. Pass a prepared client to `Service.Dial` or a prepared server to `Service.Accept`. The owner advances TLS with incoming CRYPTO bytes and exposes the flight through `OnEstablished`. The urex host owns submission, completion and buffer release. QUIC owns stream ordering, recovery and congestion accounting. [Running on urex](../../transport.md#running-on-urex) · [Linux packet I/O](../refs/linux-io-uring.md)
+QUIC manages stream ordering, recovery and congestion accounting. The packet host supplies addresses and time, submits UDP datagrams and reports when buffers are reusable. [Choose an API](../skills/INDEX.md)
 
-To transfer an existing authenticated flight to the service, retire its Initial and Handshake spaces and settle outstanding host I/O before calling `Service.Adopt`. [Service handoff](../../transport.md#adopting-an-established-connection)
+## Running on urex
+
+[Mount a service](../skills/run-service.md) to open a connection or adopt an authenticated flight. Keep application calls on the owner and let the runtime drive the host. [Read a stream](../skills/read-stream.md) · [Retry a write](retries.md) · [Stack dependencies](dependencies.md)
 
 ## Driving packets directly
 
-A UDP datagram can carry several packets. Delimit each packet and check its path, destination, role and encryption level. Pass authenticated Initial and Handshake payloads to `HandshakeFlight.Receive`. Pass routed short-header packets to `ApplicationFlight.OpenPacket`, or use `ApplicationFlight.Receive` for authenticated application plaintext. [Handshake sends](../../protection.md#sending-handshake-packets) · [Established connections](../../transport.md#established-connections)
+[Drive a flight or endpoint](driving.md) if your application controls packet I/O. Use [`Endpoint`](../../transport.md#sharing-a-udp-socket) to share a socket. A retired route invalidates its connection reference. The original send handle can still settle an outstanding target.
 
-Give either flight's `Prepare` the whole writable draft. Keep its sealed bytes immutable and settle its handle with the released host target. A linked pair of flights shares one reservation. For a synchronous plaintext caller, `Conn.TickPathWithLimit` takes the remaining budget after the caller reserves room for protection and padding.
+[Negotiation and readiness](permissions.md) · [Buffer lifetimes](../refs/resource-ownership.md) · [Linux packet I/O](../refs/linux-io-uring.md)
 
-To drive several established flights on one socket, register each with `Endpoint.Adopt`. The endpoint routes short headers, takes turns among ready senders and returns the next owner deadline. Its connection references expire when a route retires. The original send handle can still settle an outstanding target. [Sharing a UDP socket](../../transport.md#sharing-a-udp-socket)
+## Changing the service
 
-## Host integration
-
-- [Driving the connection](driving.md) and [retry conditions](retries.md) cover packet input, deadlines and backpressure.
-- [Negotiation and readiness](permissions.md) explains which conditions the peer and the host establish.
-- [Middleware](middleware.md) and [stack dependencies](dependencies.md) describe the native service.
+See [middleware and connection ownership](middleware.md) and the [contributor tasks](../contributing/INDEX.md#implementation-tasks).

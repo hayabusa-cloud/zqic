@@ -4,7 +4,7 @@ Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` se
 
 The loopback test and other [direct TLS opening tests](../transport.md#opening-a-connection) call `PrepareOpening`. In Go’s FIPS 140 mode, this call returns an error before the handshake starts.
 
-If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
+If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
 
 ```sh
 GOWORK=off go list ./...

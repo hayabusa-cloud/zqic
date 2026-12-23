@@ -14,4 +14,14 @@ When a change affects a caller, update the relevant guide and add a test or exec
 | Review an implementation | [Caller-visible behavior](caller-review.md), [test cases](test-cases.md) and [review questions](review.md) |
 | Evaluate evidence | [Limits on claims](claims.md), [tests and proofs](proofs.md) and [runtime cost](runtime-cost.md) |
 
-Follow the [package rules](../../rules/INDEX.md) and [writing style](../style.md). The [task guides](../skills/INDEX.md) cover specific changes.
+## Implementation tasks
+
+| Task | Start here |
+| --- | --- |
+| Work out a behavior or requirement | [Identify the requirement](../skills/analyze-requirements.md), [describe an operation](../skills/describe-operation.md), [reason through a case](../skills/check-a-case.md) |
+| Change the Go package | [Find the implementation](../skills/implement-go.md), [change wire behavior](../skills/update-wire-behavior.md), [write a caller example](../skills/write-examples.md) |
+| Work on native integration | [Trace the urex packet host](../skills/design-host-adapter.md), [review ownership and retries](../skills/review-runtime-safety.md) |
+| Check behavior with another endpoint | [Client and server roles](../refs/endpoint-roles.md), [interoperability checks](../clients/interoperability.md) |
+| Verify a result | [Check a property](../skills/check-a-property.md), [run the Go module checks](../skills/verify-go-module.md) |
+
+For changes to the native service, see [middleware and connection ownership](../host/middleware.md). Follow the [package rules](../../rules/INDEX.md) and [writing style](../style.md).

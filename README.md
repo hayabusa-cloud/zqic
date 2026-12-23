@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Use Go 1.27 or later. The service requires Linux 6.18 or later with `io_uring` enabled on amd64, arm64, riscv64, or loong64. The default arm64 build requires FEAT_LSE2.
 
-Each default ring registers 64 MiB of buffers. To allow for kernel queues, start with 80 MiB per default ring when sizing `RLIMIT_MEMLOCK`. Include all rings running under the same account. See the [urex sizing examples](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
+Each default ring registers 64 MiB of buffers. To allow for kernel queues, start with 80 MiB per default ring when sizing `RLIMIT_MEMLOCK`. Include all rings running under the same account. See the [urex sizing examples](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory).
 
 ## Run a server on urex
 
