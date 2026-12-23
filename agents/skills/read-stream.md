@@ -9,48 +9,43 @@ Choose who advances the receive cursor. `Handler.OnStream` introduces a peer str
 
 For the [four-byte length header](../../README.md#read-a-length-prefixed-message), check `r.Readable(4)`. On `nil`, check `r.Peek()`, decode the first four bytes across its two slices and check `r.Consume(4)`. On `iox.ErrWouldBlock`, return to the owner and check again in `OnReadable`. A valid new check replaces the wait. An invalid length returns `ErrOutOfWindow` and preserves any pending wait. A short FIN or reliable reset can wake it early.
 
-`Readable` grants no credit. The field must fit the receive buffer, and the peer needs enough stream and connection credit to send it. Two streams each holding three bytes of a four-byte header can stall a six-byte connection window. [Receive windows](../../transport.md#receive-grants-and-stream-retirement)
+`Readable` grants no credit. The field must fit the receive buffer, and the peer needs enough stream and connection credit to send it. With zero initial credit, check `flight.RaiseStreamReceiveWindow(id, window)` for the open receive direction and `flight.RaiseReceiveWindow(window)` for the connection. You can grant stream credit in `OnStream`, before the first data callback. [Receive windows](../../transport.md#receive-grants-and-stream-retirement)
 
 ## Read incrementally
 
-To read a field larger than the available credit, copy and release each contiguous prefix. Keep the destination in application storage.
+Two streams each holding three bytes of a four-byte header can stall a six-byte connection window. To release credit as bytes arrive, use [`readField`](../../stream_reply_test.go). It copies from both `Peek` slices into application storage and consumes only the copied prefix.
 
 Consuming through any reader copy preserves the end offset of a pending wait. If you switch to incremental reads while waiting for a longer field, check `r.Readable(1)` to replace that wait. `Peek` alone leaves it unchanged.
 
-```go
-func readField(r zqic.StreamReader, dst []byte) (int, error) {
-	n := 0
-	for n < len(dst) {
-		first, second, err := r.Peek()
-		if err != nil {
-			return n, err
-		}
-		used := copy(dst[n:], first)
-		used += copy(dst[n+used:], second)
-		if err := r.Consume(used); err != nil {
-			return n, err
-		}
-		n += used
-	}
-	return n, nil
-}
-```
+Add `n` to the field offset even on error. If `readField(r, prefix[:])` returns `(3, iox.ErrWouldBlock)`, keep those bytes. In the next `OnReadable`, call `readField(r, prefix[3:])`. After the header, validate the declared length against the application limit and try the payload immediately. Both fields can arrive together.
 
-Add `n` to the field offset even on error. For example, if `readField(r, header[:])` returns `(3, iox.ErrWouldBlock)`, keep those three bytes. In `OnReadable`, call `readField(r, header[3:])`. A gap suspends the read until the next contiguous byte or a terminal result.
-
-After a complete field, continue decoding or retain the reader and arrange to resume it yourself. Leaving bytes unread after `Peek` alone pauses notifications. Use or copy the borrowed spans before `Consume` or any other operation that can change the stream.
+If you leave bytes unread, retain the reader and arrange to resume it yourself or register a longer wait. Use or copy the borrowed spans before `Consume` or any other operation that can change the stream.
 
 ## Resolve the end
 
 `FinalSize` can include missing bytes. After a short `Readable` result, `Peek` can still return a final prefix. Consume it and check again for `io.EOF` or `StreamResetError`. A reliable reset preserves the promised prefix. An ordinary reset discards unread bytes.
 
-For the [framed reply](../host/retries.md#finish-one-message), deliver `"ok"` only after both payload bytes arrive. Discard an incomplete message at EOF or reset. To abandon a read, check `r.StopRead(code)`. The reply direction of a bidirectional stream stays usable. Connection close revokes readers, so [settle outstanding work there](run-service.md#choose-what-to-close).
+For the [framed reply](../host/retries.md#finish-one-message), the header declares two payload bytes. After consuming the header, keep the [typed receive](../host/retries.md#deliver-a-typed-result) with this stream until the decoder has a result.
+
+| Observation | Next action |
+| --- | --- |
+| FIN at offset four and `Peek` returns `io.EOF` | Discard the incomplete reply. |
+| FIN at offset six and `Peek` returns `iox.ErrWouldBlock` | Keep the partial reply and resume in `OnReadable` when the gap fills. |
+| Both payload bytes arrived | Deliver `"ok"` once. A later FIN ends the stream without producing another message. |
+
+Discard an incomplete message on reset. To abandon a read, check `r.StopRead(code)`. The reply direction of a bidirectional stream stays usable. Connection close revokes readers, so [settle outstanding work there](run-service.md#choose-what-to-close).
 
 ## Check the reader
 
-From the module root, check waits across gaps, short terminal prefixes and a wrapped ring. The [Linux service tests](../verification.md) also check that consuming retained bytes returns credit and can free a stream slot.
+From the module root, run the [three reply cases](../../stream_reply_test.go), then check credit, waits and a wrapped ring. These checks use no socket.
 
 ```sh
-GOWORK=off go test -timeout=120s -count=1 -run '^TestStreamReader(ReadableAcrossGapAndConsumption|ReadableDrainedAtIntroduction|ReadableShortEnd|RetransmissionAcrossWrap|TerminalWakeAndSibling)$' .
+GOWORK=off go test -timeout=120s -count=1 -v -run '^TestStreamReaderFramedReply$' .
+GOWORK=off go test -timeout=120s -count=1 -run '^Test(StreamReceiveZeroWindow|ReceiveWindowPublication|StreamReader(ReadableAcrossGapAndConsumption|ReadableDrainedAtIntroduction|ReadableShortEnd|RetransmissionAcrossWrap|TerminalWakeAndSibling))$' .
+```
+
+With the [Linux prerequisites](../verification.md), check that consuming retained bytes returns credit and can free a stream slot.
+
+```sh
 GOWORK=off go test -timeout=120s -count=1 -run '^TestServiceRetainedReaderReturns(Credit|StreamSlot)$' .
 ```

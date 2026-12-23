@@ -25,7 +25,13 @@ For complex protocols, use [Koto](https://code.hybscloud.com/Koto) as a reasonin
 
 ## Verification
 
-From the module root with Go 1.27+ and the [Linux prerequisites](agents/verification.md), check the [guarded reply](agents/host/retries.md#finish-one-message).
+From the module root with Go 1.27+, check the [receiver](stream_reply_test.go) without opening a socket. Keep the receive pending across a gap. Discard it on early EOF. Deliver `"ok"` once both payload bytes arrive, even if FIN comes later.
+
+```sh
+GOWORK=off go test -timeout=120s -count=1 -run '^TestStreamReaderFramedReply$' .
+```
+
+With the [Linux prerequisites](agents/verification.md), check the [guarded sender](agents/host/retries.md#finish-one-message).
 
 ```sh
 GOWORK=off go test -timeout=120s -count=1 -run '^TestService(AppendRefusal|GuardedAppend|FramedAppend|AppendWritable)$' .

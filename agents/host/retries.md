@@ -51,19 +51,19 @@ The receiver can [read the header incrementally](../skills/read-stream.md#read-i
 
 ### Deliver a typed result
 
-If your application uses [`sess`](https://code.hybscloud.com/sess), start a receive for this message before decoding the stream. Keep the suspension with its stream on the owner.
+If your application uses [`sess`](https://code.hybscloud.com/sess), start one receive per expected message. Keep the returned pointer with the decoder for that stream on the owner.
 
 ```go
 _, pending := sess.Step(kont.ExprPerform(sess.Recv[string]{}))
 ```
 
-Keep `pending` across `iox.ErrWouldBlock`. Once the length prefix and both payload bytes are present, resume it with the decoded value.
+Keep `pending` across `iox.ErrWouldBlock`. Once the decoder has checked the length and read both bytes into `payload`, resume the receive once.
 
 ```go
-value, next := pending.Resume(string(payload))
+value, next := pending.Resume(string(payload[:]))
 ```
 
-For this single receive, expect `value == "ok"` and `next == nil`. If the stream ends early, call `pending.Discard()` instead. A fresh stream gets a fresh receive.
+For this single receive, expect `value == "ok"` and `next == nil`. If the stream ends early, call `pending.Discard()`. Clear the spent handle in either case. A fresh stream gets a fresh receive. [Check the decoder with early and late FIN](../skills/read-stream.md#check-the-reader)
 
 ## Drive packets directly
 
