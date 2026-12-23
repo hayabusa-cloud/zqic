@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Utilisez Go 1.27 ou une version ultérieure. Le service nécessite Linux 6.18 ou une version ultérieure avec `io_uring` activé sur amd64, arm64, riscv64 ou loong64. La compilation par défaut pour arm64 nécessite FEAT_LSE2.
 
-Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des files du noyau, prévoyez environ 80 Mio par anneau dans la configuration par défaut. Incluez tous les anneaux utilisés par le même compte dans le calcul de `RLIMIT_MEMLOCK`. Consultez les [exemples de dimensionnement d’urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
+Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des files du noyau, prévoyez environ 80 Mio par anneau dans la configuration par défaut. Incluez tous les anneaux utilisés par le même compte dans le calcul de `RLIMIT_MEMLOCK`. Consultez les [exemples de dimensionnement d’urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory).
 
 ## Exécuter un serveur avec urex
 

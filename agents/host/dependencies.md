@@ -1,17 +1,17 @@
-# Go and native stack dependencies
+# Following a guarded reply
 
-The root Linux service runs on the urex owner. A successful `Service.Append` queues one request. Its first write can accept a prefix and leave the suffix for a later owner turn. [Module manifest](../../go.mod) · [Guarded append](../../service_write_linux.go)
+The application submits a [six-byte reply](../../README.md#how-a-guarded-write-resumes) on the urex owner. A four-byte length header precedes `"ok"`. The send window holds four bytes. A refused `Service.Append` leaves all six with the caller and schedules no callback. After admission, the service owns the retry.
 
-| Package | Role |
+| Step | Role |
 | --- | --- |
-| `urex` | Addressed UDP, buffer loans, physical send results and owner deadlines. |
-| `iox` | A stream write can return an accepted byte count together with `iox.ErrWouldBlock`. |
-| `kont` | Expresses one attempt to write the remaining bytes into the stream ring. |
-| `cove` | Checks the writer's current grant before each attempt, including retries. |
-| `takt` | Runs that attempt on the owner. If the ring fills, the service keeps the request for a later turn. |
-| `tempo` | Tracks the cumulative accepted count so the next attempt starts at the first unwritten byte. |
-| `uring` | Submission and completion of Linux I/O. |
-| `sock` and `iofd` | Identify the bound socket's address family and scope before handoff. |
-| `zcall` | System calls below the socket and ring layers. |
+| Check the current grant | `cove` tests whether this attempt may proceed. A nil grant allows it. |
+| Write the remaining bytes | `kont` describes one attempt and `takt` runs it on the owner. |
+| Record progress | The inner write returns `(4, iox.ErrWouldBlock)`. `tempo` tracks the cumulative count, so the next attempt starts at byte offset four. |
+| Resume or stop | An ACK that frees writer space or an explicit `svc.Wake()` prompts a new grant check. If permission ends here, the application receives one `done(4, zqic.ErrAppendDenied)`. |
+| Decode the message | The receiving application supplies the framing. With [`sess`](retries.md#deliver-a-typed-result), resume the receive once with the complete value or discard it at a premature end. |
 
-If the grant is withdrawn after a partial write, the completion callback receives the accepted prefix length and `ErrAppendDenied`. Applications using [`sess`](retries.md#deliver-a-typed-result) supply the framing and advance the receiving role once the complete message arrives. A transport ACK alone gives the sender no evidence that the peer application processed those bytes. [Running on urex](../../transport.md#running-on-urex) · [Runtime responsibilities](../refs/runtime-boundary.md)
+The sender needs an application reply to confirm peer processing. [Compare both outcomes](retries.md#finish-one-message) · [Run the checks](retries.md#check-the-retry-owner) · [Append implementation](../../service_write_linux.go)
+
+## Socket and runtime
+
+`sock` and `iofd` identify the bound socket's address family and scope before handoff. `urex` handles addressed UDP, buffer loans, physical send results and owner deadlines. `uring` handles Linux I/O submission and completion. `zcall` supplies system calls below the socket and ring layers. [Runtime responsibilities](../refs/runtime-boundary.md) · [Module manifest](../../go.mod)

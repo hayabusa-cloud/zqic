@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Usa Go 1.27 o posterior. El servicio requiere Linux 6.18 o posterior con `io_uring` habilitado en amd64, arm64, riscv64 o loong64. La compilación predeterminada para arm64 requiere FEAT_LSE2.
 
-Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las colas del núcleo, calcula `RLIMIT_MEMLOCK` a partir de una estimación de 80 MiB por anillo con la configuración predeterminada. Incluye todos los anillos que se ejecuten con la misma cuenta. Consulta los [ejemplos de cálculo de urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.7/docs/performance.md#locked-memory).
+Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las colas del núcleo, calcula `RLIMIT_MEMLOCK` a partir de una estimación de 80 MiB por anillo con la configuración predeterminada. Incluye todos los anillos que se ejecuten con la misma cuenta. Consulta los [ejemplos de cálculo de urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory).
 
 ## Ejecutar un servidor con urex
 

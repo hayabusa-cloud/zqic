@@ -1,5 +1,9 @@
 # Middleware and connection ownership
 
+For application setup, see [running a service](../skills/run-service.md). The following implementation details are for [contributors](../contributing/INDEX.md#implementation-tasks).
+
+## Routing and host I/O
+
 The root `Service` runs an addressed UDP host and a driver on one urex runtime owner. It receives the whole datagram with its local address, peer address and observation time. The endpoint checks the flight's receive limit against the complete UDP payload. For coalesced input, it routes by the first destination connection ID and can open a trailing 1-RTT packet with that ID. Only bytes attributed to that destination contribute to path validation. The host can reuse the received bytes when the callback returns. [Running on urex](../../transport.md#running-on-urex) · [Native receive tests](../../service_linux_test.go)
 
 The endpoint matches the complete destination ID and copies the slot and sequence before dispatch. An opening reserves its first route in the slot. The connection supplies room for seven more. Check all IDs before adopting a flight. Keep each registration stable when the local ID set compacts, remove a retired sequence before callbacks and unlink every remaining route before reusing the slot. [CID routing](../../endpoint_routes.go) · [Collision and reuse tests](../../endpoint_routes_test.go)
@@ -7,6 +11,8 @@ The endpoint matches the complete destination ID and copies the slot and sequenc
 For output, `iox.ErrWouldBlock` from `urex.Datagrams.TrySubmit` leaves the sealed packet with the service. It waits for host capacity and rechecks `EligibleAt(now)` before submission. After a successful submission, `Published` associates the original QUIC send with the host attempt. Cancellation can finish before the kernel releases the buffer. On release, the service settles the original attempt using the physical byte count and error, even if another connection now occupies the slot. [UDP send lifecycle](../../transport.md#established-connections)
 
 The driver advances connection deadlines before dispatching appends. While waiting for host capacity it arms one capacity notification and keeps servicing the protocol timers. [Native driver](../../service_linux.go)
+
+## Send order and deadlines
 
 One packet record can serve many senders. While the record is busy, an established connection can wait for its next send attempt without a service visit on every completion. Keep its service deadline and its place in the send order. Leave it active if it needs an earlier credit renewal or still has input, output or TLS work to settle.
 
@@ -25,6 +31,8 @@ Keep deferred sends at the other end of the send heap's storage. Order them by r
 When a report comes due without capacity, mark its slot for one visit and keep it parked. Renew at that slot's turn so an earlier callback can still restart its clock. The pending report waits for capacity without further visits. Input, local work or a service deadline restores ordinary service and takes precedence over the mark.
 
 Restore due service clocks before invoking callbacks. A returning connection leaves both queues, including any deferred send. When capacity returns, restore the remaining sends before selecting a packet in physical cursor order. Sample the surviving deadlines after callbacks finish. Shutdown also restores undated connections. [Flight deadlines](../../application_recovery.go) · [Timer queues](../../endpoint_idle.go) · [Service passes](../../endpoint.go)
+
+## Path retirement and pending writes
 
 Each registered path owns its place in the peer's list of reset candidates. A connection tracks its three most recently used paths separately. Revisiting a path updates its rank within the connection and leaves its position in the peer list unchanged. Unlink the path before recycling its cell or detaching the flight. [Peer paths](../../stateless_reset.go)
 

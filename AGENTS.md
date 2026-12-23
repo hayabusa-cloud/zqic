@@ -1,43 +1,36 @@
 # zqic
 
-## Package role
-
-`code.hybscloud.com/zqic` implements QUIC v1 for Go clients and servers. On Linux, [mount `Service` on urex](README.md#run-a-server-on-urex), bind a UDP socket and pass one prepared opening to `Dial` or `Accept`. The owner drives TLS, packet I/O and deadlines. In `OnEstablished`, use `ref.Flight()` for streams and negotiated DATAGRAMs.
-
-| Caller task | Guide |
-| --- | --- |
-| Open or adopt a connection | [Opening](transport.md#opening-a-connection) · [Handoff](transport.md#adopting-an-established-connection) |
-| Decide who retries a write | [Stream and DATAGRAM retries](agents/host/retries.md) |
-| Manage packet keys, buffers and paths | [Packet protection](protection.md) · [Connection lifecycle](transport.md) |
-| Build an HTTP/3 exchange | [Requests, pushes and priorities](http3.md) |
+Use `code.hybscloud.com/zqic` for QUIC v1 clients and servers. On [Linux 6.18+ with io_uring](README.md#installation), [run a service on urex](agents/skills/run-service.md) to drive TLS, UDP and deadlines on one owner. If your application already drives packet I/O, [choose the matching API](agents/skills/INDEX.md).
 
 ## Caller contracts
 
-- Make service calls, including `Wake`, on the `urex` owner. Keep callbacks nonblocking.
-- If `Service.Append` returns an error, you retain the request and no callback follows. If it returns `nil`, the service retries only the unwritten suffix. Keep the input unchanged until `done(n, err)`. Count `n` even on error.
-- Keep the UDP boundary, path and packet-number space with each incoming packet. Use extensions only as negotiated. Copy borrowed bytes before reuse. Packet construction, socket publication, buffer release and peer acknowledgment are separate events.
+- Serialize service calls, including `Wake`, on the urex owner. Keep callbacks nonblocking. Finish processing a packet before delivering another to the same connection.
+- `BindFD` takes the bound socket on success. `Dial` and `Accept` each take one prepared opening on success. In `OnEstablished`, check `flight, ok := ref.Flight()` before using the flight. Use an application reply to confirm request processing.
+- [Read ordered bytes](agents/skills/read-stream.md) according to your application framing. Copy borrowed bytes before their lifetime ends. A known final size can include gaps.
+- [Choose one retry owner](agents/host/retries.md). A refused `Service.Append` leaves the whole request with you and schedules no callback. After admission, keep the input unchanged until `done(n, err)`. The service retries only the unwritten suffix. Call `svc.Wake()` when an external grant changes. Count `n` even on error.
+- When [driving packets directly](agents/host/driving.md), preserve the UDP boundary, path and packet-number space. Use extensions only as negotiated. Track host admission, buffer release and peer acknowledgment separately.
 
-## Follow a guarded reply
+## Composing operations
 
-The [six-byte reply](README.md#how-a-guarded-write-resumes) shows how the service and application divide the work.
+Use only the roles needed to explain progress, ownership and the next valid action. [Follow one guarded reply](agents/host/dependencies.md).
 
-- [`iox`](https://code.hybscloud.com/iox) reports both the accepted byte count and why the write stopped.
-- [`kont`](https://code.hybscloud.com/kont) represents one attempt to write the remaining suffix.
-- [`tempo`](https://code.hybscloud.com/tempo) tracks the cumulative count that selects the next byte.
-- [`cove`](https://code.hybscloud.com/cove) checks the current grant before each attempt.
-- [`takt`](https://code.hybscloud.com/takt) runs that attempt on the owner.
-- Use [`sess`](https://code.hybscloud.com/sess) for a typed application exchange and resume the receive once the entire message is decoded.
+- [`iox`](https://code.hybscloud.com/iox) separates the returned count or value from the control outcome.
+- [`kont`](https://code.hybscloud.com/kont) represents suspended work that can resume at most once.
+- [`tempo`](https://code.hybscloud.com/tempo) tracks what remains due after observed events.
+- [`cove`](https://code.hybscloud.com/cove) checks current requirements before each attempt.
+- [`takt`](https://code.hybscloud.com/takt) dispatches effects and routes completions on the owner.
+- [`sess`](https://code.hybscloud.com/sess) specifies the order of typed actions between peers.
 
 For complex protocols, use [Koto](https://code.hybscloud.com/Koto) as a reasoning language and intermediate representation to verify endpoint behavior and compile supported parts to Go.
 
 ## Verification
 
-With Go 1.27+ and the [Linux prerequisites](agents/verification.md), run the focused checks from the module root.
+From the module root with Go 1.27+ and the [Linux prerequisites](agents/verification.md), check the [guarded reply](agents/host/retries.md#finish-one-message).
 
 ```sh
-GOWORK=off go test -count=1 -run '^TestService(GuardedAppend|FramedAppend|AppendWritable)$' .
+GOWORK=off go test -timeout=120s -count=1 -run '^TestService(AppendRefusal|GuardedAppend|FramedAppend|AppendWritable)$' .
 ```
 
-Revoking the grant after four bytes yields one `done(4, zqic.ErrAppendDenied)`. The next message starts on a fresh stream.
+Revocation after four of six bytes produces one `done(4, zqic.ErrAppendDenied)`. The [framed example](service_linux_test.go) ends that stream before sending a new message.
 
-[All module checks](agents/verification.md) · [Caller guides](agents/INDEX.md) · [Contributing](agents/contributing/INDEX.md) · [Source map](agents/source.md) · [Package rules](rules/INDEX.md)
+[Caller guides](agents/INDEX.md) · [HTTP/3](http3.md) · [Executable examples](agents/refs/go-executable-examples.md) · [Contributing](agents/contributing/INDEX.md) · [Package rules](rules/INDEX.md)
