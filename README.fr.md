@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Utilisez Go 1.27 ou une version ultérieure. Le service nécessite Linux 6.18 ou une version ultérieure avec `io_uring` activé sur amd64, arm64, riscv64 ou loong64. La compilation par défaut pour arm64 nécessite FEAT_LSE2.
 
-Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des files du noyau, prévoyez environ 80 Mio par anneau dans la configuration par défaut. Incluez tous les anneaux utilisés par le même compte dans le calcul de `RLIMIT_MEMLOCK`. Consultez les [exemples de dimensionnement d’urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory).
+Par défaut, chaque anneau enregistre 64 Mio de tampons. Pour tenir compte des files du noyau, prévoyez environ 80 Mio par anneau dans la configuration par défaut. Incluez tous les anneaux utilisés par le même compte dans le calcul de `RLIMIT_MEMLOCK`. Consultez les [exemples de dimensionnement d’urex](https://github.com/hayabusa-cloud/urex/blob/v0.3.0/docs/performance.md#locked-memory).
 
 ## Exécuter un serveur avec urex
 
@@ -172,7 +172,7 @@ Par exemple, si `OpeningConfig.StreamSendBufferSize` vaut `4`, l’en-tête remp
 
 Ce résultat d’[iox](https://pkg.go.dev/code.hybscloud.com/iox) indique à la fois le nombre d’octets écrits et la saturation du tampon. Le service conserve le nombre cumulé d’octets acceptés dans un état résiduel de [tempo](https://pkg.go.dev/code.hybscloud.com/tempo). Ce total détermine **où reprendre l’écriture**. Même si QUIC retransmet l’en-tête, l’écriture suivante reprend à `data[4:]`.
 
-Un accusé de réception (ACK) peut libérer assez de place dans le tampon pour les deux octets restants. L’état de l’abonnement détermine toujours **si l’écriture reste autorisée**. Avant chaque nouvelle tentative, le service évalue `grant` à l’aide de [cove](https://pkg.go.dev/code.hybscloud.com/cove) dans la même boucle d’événements.
+Un accusé de réception (ACK) peut libérer assez de place dans le tampon pour les deux octets restants. L’état de l’abonnement détermine toujours **si l’écriture reste autorisée**. Avant chaque nouvelle tentative, le service appelle le prédicat `grant` de type [`cove.Req`](https://pkg.go.dev/code.hybscloud.com/cove#Req) dans la même boucle d’événements.
 
 | Événement après l’écriture de l’en-tête | Appel en fin d’opération | Données acceptées localement |
 | --- | --- | --- |

@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Usa Go 1.27 o posterior. El servicio requiere Linux 6.18 o posterior con `io_uring` habilitado en amd64, arm64, riscv64 o loong64. La compilación predeterminada para arm64 requiere FEAT_LSE2.
 
-Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las colas del núcleo, calcula `RLIMIT_MEMLOCK` a partir de una estimación de 80 MiB por anillo con la configuración predeterminada. Incluye todos los anillos que se ejecuten con la misma cuenta. Consulta los [ejemplos de cálculo de urex](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory).
+Cada anillo registra por defecto 64 MiB de búferes. Para dejar espacio para las colas del núcleo, calcula `RLIMIT_MEMLOCK` a partir de una estimación de 80 MiB por anillo con la configuración predeterminada. Incluye todos los anillos que se ejecuten con la misma cuenta. Consulta los [ejemplos de cálculo de urex](https://github.com/hayabusa-cloud/urex/blob/v0.3.0/docs/performance.md#locked-memory).
 
 ## Ejecutar un servidor con urex
 
@@ -172,7 +172,7 @@ Por ejemplo, si `OpeningConfig.StreamSendBufferSize` vale `4`, en el búfer solo
 
 Este resultado de [iox](https://pkg.go.dev/code.hybscloud.com/iox) indica a la vez cuánto se ha escrito y que el búfer está lleno. El servicio registra el total acumulado de bytes aceptados en un estado residual de [tempo](https://pkg.go.dev/code.hybscloud.com/tempo). Esa cifra determina **dónde reanudar la escritura**. Aunque QUIC retransmita la cabecera, la siguiente escritura empieza en `data[4:]`.
 
-Un acuse de recibo (ACK) puede liberar espacio en el búfer para los dos bytes pendientes. El estado de la suscripción sigue determinando **si se puede seguir escribiendo**. Antes de cada reintento, el servicio evalúa `grant` con [cove](https://pkg.go.dev/code.hybscloud.com/cove) en el mismo bucle de eventos.
+Un acuse de recibo (ACK) puede liberar espacio en el búfer para los dos bytes pendientes. El estado de la suscripción sigue determinando **si se puede seguir escribiendo**. Antes de cada reintento, el servicio llama al predicado `grant` de tipo [`cove.Req`](https://pkg.go.dev/code.hybscloud.com/cove#Req) en el mismo bucle de eventos.
 
 | Evento tras escribir la cabecera | Llamada al finalizar | Datos aceptados localmente |
 | --- | --- | --- |

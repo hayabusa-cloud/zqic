@@ -1985,6 +1985,39 @@ func TestServiceCloseWithPendingAppend(t *testing.T) {
 	}
 }
 
+func TestServiceCloseDuringGrant(t *testing.T) {
+	params := appParams()
+	params.InitialMaxData = 0
+	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 2)
+	s := p.ends[0]
+	var replies [2]int
+	done := func(i, want int) func(int, error) {
+		return func(n int, err error) {
+			replies[i]++
+			if n != want || err != urex.ErrClosed || replies[i] != 1 {
+				t.Fatalf("writer %d returned (%d, %v), replies %v", i, n, err, replies)
+			}
+		}
+	}
+	// Park an unguarded suffix before the next writer's first grant check.
+	w := p.writer(t)
+	if err := s.Append(w, []byte("abcde"), nil, done(0, 4)); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return w.Writable() == iox.ErrWouldBlock })
+	if replies[0] != 0 {
+		t.Fatal("parked append completed before service close")
+	}
+	grant := func(zqic.StreamWriter) bool {
+		s.Close()
+		return false
+	}
+	if err := s.Append(p.writer(t), []byte("x"), grant, done(1, 0)); err != nil {
+		t.Fatal(err)
+	}
+	p.pollUntil(t, func() bool { return replies == [2]int{1, 1} })
+}
+
 func TestServiceAbortWithParkedAppend(t *testing.T) {
 	for _, tc := range []struct {
 		name         string

@@ -148,7 +148,7 @@ func (s *Service) advanceAppend(i int) (accepted int, err error, parked bool) {
 		return a.offset.Observe(), cause, false
 	}
 	if a.grant != nil {
-		allowed := cove.Need(a.writer, a.grant)
+		allowed := a.grant(a.writer)
 		// A grant can enqueue more writers and move the slice, or close this writer.
 		a = &s.appends[i]
 		if cause := s.appendCause(w); cause != nil {

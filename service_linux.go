@@ -19,10 +19,12 @@ import (
 
 // ServiceConfig bounds a QUIC endpoint on one urex UDP socket.
 // MaxPacket is the receive capacity per slot and defaults to 65527 bytes.
-// Receives defaults to the urex receive count. PendingAppends limits outstanding
-// guarded writes across the socket and defaults to the connection capacity.
-// The service reserves one append slot per connection up to that limit.
-// Additional concurrent writes grow the table, and later writes reuse its slots.
+// Receives defaults to the urex receive count.
+//
+// PendingAppends limits outstanding [Service.Append] requests across all
+// connections, including requests with a nil grant. It defaults to Capacity.
+// The service preallocates min(Capacity, PendingAppends) shared slots and
+// grows the table as needed. Each slot is free for reuse before done runs.
 type ServiceConfig struct {
 	EndpointConfig
 	Receives, MaxPacket, PendingAppends int
