@@ -4,7 +4,7 @@ Run these checks from the repository root with Go 1.27 or later. `GOWORK=off` se
 
 The loopback test and other [direct TLS opening tests](../transport.md#opening-a-connection) call `PrepareOpening`. In Go’s FIPS 140 mode, this call returns an error before the handshake starts.
 
-If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
+If startup fails with `fd: no memory`, check the soft and hard `RLIMIT_MEMLOCK` limits with `ulimit -Sl` and `ulimit -Hl` in Bash. Both values are in KiB. Each default ring registers 64 MiB of buffers, and the kernel can also charge the queues. [urex recommends](https://github.com/hayabusa-cloud/urex/blob/v0.3.0/docs/performance.md#locked-memory) starting with 80 MiB (81920 KiB) per default ring across all processes under the same account.
 
 ```sh
 GOWORK=off go list ./...
@@ -16,8 +16,10 @@ GOWORK=off go test -race ./...
 
 To check [write ownership](host/retries.md), run the following cases on Linux. A refused append schedules no completion. Revocation after four of six bytes reports exactly four accepted bytes. A replacement message starts on a fresh stream. Only a separate blocked `Write` or `Writable` requests `OnWritable`.
 
+In `TestServiceCloseDuringGrant`, the grant closes the service and returns false. Both writes complete once with `urex.ErrClosed`. The parked write reports four accepted bytes and the new write reports zero.
+
 ```sh
-GOWORK=off go test -count=1 -run '^TestService(AppendRefusal|GuardedAppend|FramedAppend|AppendWritable|BlockedAppendWaitsForGrantWake)$' .
+GOWORK=off go test -count=1 -timeout=120s -run '^TestService(AppendRefusal|AppendIndependentWriters|GuardedAppend|FramedAppend|AppendWritable|BlockedAppendWaitsForGrantWake|CloseDuringGrant)$' .
 ```
 
 For a TLS or service-admission change, run the opening tests on Linux. They exercise mutual TLS, streams and DATAGRAMs over IPv4 and IPv6. They also check what a client write reports when the server declines its certificate, and how deadlines and pending sends affect error callbacks. [Opening tests](../service_opening_linux_test.go)

@@ -121,7 +121,9 @@ QUIC grants are cumulative. Reducing the window withdraws unsent increases. A gr
 
 ### Guarded stream writes
 
-For a guarded write, call `svc.Append(writer, data, grant, done)` on that owner. If the service accepts the request, keep `data` immutable until `done` runs. Copies of a writer share one outstanding request. If that writer is busy or the service has reached `ServiceConfig.PendingAppends`, `Append` returns `iox.ErrWouldBlock`. You retain the entire request and no completion follows for it. Other streams can use available slots. The completion callback can enqueue the next append on the same writer. [Guarded append](service_write_linux.go)
+Call `svc.Append(writer, data, grant, done)` on the owner. If the service accepts the request, keep `data` immutable until `done` runs. Copies of a writer share one outstanding request. The service frees the slot before calling `done`, so the callback can enqueue the next append on the same writer. [Guarded append](service_write_linux.go)
+
+All connections on the socket share the `ServiceConfig.PendingAppends` limit. Writes with a nil grant count toward it. If the writer is busy or the service has reached the limit, `Append` returns `iox.ErrWouldBlock`. You retain the entire request and no completion follows for it.
 
 The service checks `grant` before each write attempt. A four-byte window can admit `abcd` from `abcdef` and park `ef` until an ACK frees space. If the grant then refuses, `done` receives `4` and `ErrAppendDenied`. If it still permits the write, `done` receives `6` and a nil error when the suffix enters the stream. Peer delivery and acknowledgment may follow.
 

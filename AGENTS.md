@@ -17,7 +17,7 @@ Use only the roles needed to explain progress, ownership and the next valid acti
 - [`iox`](https://code.hybscloud.com/iox) separates the returned count or value from the control outcome.
 - [`kont`](https://code.hybscloud.com/kont) represents suspended work that can resume at most once.
 - [`tempo`](https://code.hybscloud.com/tempo) tracks what remains due after observed events.
-- [`cove`](https://code.hybscloud.com/cove) checks current requirements before each attempt.
+- [`cove.Req`](https://code.hybscloud.com/cove) is the optional predicate that `Service.Append` checks before each write attempt.
 - [`takt`](https://code.hybscloud.com/takt) dispatches effects and routes completions on the owner.
 - [`sess`](https://code.hybscloud.com/sess) specifies the order of typed actions between peers.
 

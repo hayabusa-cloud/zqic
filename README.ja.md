@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 Go 1.27 以降を使用してください。サービスは `io_uring` を有効にした Linux 6.18 以降で動作し、amd64、arm64、riscv64、loong64 に対応しています。arm64 の既定のビルドには FEAT_LSE2 が必要です。
 
-既定ではリングごとに 64 MiB のバッファを登録します。カーネルのキューの分も含め、既定の設定ではリングあたり 80 MiB を目安に `RLIMIT_MEMLOCK` を設定してください。同じユーザーで使用するすべてのリングを計算に含めます。[urex のメモリ見積もり例](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory)も参照してください。
+既定ではリングごとに 64 MiB のバッファを登録します。カーネルのキューの分も含め、既定の設定ではリングあたり 80 MiB を目安に `RLIMIT_MEMLOCK` を設定してください。同じユーザーで使用するすべてのリングを計算に含めます。[urex のメモリ見積もり例](https://github.com/hayabusa-cloud/urex/blob/v0.3.0/docs/performance.md#locked-memory)も参照してください。
 
 ## urex でサーバーを動かす
 
@@ -172,7 +172,7 @@ func (r *reply) send(svc *zqic.Service, w zqic.StreamWriter) error {
 
 この戻り値は [iox](https://pkg.go.dev/code.hybscloud.com/iox) の契約に従い、書き込みの進捗とバックプレッシャーを同時に示します。サービスは [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) の残余状態に、受け付けたバイト数の合計を記録します。この合計から**書き込みの再開位置**が決まります。QUIC がヘッダーを再送しても、次の書き込みは `data[4:]` から始まります。
 
-確認応答（ACK）を受け取ると、バッファに残り 2 バイト分の空きができることがあります。**書き込みを続けてよいかどうか**は、その時点の購読の状態で決まります。サービスは再試行のたびに、同じイベントループ上で [cove](https://pkg.go.dev/code.hybscloud.com/cove) を使って `grant` を評価します。
+確認応答（ACK）を受け取ると、バッファに残り 2 バイト分の空きができることがあります。**書き込みを続けてよいかどうか**は、その時点の購読の状態で決まります。サービスは再試行の前に毎回、同じイベントループ上で [`cove.Req`](https://pkg.go.dev/code.hybscloud.com/cove#Req) 型の述語 `grant` を呼び出します。
 
 | ヘッダーを書き込んだ後の状況 | 完了時のコールバック | ローカルで受け付けたデータ |
 | --- | --- | --- |

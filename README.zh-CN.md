@@ -26,7 +26,7 @@ go get code.hybscloud.com/zqic
 
 请使用 Go 1.27 或更高版本。服务要求 Linux 6.18 或更高版本，并启用 `io_uring`。支持的架构包括 amd64、arm64、riscv64 和 loong64。默认的 arm64 构建要求 CPU 支持 FEAT_LSE2。
 
-每个环形队列默认注册 64 MiB 的缓冲区。为内核队列预留空间时，可按每个默认环形队列 80 MiB 估算 `RLIMIT_MEMLOCK`，并计入同一用户下运行的所有环形队列。请参阅 [urex 内存估算示例](https://github.com/hayabusa-cloud/urex/blob/v0.2.9/docs/performance.md#locked-memory)。
+每个环形队列默认注册 64 MiB 的缓冲区。为内核队列预留空间时，可按每个默认环形队列 80 MiB 估算 `RLIMIT_MEMLOCK`，并计入同一用户下运行的所有环形队列。请参阅 [urex 内存估算示例](https://github.com/hayabusa-cloud/urex/blob/v0.3.0/docs/performance.md#locked-memory)。
 
 ## 在 urex 上运行服务端
 
@@ -172,7 +172,7 @@ func (r *reply) send(svc *zqic.Service, w zqic.StreamWriter) error {
 
 根据 [iox](https://pkg.go.dev/code.hybscloud.com/iox) 的约定，这个结果同时反映了写入进度和背压。服务在 [tempo](https://pkg.go.dev/code.hybscloud.com/tempo) 的残余状态中记录累计接纳的字节数，据此确定**从哪里继续写入**。即使 QUIC 重传了头部，下一次写入仍从 `data[4:]` 开始。
 
-收到确认（ACK）后，缓冲区可能会为剩余的两个字节腾出空间。**是否允许继续写入**仍取决于当前的订阅状态。每次重试前，服务都会在同一个事件循环中用 [cove](https://pkg.go.dev/code.hybscloud.com/cove) 检查 `grant`。
+收到确认（ACK）后，缓冲区可能会为剩余的两个字节腾出空间。**是否允许继续写入**仍取决于当前的订阅状态。每次重试前，服务都会在同一个事件循环中调用 [`cove.Req`](https://pkg.go.dev/code.hybscloud.com/cove#Req) 类型的谓词 `grant`。
 
 | 写入头部后发生的事件 | 完成回调 | 本地已接纳的数据 |
 | --- | --- | --- |

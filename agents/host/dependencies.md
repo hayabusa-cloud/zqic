@@ -1,10 +1,10 @@
 # Following a guarded reply
 
-The application submits a [six-byte reply](../../README.md#how-a-guarded-write-resumes) on the urex owner. A four-byte length header precedes `"ok"`. The send window holds four bytes. A refused `Service.Append` leaves all six with the caller and schedules no callback. After admission, the service owns the retry.
+The application submits a [six-byte reply](../../README.md#how-a-guarded-write-resumes) on the urex owner. A four-byte length header precedes `"ok"`. The stream’s four-byte send buffer fits only the header. A refused `Service.Append` leaves all six with the caller and schedules no callback. After admission, the service owns the retry.
 
 | Step | Role |
 | --- | --- |
-| Check the current grant | `cove` tests whether this attempt may proceed. A nil grant allows it. |
+| Check the current grant | Before each attempt, the service calls the supplied `cove.Req[StreamWriter]` with the writer. A nil grant permits the write. |
 | Write the remaining bytes | `kont` describes one attempt and `takt` runs it on the owner. |
 | Record progress | The inner write returns `(4, iox.ErrWouldBlock)`. `tempo` tracks the cumulative count, so the next attempt starts at byte offset four. |
 | Resume or stop | An ACK that frees writer space or an explicit `svc.Wake()` prompts a new grant check. If permission ends here, the application receives one `done(4, zqic.ErrAppendDenied)`. |
