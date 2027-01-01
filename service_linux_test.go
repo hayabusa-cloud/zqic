@@ -1986,6 +1986,11 @@ func TestServiceCloseWithPendingAppend(t *testing.T) {
 }
 
 func TestServiceCloseDuringGrant(t *testing.T) {
+	t.Run("deny", func(t *testing.T) { testServiceCloseDuringGrant(t, false) })
+	t.Run("permit", func(t *testing.T) { testServiceCloseDuringGrant(t, true) })
+}
+
+func testServiceCloseDuringGrant(t *testing.T, allow bool) {
 	params := appParams()
 	params.InitialMaxData = 0
 	p := newServicePairWithLimits(t, "udp4", params, params, nil, 4, 2)
@@ -2010,7 +2015,7 @@ func TestServiceCloseDuringGrant(t *testing.T) {
 	}
 	grant := func(zqic.StreamWriter) bool {
 		s.Close()
-		return false
+		return allow
 	}
 	if err := s.Append(p.writer(t), []byte("x"), grant, done(1, 0)); err != nil {
 		t.Fatal(err)

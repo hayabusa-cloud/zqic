@@ -125,9 +125,11 @@ Call `svc.Append(writer, data, grant, done)` on the owner. If the service accept
 
 All connections on the socket share the `ServiceConfig.PendingAppends` limit. Writes with a nil grant count toward it. If the writer is busy or the service has reached the limit, `Append` returns `iox.ErrWouldBlock`. You retain the entire request and no completion follows for it.
 
-The service checks `grant` before each write attempt. A four-byte window can admit `abcd` from `abcdef` and park `ef` until an ACK frees space. If the grant then refuses, `done` receives `4` and `ErrAppendDenied`. If it still permits the write, `done` receives `6` and a nil error when the suffix enters the stream. Peer delivery and acknowledgment may follow.
+The service checks a supplied `grant` before each write attempt. A [nil grant](agents/host/dependencies.md#optional-grants-in-adapters) permits the write. If the grant closes the service, `done` receives the accepted count and `urex.ErrClosed` regardless of the grant's return value.
 
-The service retries a parked suffix when an ACK frees space in that writer's window. Traffic on another stream leaves its grant alone. Call `svc.Wake()` when application state changes a grant. A single wake checks all pending grants, even on an idle socket. A write with a nil grant waits for its own window to open or the write to end. Closing or resetting a writer settles its suffix without another grant check.
+For example, a four-byte send buffer can accept `abcd` from `abcdef` and park `ef`. An ACK that frees space in this buffer prompts another grant check. An ACK that frees space only on another stream leaves this grant alone. While the service, connection and writer remain open, denial yields `done(4, ErrAppendDenied)`. If the grant holds, accepting `ef` yields `done(6, nil)`. Peer delivery and acknowledgment may follow.
+
+Call `svc.Wake()` when application state changes a grant. A single wake checks all pending grants, even on an idle socket. An unguarded suffix waits for space in its own send buffer or for the write to end. Closing or resetting a writer settles its suffix without another grant check.
 
 Only a blocked `Write` or `Writable` requests `OnWritable`. An append leaves any existing wait intact. If `Append` returns `iox.ErrWouldBlock`, [retry the whole request](agents/host/retries.md#choose-the-write-path) when the earlier append completes or a service slot opens. If you use both APIs on one stream, serialize writes that must stay contiguous.
 
