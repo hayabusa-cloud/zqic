@@ -16,7 +16,7 @@ GOWORK=off go test -race ./...
 
 To check [write ownership](host/retries.md), run the following cases on Linux. A refused append schedules no completion. Revocation after four of six bytes reports exactly four accepted bytes. A replacement message starts on a fresh stream. Only a separate blocked `Write` or `Writable` requests `OnWritable`.
 
-In `TestServiceCloseDuringGrant`, the grant closes the service and returns false. Both writes complete once with `urex.ErrClosed`. The parked write reports four accepted bytes and the new write reports zero.
+In `TestServiceCloseDuringGrant`, the grant closes the service. Whether it returns true or false, both writes complete once with `urex.ErrClosed`. The parked write reports four accepted bytes and the new write reports zero.
 
 ```sh
 GOWORK=off go test -count=1 -timeout=120s -run '^TestService(AppendRefusal|AppendIndependentWriters|GuardedAppend|FramedAppend|AppendWritable|BlockedAppendWaitsForGrantWake|CloseDuringGrant)$' .

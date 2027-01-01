@@ -12,6 +12,12 @@ The application submits a [six-byte reply](../../README.md#how-a-guarded-write-r
 
 The sender needs an application reply to confirm peer processing. [Compare both outcomes](retries.md#finish-one-message) · [Run the checks](retries.md#check-the-retry-owner) · [Append implementation](../../service_write_linux.go)
 
+## Optional grants in adapters
+
+Pass `nil` to `Service.Append` for an unconditional write. If an adapter checks the grant itself, use `grant != nil && !grant(writer)` to detect denial. [`cove.Need` in v0.3.0](https://github.com/hayabusa-cloud/cove/blob/v0.3.0/req.go#L11-L22) panics on a nil predicate.
+
+If your application also uses HTTP/3, avoid pairing `zh3 v0.1.1` with `cove v0.3.0`. The [HTTP/3 writer](https://github.com/hayabusa-cloud/zh3/blob/v0.1.1/writer_linux.go#L45) calls `cove.Need` even when sending headers without a grant. Use a `zh3` revision that checks for nil first.
+
 ## Socket and runtime
 
 `sock` and `iofd` identify the bound socket's address family and scope before handoff. `urex` handles addressed UDP, buffer loans, physical send results and owner deadlines. `uring` handles Linux I/O submission and completion. `zcall` supplies system calls below the socket and ring layers. [Runtime responsibilities](../refs/runtime-boundary.md) · [Module manifest](../../go.mod)
